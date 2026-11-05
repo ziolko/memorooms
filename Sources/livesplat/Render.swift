@@ -1,0 +1,184 @@
+// Renderer gaussianów (stage3/lib/render.py) na tych samych kernelach Metal (Kernels/: project.metal - odrzucanie, projekcja,
+// płaszczyzna, kolor SH; raster.metal - mieszanie w kafelkach 16×16 z zakresem głębi). Na razie przód (render bez gradientów):
+// odrzucanie -> projekcja widocznych -> przydział do kafelków i sortowanie wg odległości od kamery (CPU) -> rasteryzacja.
+// Model: format LSP1 (stage3/lib/model.py save_lsp).
+import Foundation
+import Metal
+
+final class Gaussians {
+    var n: Int, deg: Int
+    var means, ls3, quats, opac, dc, rest: MTLBuffer                         // ls3 = (n, 3): log dwóch osi i grubości (scales3)
+    var restK: Int
+
+    /// Model z tablic (stopień SH 0): ls (n, 2), lt (n).
+    init(means m: [Float], ls l: [Float], quats q: [Float], opac op: [Float], dc c: [Float], lt: [Float]) {
+        n = op.count; deg = 0; restK = 0; let g = GPU.shared
+        var s3 = [Float](repeating: 0, count: 3 * n)
+        for i in 0..<n { s3[3 * i] = l[2 * i]; s3[3 * i + 1] = l[2 * i + 1]; s3[3 * i + 2] = lt[i] }
+        means = g.buf(m); ls3 = g.buf(s3); quats = g.buf(q); opac = g.buf(op); dc = g.buf(c); rest = g.buf([Float(0)])
+    }
+
+    /// Bufory na cap gaussianów (raz; potem dogęszczanie pracuje w miejscu, bez alokacji).
+    func reserve(_ cap: Int) {
+        let g = GPU.shared
+        func grow(_ b: MTLBuffer, _ k: Int) -> MTLBuffer {
+            if b.length >= 4 * k * cap { return b }
+            let nb = g.zeros(4 * k * cap); memcpy(nb.contents(), b.contents(), min(b.length, 4 * k * n)); return nb
+        }
+        means = grow(means, 3); ls3 = grow(ls3, 3); quats = grow(quats, 4); opac = grow(opac, 1); dc = grow(dc, 3)
+        if restK > 0 { rest = grow(rest, restK * 3) }
+    }
+
+    func meansHost() -> [Float] { means.floats(3 * n) }
+    func opacHost() -> [Float] { opac.floats(n) }
+    func lsHost() -> [Float] { let s = ls3.floats(3 * n); return (0..<n).flatMap { [s[3 * $0], s[3 * $0 + 1]] } }
+
+    /// Nowe kuliste gaussiany (wszystkie osie i grubość = ls, kwaternion jednostkowy) dopisane na końcu (stopień SH 0).
+    func appending(means m: [Float], ls: Float, opac op: Float, dc c: [Float]) -> Gaussians {
+        let k = m.count / 3, s3 = ls3.floats(3 * n)
+        let l = (0..<n).flatMap { [s3[3 * $0], s3[3 * $0 + 1]] } + [Float](repeating: ls, count: 2 * k)
+        let lt = (0..<n).map { s3[3 * $0 + 2] } + [Float](repeating: ls, count: k)
+        return Gaussians(means: meansHost() + m, ls: l, quats: quats.floats(4 * n) + (0..<k).flatMap { _ in [Float(1), 0, 0, 0] },
+                         opac: opacHost() + [Float](repeating: op, count: k), dc: dc.floats(3 * n) + c, lt: lt)
+    }
+
+    /// Podzbiór wierszy (stopień SH 0): gaussiany z keep[i] == true.
+    func filtered(_ keep: [Bool]) -> Gaussians {
+        let s3 = ls3.floats(3 * n), mh = meansHost(), q = quats.floats(4 * n), o = opacHost(), c = dc.floats(3 * n)
+        let ix = (0..<n).filter { keep[$0] }
+        return Gaussians(means: ix.flatMap { mh[(3 * $0)..<(3 * $0 + 3)] }, ls: ix.flatMap { [s3[3 * $0], s3[3 * $0 + 1]] }, quats: ix.flatMap { q[(4 * $0)..<(4 * $0 + 4)] },
+                         opac: ix.map { o[$0] }, dc: ix.flatMap { c[(3 * $0)..<(3 * $0 + 3)] }, lt: ix.map { s3[3 * $0 + 2] })
+    }
+
+    /// Zapis .ply jak 3DGS (podgląd, Brush): x y z, f_dc, f_rest (kanałami), opacity, scale_0..2, rot_0..3.
+    func save(ply path: String) throws {
+        let m = meansHost(), s3 = ls3.floats(3 * n), q = quats.floats(4 * n), o = opacHost(), c = dc.floats(3 * n), r = restK > 0 ? rest.floats(n * restK * 3) : []
+        var names = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2"] + (0..<(3 * restK)).map { "f_rest_\($0)" } + ["opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
+        if restK == 0 { names = names.filter { !$0.hasPrefix("f_rest") } }
+        var d = Data(("ply\nformat binary_little_endian 1.0\nelement vertex \(n)\n" + names.map { "property float \($0)\n" }.joined() + "end_header\n").utf8)
+        let nc = names.count; var row = [Float](repeating: 0, count: nc * n)
+        for i in 0..<n {
+            var k = i * nc
+            for j in 0..<3 { row[k] = m[3 * i + j]; k += 1 }
+            for j in 0..<3 { row[k] = c[3 * i + j]; k += 1 }
+            for ch in 0..<3 { for j in 0..<restK { row[k] = r[(i * restK + j) * 3 + ch]; k += 1 } }
+            row[k] = o[i]; k += 1
+            for j in 0..<3 { row[k] = s3[3 * i + j]; k += 1 }
+            for j in 0..<4 { row[k] = q[4 * i + j]; k += 1 }
+        }
+        row.withUnsafeBytes { d.append(contentsOf: $0) }
+        try d.write(to: URL(fileURLWithPath: path))
+    }
+
+    /// Zapis LSP1 (jak stage3/lib/model.py save_lsp).
+    func save(lsp path: String) throws {
+        var d = Data("LSP1".utf8); var h: [UInt32] = [UInt32(n), UInt32(deg)]; d.append(Data(bytes: &h, count: 8))
+        let s3 = ls3.floats(3 * n)
+        let parts: [[Float]] = [meansHost(), (0..<n).flatMap { [s3[3 * $0], s3[3 * $0 + 1]] }, quats.floats(4 * n), opacHost(), dc.floats(3 * n)]
+            + (deg > 0 ? [rest.floats(n * restK * 3)] : []) + [(0..<n).map { s3[3 * $0 + 2] }]
+        for p in parts { p.withUnsafeBytes { d.append(contentsOf: $0) } }
+        try d.write(to: URL(fileURLWithPath: path))
+    }
+
+    init(lsp path: String) throws {
+        guard let d = FileManager.default.contents(atPath: path), d.count > 12, d.prefix(4) == Data("LSP1".utf8) else { throw Fail("zły plik modelu \(path)") }
+        let n = Int(d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }), deg = Int(d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) })
+        let restK = deg > 0 ? (deg + 1) * (deg + 1) - 1 : 0
+        self.n = n; self.deg = deg; self.restK = restK
+        var o = 12; let g = GPU.shared
+        func take(_ k: Int) -> [Float] { let a = d.withUnsafeBytes { b in (0..<(n * k)).map { b.loadUnaligned(fromByteOffset: o + 4 * $0, as: Float.self) } }; o += 4 * n * k; return a }
+        let m = take(3), l = take(2), q = take(4), op = take(1), c = take(3), r = restK > 0 ? take(restK * 3) : [0], lt = take(1)
+        var s3 = [Float](repeating: 0, count: 3 * n)
+        for i in 0..<n { s3[3 * i] = l[2 * i]; s3[3 * i + 1] = l[2 * i + 1]; s3[3 * i + 2] = lt[i] }
+        means = g.buf(m); ls3 = g.buf(s3); quats = g.buf(q); opac = g.buf(op); dc = g.buf(c); rest = g.buf(r)
+    }
+}
+
+enum Render {
+    static let TILE = 16, RANGE: (Float, Float) = (0.1, 1.5)
+    static var loaded = false
+
+    static let aux = """
+    #include <metal_stdlib>
+    using namespace metal;
+    // krycie wybranych (sigmoida jak torch na MPS - te same bity) i cechy do mieszania: kolor (3) + normalna albo położenie (3)
+    kernel void gather(device const float* opac [[buffer(0)]], device const int* sel [[buffer(1)]], device const float* col [[buffer(2)]],
+                       device const float* f3 [[buffer(3)]], device float* op [[buffer(4)]], device float* ft [[buffer(5)]],
+                       uint i [[thread_position_in_grid]]) {
+        op[i] = 1.0f / (1.0f + exp(-opac[sel[i]]));
+        for (int k = 0; k < 3; k++) { ft[6 * i + k] = col[3 * i + k]; ft[6 * i + 3 + k] = f3[3 * i + k]; }
+    }
+    """
+
+    static func kernels() throws {
+        if loaded { return }
+        try GPU.shared.load(aux)
+        for f in ["project", "raster", "util"] { try GPU.shared.load(Paths.kernel(f)) }
+        try TileSort.load()
+        loaded = true
+    }
+
+    /// Diagnostyka: wynik sortowania GPU vs CPU (te same klucze).
+    static func checkSort(_ m2: MTLBuffer, _ rad: MTLBuffer, _ vis2: MTLBuffer, _ kd: MTLBuffer, _ ns: Int, _ W: Int, _ H: Int) throws {
+        let tw = (W + TILE - 1) / TILE, th = (H + TILE - 1) / TILE
+        let mp = m2.ptr(Float.self), rp = rad.ptr(Float.self), kp = kd.ptr(Float.self), v2 = vis2.ptr(Int8.self)
+        var keys = [UInt64](), vals = [Int32]()
+        func cl(_ x: Float, _ hi: Int) -> Int { let f = Int(floor(x / Float(TILE))); return min(max(f, 0), hi - 1) }
+        for i in 0..<ns where v2[i] != 0 {
+            let u = mp[2 * i], v = mp[2 * i + 1], r = rp[i]
+            let kb = UInt64(UInt32(bitPattern: Int32(bitPattern: max(kp[i], 1e-6).bitPattern)))
+            for ty in cl(v - r, th)...cl(v + r, th) { for tx in cl(u - r, tw)...cl(u + r, tw) { keys.append(UInt64(ty * tw + tx) << 32 | kb); vals.append(Int32(i)) } }
+        }
+        let order = keys.indices.sorted { keys[$0] < keys[$1] || (keys[$0] == keys[$1] && $0 < $1) }
+        let (bg, bs, bc, m) = try TileSort.bin(m2, rad, vis2, kd, n: ns, W: W, H: H)
+        let gp = bg.ptr(UInt32.self); var bad = 0, firstBad = -1
+        for j in 0..<min(m, order.count) where Int32(gp[j]) != vals[order[j]] { bad += 1; if firstBad < 0 { firstBad = j } }
+        var cnt = [Int](repeating: 0, count: tw * th); for k in keys { cnt[Int(k >> 32)] += 1 }
+        let cp = bc.ptr(UInt32.self); var badc = 0; for t in 0..<(tw * th) where Int(cp[t]) != cnt[t] { badc += 1 }
+        print("sprawdzian sortowania: wpisów CPU \(keys.count), GPU \(m), różnych pozycji \(bad) (pierwsza \(firstBad)), złych liczności kafelków \(badc)")
+    }
+
+    struct Out { let rgb: [Float]; let A: [Float]; let D: [Float]; let W: Int; let H: Int }
+
+    /// Widok: R, t (świat -> kamera, R wierszami), K = (fx, fy, cx, cy) w pikselach obrazu W×H.
+    static func render(_ m: Gaussians, R: [Float], t: [Float], K: [Float], W: Int, H: Int) throws -> Out {
+        try kernels(); let g = GPU.shared
+        let campos = (0..<3).map { j in -(R[j] * t[0] + R[3 + j] * t[1] + R[6 + j] * t[2]) }
+        let cp = g.buf(R + t + K + [Float(W), Float(H)] + campos)
+        // odrzucanie
+        let vis = g.zeros(m.n); g.run("cull", m.n, [m.means, m.ls3, cp, vis, Int32(m.n)])
+        let vp = vis.ptr(Int8.self); var sel = [Int32](); sel.reserveCapacity(m.n / 2)
+        for i in 0..<m.n where vp[i] != 0 { sel.append(Int32(i)) }
+        let ns = sel.count, NPL = 11
+        // projekcja
+        let bsel = g.buf(sel), ip = g.buf([Int32(ns), Int32(m.deg > 0 ? m.deg : 0), Int32(m.restK), Int32(NPL)])
+        let m2 = g.zeros(ns * 8), con = g.zeros(ns * 12), rad = g.zeros(ns * 4), z = g.zeros(ns * 4), vis2 = g.zeros(ns), pl = g.zeros(ns * NPL * 4)
+        let col = g.zeros(ns * 12), nc = g.zeros(ns * 12), kd = g.zeros(ns * 4), lrx = g.zeros(ns * 4)
+        if ns > 0 { g.run("pfwd", ns, [m.means, m.ls3, m.quats, m.dc, m.rest, bsel, cp, ip, m2, con, rad, z, vis2, pl, col, nc, kd, lrx]) }
+        if ProcessInfo.processInfo.environment["LSP_CHECK_SORT"] == "1" && ns > 0 { try checkSort(m2, rad, vis2, kd, ns, W, H) }
+        // kafelki i sortowanie na GPU
+        let tw = (W + TILE - 1) / TILE, th = (H + TILE - 1) / TILE
+        let (bg, bs, bc, _) = ns > 0 ? try TileSort.bin(m2, rad, vis2, kd, n: ns, W: W, H: H) : (g.zeros(4), g.zeros(tw * th * 4), g.zeros(tw * th * 4), 0)
+        if let dp = ProcessInfo.processInfo.environment["LIVESPLAT_DUMP_RENDER"] {      // diagnostyka: wyniki projekcji i kafelków
+            try Data(bytes: m2.contents(), count: ns * 8).write(to: URL(fileURLWithPath: dp + "_m2.f32"))
+            try Data(bytes: con.contents(), count: ns * 12).write(to: URL(fileURLWithPath: dp + "_con.f32"))
+            try Data(bytes: col.contents(), count: ns * 12).write(to: URL(fileURLWithPath: dp + "_col.f32"))
+        }
+        // rasteryzacja
+        let op = g.zeros(ns * 4), ft = g.zeros(ns * 24)
+        if ns > 0 { g.run("gather", ns, [m.opac, bsel, col, nc, op, ft]) }
+        let nt = tw * th, F = 6
+        let out = g.zeros(nt * 256 * F * 4), outz = g.zeros(nt * 256 * 8 * 4), T = g.zeros(nt * 256 * 4), ncon = g.zeros(nt * 256 * 4), imax = g.zeros(nt * 256 * 3 * 4)
+        let cam = g.buf(K + [RANGE.0, RANGE.1]), zc = g.zeros(nt * 256 * 4)
+        g.run("fwd4", nt * 256, [m2, con, op, ft, pl, bg, bs, bc, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, zc, imax])
+        // kafelki -> obraz
+        var rgb = [Float](repeating: 0, count: W * H * 3), A = [Float](repeating: 0, count: W * H), D = [Float](repeating: 0, count: W * H)
+        let o = out.ptr(Float.self), oz = outz.ptr(Float.self), tp = T.ptr(Float.self)
+        for y in 0..<H { for x in 0..<W {
+            let tile = (y / TILE) * tw + x / TILE, l = (y % TILE) * TILE + x % TILE, s = tile * 256 + l, d = y * W + x
+            for k in 0..<3 { rgb[3 * d + k] = o[s * F + k] }
+            let a = max(1 - tp[s], 1e-4); A[d] = a; D[d] = oz[s * 8] / a
+        } }
+        return Out(rgb: rgb, A: A, D: D, W: W, H: H)
+    }
+}

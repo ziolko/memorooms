@@ -1,0 +1,459 @@
+// Krok 11 (stage3/steps/s11_train.py): trening splata (przepis rsP3) na GPU. Start z <D>/session/init/seed.lsp, STEPS kroków w 1280×960,
+// jedna klatka na krok (permutacje SplitMix64 jak w Pythonie). Strata: zdjęcie 0.8·L1 + 0.2·(1 - SSIM) poza maską, kotwica XYZ do głębi
+// prior, zakres głębi piksela, igły - z gradientami policzonymi ręcznie w kernelach (te same co autograd torch). Przejście wsteczne:
+// raster bwd4 -> krycie (sigmoida), cechy (kolor do projekcji, położenie wprost do średnich), projekcja pbwd. Adam (eps 1e-15), lr położeń
+// malejące wykładniczo, normowanie kwaternionów, grubość w [1e-4, najdłuższa oś]. Dogęszczanie na CPU (pamięć współdzielona):
+// klony małych / podział dużych o średnim gradiencie > GRAD_THR, usuwanie przezroczystych i za dużych; szum SplitMix64 jak w Pythonie.
+// Zapis <D>/splat/splat_<krok>.ply i state (model) .lsp.
+import Foundation
+import ImageIO
+import Metal
+
+final class Trainer {
+    static var W = 1280, H = 960                                                // rozmiar treningu: 1280×960, mniejszy przy mniejszych klatkach (bez powiększania)
+    static let SH_DEG = 3
+    static let LR_MEAN: Float = 5e-5, LR_SCALE: Float = 1e-2, LR_ROT: Float = 1e-3, LR_OPAC: Float = 0.1, LR_DC: Float = 2.5e-3, LR_FINAL: Float = 0.01
+    static let XYZC_TOL: Float = 0.01, XYZC_ABS: Float = 0.005, XYZ_RES = 320
+    static let RANGE_TOL: Float = 0.015, RANGE_SMOOTH: Float = 0.02, RANGE_WIN = 31, DEXT_RATIO: Float = 1.2
+    static let DENSIFY_FROM = 500, DENSIFY_EVERY = 200, DENSIFY_UNTIL = 20000, DENSIFY_MAX_FRAC = 0.03
+    static let GRAD_THR: Float = 2e-4, PRUNE_OPAC: Float = 0.005, MAX_SIZE: Float = 0.1, MAX_GAUSS = 6_000_000
+    static let LOG_THIN: Float = log(1e-4)
+
+    static let src = """
+    #include <metal_stdlib>
+    using namespace metal;
+    constant int TW_ = 80;
+    kernel void compact(device const char* vis [[buffer(0)]], device const uint* off [[buffer(1)]], device int* sel [[buffer(2)]], constant int& n [[buffer(3)]],
+                        uint i [[thread_position_in_grid]]) { if ((int)i < n && vis[i]) sel[off[i]] = int(i); }
+    kernel void vis_u32(device const char* vis [[buffer(0)]], device uint* o [[buffer(1)]], constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+        if ((int)i < n) o[i] = vis[i] ? 1 : 0; }
+    kernel void gather_xyz(device const float* opac [[buffer(0)]], device const int* sel [[buffer(1)]], device const float* col [[buffer(2)]],
+                           device const float* means [[buffer(3)]], device float* op [[buffer(4)]], device float* ft [[buffer(5)]], constant int& n [[buffer(6)]],
+                           uint i [[thread_position_in_grid]]) {
+        if ((int)i >= n) return; int g = sel[i];
+        op[i] = 1.0f / (1.0f + exp(-opac[g]));
+        for (int k = 0; k < 3; k++) { ft[6 * i + k] = col[3 * i + k]; ft[6 * i + 3 + k] = means[3 * g + k]; }
+    }
+    // piksel obrazu (x, y) -> indeks w układzie kafelków
+    inline int tidx(int x, int y, int tw) { return ((y / 16) * tw + x / 16) * 256 + (y % 16) * 16 + x % 16; }
+
+    // przygotowanie: obraz x = rgb·M + gt·(1-M) (do SSIM), sumy: ΣM, Σ(A>0.5)·M, |rgb-gt|·M (do logu)
+    kernel void prep(device const float* out [[buffer(0)]], device const float* T [[buffer(1)]], device const uchar* gt8 [[buffer(2)]],
+                     device const uchar* mbits [[buffer(3)]], device float* X [[buffer(4)]], device float* Y [[buffer(5)]], device float* Mf [[buffer(6)]],
+                     device atomic_float* acc [[buffer(7)]], constant int& W [[buffer(8)]], constant int& H [[buffer(9)]], constant int& tw [[buffer(10)]],
+                     uint p [[thread_position_in_grid]]) {
+        if ((int)p >= W * H) return;
+        int x = p % W, y = p / W, s = tidx(x, y, tw);
+        float m = (mbits[p >> 3] >> (7 - (p & 7))) & 1;
+        float a = max(1 - T[s], 1e-4f); float l1 = 0;
+        for (int c = 0; c < 3; c++) {
+            float r = out[6 * s + c], g = float(gt8[3 * p + c]) / 255.0f;
+            X[c * W * H + p] = r * m + g * (1 - m); Y[c * W * H + p] = g; l1 += fabs(r - g) * m;
+        }
+        Mf[p] = m;
+        atomic_fetch_add_explicit(&acc[0], m, memory_order_relaxed);
+        atomic_fetch_add_explicit(&acc[1], (a > 0.5f ? 1.0f : 0.0f) * m, memory_order_relaxed);
+        atomic_fetch_add_explicit(&acc[2], l1, memory_order_relaxed);
+    }
+    // splot z oknem Gaussa (11, σ 1.5) bez dopełnienia: poziomo (in: nc map W×H -> W-10), pionowo (H -> H-10); transponowane (pełne)
+    kernel void conv_h(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant float* g [[buffer(2)]], constant int& W [[buffer(3)]],
+                       constant int& H [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+        int Wo = W - 10; if ((int)i >= Wo * H * nc) return;
+        int c = i / (Wo * H), r = i % (Wo * H), y = r / Wo, x = r % Wo; float s = 0;
+        for (int k = 0; k < 11; k++) s += g[k] * in[c * W * H + y * W + x + k];
+        o[i] = s;
+    }
+    kernel void conv_v(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant float* g [[buffer(2)]], constant int& W [[buffer(3)]],
+                       constant int& H [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+        int Ho = H - 10; if ((int)i >= W * Ho * nc) return;
+        int c = i / (W * Ho), r = i % (W * Ho), y = r / W, x = r % W; float s = 0;
+        for (int k = 0; k < 11; k++) s += g[k] * in[c * W * H + (y + k) * W + x];
+        o[i] = s;
+    }
+    kernel void convT_v(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant float* g [[buffer(2)]], constant int& W [[buffer(3)]],
+                        constant int& Ho [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+        int H = Ho + 10; if ((int)i >= W * H * nc) return;
+        int c = i / (W * H), r = i % (W * H), y = r / W, x = r % W; float s = 0;
+        for (int k = 0; k < 11; k++) { int yy = y - k; if (yy >= 0 && yy < Ho) s += g[k] * in[c * W * Ho + yy * W + x]; }
+        o[i] = s;
+    }
+    kernel void convT_h(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant float* g [[buffer(2)]], constant int& Wo [[buffer(3)]],
+                        constant int& H [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+        int W = Wo + 10; if ((int)i >= W * H * nc) return;
+        int c = i / (W * H), r = i % (W * H), y = r / W, x = r % W; float s = 0;
+        for (int k = 0; k < 11; k++) { int xx = x - k; if (xx >= 0 && xx < Wo) s += g[k] * in[c * Wo * H + y * Wo + xx]; }
+        o[i] = s;
+    }
+    // mapy do SSIM: [x, y, x², y², x·y] × 3 kanały
+    kernel void ssim_in(device const float* X [[buffer(0)]], device const float* Y [[buffer(1)]], device float* o [[buffer(2)]], constant int& n [[buffer(3)]],
+                        uint i [[thread_position_in_grid]]) {
+        if ((int)i >= 3 * n) return; float x = X[i], y = Y[i];
+        o[i] = x; o[3 * n + i] = y; o[6 * n + i] = x * x; o[9 * n + i] = y * y; o[12 * n + i] = x * y;
+    }
+    // SSIM w punkcie mapy i współczynniki gradientu względem μx, E[x²], E[x·y] (razem z dL/dS = -0.2 / liczba)
+    kernel void ssim_map(device const float* f [[buffer(0)]], device float* gc [[buffer(1)]], device atomic_float* acc [[buffer(2)]],
+                         constant int& n [[buffer(3)]], constant float& dLdS [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+        if ((int)i >= 3 * n) return;
+        float mx = f[i], my = f[3 * n + i], exx = f[6 * n + i], eyy = f[9 * n + i], exy = f[12 * n + i];
+        float c1 = 0.0001f, c2 = 0.0009f;
+        float vx = exx - mx * mx, vy = eyy - my * my, cxy = exy - mx * my;
+        float A1 = 2 * mx * my + c1, A2 = 2 * cxy + c2, B1 = mx * mx + my * my + c1, B2 = vx + vy + c2;
+        float S = A1 * A2 / (B1 * B2);
+        atomic_fetch_add_explicit(&acc[3], S, memory_order_relaxed);
+        float dA1 = A2 / (B1 * B2), dA2 = A1 / (B1 * B2), dB1 = -S / B1, dB2 = -S / B2;
+        gc[i] = dLdS * (dA1 * 2 * my + dA2 * (-2 * my) + dB1 * 2 * mx + dB2 * (-2 * mx));
+        gc[3 * n + i] = dLdS * dB2;
+        gc[6 * n + i] = dLdS * 2 * dA2;
+    }
+    // SSIM w jednym przejściu: okno 11×11 (iloczyn wag Gaussa, bez dopełnienia) na x = rgb·M + gt·(1-M) i y = gt; w punkcie mapy
+    // S i współczynniki gradientu względem μx, E[x²], E[x·y] (z dL/dS); bez map pośrednich
+    kernel void ssim_fwd(device const float* X [[buffer(0)]], device const float* Y [[buffer(1)]], device float* gc [[buffer(2)]], device atomic_float* acc [[buffer(3)]],
+                         constant float* g [[buffer(4)]], constant int& W [[buffer(5)]], constant int& H [[buffer(6)]], constant float& dLdS [[buffer(7)]],
+                         uint i [[thread_position_in_grid]]) {
+        int Wo = W - 10, Ho = H - 10, nm = Wo * Ho; if ((int)i >= 3 * nm) return;
+        int c = i / nm, r = i % nm, y = r / Wo, x = r % Wo; float mx = 0, my = 0, exx = 0, eyy = 0, exy = 0;
+        device const float* Xc = X + c * W * H; device const float* Yc = Y + c * W * H;
+        for (int a = 0; a < 11; a++) { float ga = g[a]; int row = (y + a) * W + x;
+            for (int b = 0; b < 11; b++) { float w = ga * g[b], xv = Xc[row + b], yv = Yc[row + b]; mx += w * xv; my += w * yv; exx += w * xv * xv; eyy += w * yv * yv; exy += w * xv * yv; } }
+        float c1 = 0.0001f, c2 = 0.0009f, vx = exx - mx * mx, vy = eyy - my * my, cxy = exy - mx * my;
+        float A1 = 2 * mx * my + c1, A2 = 2 * cxy + c2, B1 = mx * mx + my * my + c1, B2 = vx + vy + c2, S = A1 * A2 / (B1 * B2);
+        atomic_fetch_add_explicit(&acc[3], S, memory_order_relaxed);
+        float dA1 = A2 / (B1 * B2), dA2 = A1 / (B1 * B2), dB1 = -S / B1, dB2 = -S / B2;
+        gc[i] = dLdS * (dA1 * 2 * my - dA2 * 2 * my + dB1 * 2 * mx - dB2 * 2 * mx); gc[3 * nm + i] = dLdS * dB2; gc[6 * nm + i] = dLdS * 2 * dA2;
+    }
+    kernel void ssim_bwd(device const float* gc [[buffer(0)]], device const float* X [[buffer(1)]], device const float* Y [[buffer(2)]], device float* dX [[buffer(3)]],
+                         constant float* g [[buffer(4)]], constant int& W [[buffer(5)]], constant int& H [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+        int n = W * H; if ((int)i >= 3 * n) return;
+        int Wo = W - 10, Ho = H - 10, nm = Wo * Ho, c = i / n, p = i % n, y = p / W, x = p % W; float sm = 0, sxx = 0, sxy = 0;
+        for (int a = 0; a < 11; a++) { int yy = y - a; if (yy < 0 || yy >= Ho) continue;
+            for (int b = 0; b < 11; b++) { int xx = x - b; if (xx < 0 || xx >= Wo) continue;
+                float w = g[a] * g[b]; int q = c * nm + yy * Wo + xx; sm += w * gc[q]; sxx += w * gc[3 * nm + q]; sxy += w * gc[6 * nm + q]; } }
+        dX[i] = sm + 2 * X[i] * sxx + Y[i] * sxy;
+    }
+    kernel void inv_fill(device int* inv [[buffer(0)]], constant int& n [[buffer(1)]], uint i [[thread_position_in_grid]]) { if ((int)i < n) inv[i] = -1; }
+    kernel void inv_set(device const int* sel [[buffer(0)]], device int* inv [[buffer(1)]], constant int& ns [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+        if ((int)i < ns) inv[sel[i]] = int(i); }
+    // Adam dla wszystkich n wierszy; gradient tylko dla widocznych (zwarty, wiersz j = inv[r]), pozostałe 0
+    kernel void adam_s(device float* p [[buffer(0)]], device const float* gs [[buffer(1)]], device const int* inv [[buffer(2)]], device float* m [[buffer(3)]],
+                       device float* v [[buffer(4)]], constant float& lr [[buffer(5)]], constant float& bc1 [[buffer(6)]], constant float& bc2s [[buffer(7)]],
+                       constant int& n [[buffer(8)]], constant int& k [[buffer(9)]], uint i [[thread_position_in_grid]]) {
+        if ((int)i >= n * k) return;
+        int r = i / k, j = inv[r]; float gg = j >= 0 ? gs[j * k + i % k] : 0.0f;
+        m[i] = 0.9f * m[i] + 0.1f * gg; v[i] = 0.999f * v[i] + 0.001f * gg * gg;
+        p[i] -= lr / bc1 * m[i] / (sqrt(v[i]) / bc2s + 1e-15f);
+    }
+    // sumy pudełkowe (bez dopełnienia w mianowniku: count_include_pad = False) - poziomo / pionowo, k = połowa okna
+    kernel void box_h(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant int& W [[buffer(2)]], constant int& H [[buffer(3)]],
+                      constant int& k [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+        if ((int)i >= W * H * nc) return; int c = i / (W * H), r = i % (W * H), y = r / W, x = r % W; float s = 0;
+        int a = max(0, x - k), b = min(W - 1, x + k); for (int j = a; j <= b; j++) s += in[c * W * H + y * W + j];
+        o[i] = s / float(b - a + 1);
+    }
+    kernel void box_v(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant int& W [[buffer(2)]], constant int& H [[buffer(3)]],
+                      constant int& k [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+        if ((int)i >= W * H * nc) return; int c = i / (W * H), r = i % (W * H), y = r / W, x = r % W; float s = 0;
+        int a = max(0, y - k), b = min(H - 1, y + k); for (int j = a; j <= b; j++) s += in[c * W * H + j * W + x];
+        o[i] = s / float(b - a + 1);
+    }
+    // jasność zdjęcia i jej kwadrat (do gładkości 7×7) oraz piksele z głębią interpolowaną (640×480 -> W×H najbliższy)
+    kernel void smooth_in(device const float* Y [[buffer(0)]], device const uchar* interp [[buffer(1)]], device float* o [[buffer(2)]],
+                          device float* oi [[buffer(3)]], constant int& W [[buffer(4)]], constant int& H [[buffer(5)]], constant int& hasI [[buffer(6)]],
+                          uint p [[thread_position_in_grid]]) {
+        int n = W * H; if ((int)p >= n) return;
+        float g = (Y[p] + Y[n + p] + Y[2 * n + p]) / 3.0f;
+        o[p] = g; o[n + p] = g * g;
+        int x = p % W, y = p / W; oi[p] = hasI ? float(interp[(y * 480 / H) * 640 + x * 640 / W]) : 0.0f;
+    }
+    struct LP { float tolr, rsm, xtol, xabs; float fx, fy, cx, cy; float R[9]; float t[3]; float campos[3]; int hasX; float l1w, nM, nCov; };
+    // gradienty strat w pikselu -> układ kafelków: gi (6 cech), gz (8 kanałów, tylko 6, 7), gT
+    kernel void grads(device const float* out [[buffer(0)]], device const float* outz [[buffer(1)]], device const float* T [[buffer(2)]],
+                      device const float* X [[buffer(3)]], device const float* Y [[buffer(4)]], device const float* Mf [[buffer(5)]],
+                      device const float* dX [[buffer(6)]], device const float* wsmap [[buffer(7)]], device const float* unused [[buffer(8)]],
+                      device const half* XZ [[buffer(9)]], device const half* XC [[buffer(10)]], device float* gi [[buffer(11)]],
+                      device float* gz [[buffer(12)]], device float* gT [[buffer(13)]], device atomic_float* acc [[buffer(14)]],
+                      constant LP& L [[buffer(15)]], constant int& W [[buffer(16)]], constant int& H [[buffer(17)]], constant int& tw [[buffer(18)]],
+                      uint p [[thread_position_in_grid]]) {
+        if ((int)p >= W * H) return;
+        int n = W * H, x = p % W, y = p / W, s = tidx(x, y, tw);
+        float m = Mf[p], T0 = T[s], a = max(1 - T0, 1e-4f), aw = (1 - T0 > 1e-4f) ? 1.0f : 0.0f;
+        float covm = (a > 0.5f ? 1.0f : 0.0f) * m;
+        // zdjęcie: L1 + SSIM (przez x = rgb·M + gt·(1-M))
+        for (int c = 0; c < 3; c++) {
+            float r = out[6 * s + c], g = Y[c * n + p], d = r - g;
+            float sg = d > 0 ? 1.0f : (d < 0 ? -1.0f : 0.0f);
+            gi[6 * s + c] = L.l1w * sg * m + dX[c * n + p] * m;
+        }
+        // zakres głębi
+        float D = outz[8 * s] / a, zn = outz[8 * s + 6], zf = outz[8 * s + 7];
+        bool okr = zf > 0 && zn > 0;
+        float wsm = wsmap[p];                                                // gładkość zdjęcia / udział interpolowanych - policzone na CPU w tle
+        float Dc = max(D, 0.05f), rel = okr ? (zf - zn) / Dc : 0.0f;
+        float wr = covm * (okr ? 1.0f : 0.0f) * wsm, gr = (rel - L.tolr >= 0 && okr) ? wr / Dc / max(L.nCov, 1.0f) : 0.0f;
+        atomic_fetch_add_explicit(&acc[4], max(rel - L.tolr, 0.0f) * wr, memory_order_relaxed);
+        for (int c = 0; c < 8; c++) gz[8 * s + c] = 0;
+        gz[8 * s + 6] = -gr; gz[8 * s + 7] = gr;
+        // kotwica XYZ: P = F / A, cel = kamera + Rᵀ (promień · z)
+        float gt_ = 0; for (int c = 0; c < 3; c++) gi[6 * s + 3 + c] = 0;
+        if (L.hasX) {
+            int q = (y * 240 / H) * 320 + x * 320 / W; float zt = float(XZ[q]), cf = float(XC[q]) * m * (zt > 0 ? 1.0f : 0.0f) * (a > 0.5f ? 1.0f : 0.0f);
+            if (cf > 0) {
+                float rx = ((float)x + 0.5f - L.cx) / L.fx * zt, ry = ((float)y + 0.5f - L.cy) / L.fy * zt, rz = zt;
+                float Pt[3], P[3], dd[3], e2 = 0;
+                for (int c = 0; c < 3; c++) { Pt[c] = L.campos[c] + rx * L.R[c] + ry * L.R[3 + c] + rz * L.R[6 + c]; P[c] = out[6 * s + 3 + c] / a; dd[c] = P[c] - Pt[c]; e2 += dd[c] * dd[c]; }
+                float nrm = sqrt(e2), e = nrm - (L.xtol * zt + L.xabs);
+                atomic_fetch_add_explicit(&acc[5], max(e, 0.0f) * cf, memory_order_relaxed);
+                atomic_fetch_add_explicit(&acc[6], cf, memory_order_relaxed);
+                if (e >= 0 && nrm > 0) {
+                    for (int c = 0; c < 3; c++) { float gP = cf * dd[c] / nrm; gi[6 * s + 3 + c] = gP / a; gt_ += gP * out[6 * s + 3 + c] / (a * a); }
+                }
+            }
+        }
+        gT[s] = gt_ * aw;                                                    // dL/dT = -dL/dA, dL/dA = -Σ gP·F/A²
+    }
+    kernel void ssim_dx(device const float* d [[buffer(0)]], device const float* X [[buffer(1)]], device const float* Y [[buffer(2)]],
+                        device float* o [[buffer(3)]], constant int& n [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+        if ((int)i >= 3 * n) return; o[i] = d[i] + 2 * X[i] * d[3 * n + i] + Y[i] * d[6 * n + i];
+    }
+    kernel void tend(device const int* ncon [[buffer(0)]], device int* te [[buffer(1)]], constant int& nt [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+        if ((int)t >= nt) return; int m = 0; for (int l = 0; l < 256; l++) m = max(m, ncon[t * 256 + l]); te[t] = m;
+    }
+    // skala gradientów XYZ (1 / Σcf znane dopiero po przejściu) dla kanałów 3..5 i T
+    kernel void xyz_norm(device float* gi [[buffer(0)]], device float* gT [[buffer(1)]], device const float* acc [[buffer(2)]], constant int& nt [[buffer(3)]],
+                         uint s [[thread_position_in_grid]]) {
+        if ((int)s >= nt) return; float k = 1.0f / max(acc[6], 1.0f);
+        for (int c = 3; c < 6; c++) gi[6 * s + c] *= k; gT[s] *= k;
+    }
+    kernel void dext(device const float* lrx [[buffer(0)]], device float* g [[buffer(1)]], device atomic_float* acc [[buffer(2)]], constant int& n [[buffer(3)]],
+                     constant float& lr0 [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+        if ((int)i >= n) return; float r = max(lrx[i] - lr0, 0.0f); g[i] = 2 * r / float(n);
+        atomic_fetch_add_explicit(&acc[7], r * r, memory_order_relaxed);
+    }
+    // po rasteryzacji wstecz: krycie (sigmoida), położenie z cech, kolor do projekcji; statystyki dogęszczania
+    kernel void post(device const int* sel [[buffer(0)]], device const float* dop [[buffer(1)]], device const float* op [[buffer(2)]],
+                     device const float* dft [[buffer(3)]], device float* gcol [[buffer(4)]], device float* dopac [[buffer(5)]],
+                     constant int& n [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+        if ((int)i >= n) return;
+        dopac[i] = dop[i] * op[i] * (1 - op[i]);                              // gradienty zwarte: wiersz i = i-ty widoczny
+        for (int k = 0; k < 3; k++) gcol[3 * i + k] = dft[6 * i + k];
+    }
+    kernel void post2(device const int* sel [[buffer(0)]], device const float* dft [[buffer(1)]], device float* dmeans [[buffer(2)]],
+                      device const float* dm2 [[buffer(3)]], device float* gacc [[buffer(4)]], device float* gcnt [[buffer(5)]],
+                      constant int& n [[buffer(6)]], constant float& hw [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+        if ((int)i >= n) return; int g = sel[i];
+        for (int k = 0; k < 3; k++) dmeans[3 * i + k] += dft[6 * i + 3 + k];
+        gacc[g] += sqrt(dm2[2 * i] * dm2[2 * i] + dm2[2 * i + 1] * dm2[2 * i + 1]) * hw; gcnt[g] += 1;
+    }
+    // Adam (jak torch: m, v, korekta obciążenia, eps 1e-15)
+    kernel void adam(device float* p [[buffer(0)]], device const float* g [[buffer(1)]], device float* m [[buffer(2)]], device float* v [[buffer(3)]],
+                     constant float& lr [[buffer(4)]], constant float& bc1 [[buffer(5)]], constant float& bc2s [[buffer(6)]], constant int& n [[buffer(7)]],
+                     uint i [[thread_position_in_grid]]) {
+        if ((int)i >= n) return;
+        float gg = g[i]; m[i] = 0.9f * m[i] + 0.1f * gg; v[i] = 0.999f * v[i] + 0.001f * gg * gg;
+        p[i] -= lr / bc1 * m[i] / (sqrt(v[i]) / bc2s + 1e-15f);
+    }
+    kernel void thick3(device float* ls3 [[buffer(0)]], constant int& n [[buffer(1)]], constant float& lo [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+        if ((int)i >= n) return; ls3[3 * i + 2] = min(max(ls3[3 * i + 2], lo), max(ls3[3 * i], ls3[3 * i + 1]));
+    }
+    """
+
+    struct LP {                                                                 // jak struct LP w kernelach
+        var tolr, rsm, xtol, xabs, fx, fy, cx, cy: Float
+        var R: (Float, Float, Float, Float, Float, Float, Float, Float, Float); var t: (Float, Float, Float); var campos: (Float, Float, Float)
+        var hasX: Int32; var l1w, nM, nCov: Float
+    }
+
+    let gpu = GPU.shared
+    var model: Gaussians
+    let S: String, cams: [[Double]], names: [String], train: [Int], K: [Float]
+    var mBufs: [String: MTLBuffer] = [:], vBufs: [String: MTLBuffer] = [:]
+    var gacc: MTLBuffer, gcnt: MTLBuffer
+    var photoStream: PhotoStream? = nil
+    var cap = 0                                                                 // pojemność buforów modelu i Adama (wiersze)
+    let gwin: MTLBuffer
+    var pool: [String: MTLBuffer] = [:]
+    var hotVals = [Float]()                                                     // robocze dogęszczania GPU (pojemność rośnie raz)
+
+    func buf(_ name: String, _ bytes: Int, zero: Bool = false) -> MTLBuffer {   // bufory robocze wielokrotnego użytku (rosną w razie potrzeby)
+        if let b = pool[name], b.length >= bytes { if zero { memset(b.contents(), 0, bytes) }; return b }
+        let b = gpu.zeros(max(bytes, 4)); pool[name] = b; return b
+    }
+
+    init(D: String) throws {
+        S = "\(D)/session"
+        let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(S)/index.json")))
+        cams = idx.images.map { $0.c2w }; names = idx.images.map { String($0.name.dropLast(4)) }
+        train = (try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(S)/split.json"))) as! [String: Any])["train"] as! [Int]
+        if let v = try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))) as? [String: Any], let w = v["width"] as? Int {
+            Trainer.W = min(1280, w); Trainer.H = Trainer.W * 3 / 4
+        }
+        K = idx.K.map { Float($0 * Double(Trainer.W) / Double(idx.tex[0])) }
+        model = try Gaussians(lsp: "\(S)/init/seed.lsp")
+        try gpu.load(Trainer.src); try gpu.load(Trainer.densSrc); try Render.kernels()
+        // projekcja wstecz z gradientami zwartymi (wiersz i = i-ty widoczny zamiast g): łatka kernela pbwd z Kernels/project.metal
+        var ps = try Paths.kernel("project")
+        for (o, n) in [("kernel void pbwd(", "kernel void pbwd_c("), ("dquats[4 * g + k]", "dquats[4 * i + k]"), ("ddc[3 * g + ch]", "ddc[3 * i + ch]"),
+                       ("drest[(g * KR + k) * 3 + ch]", "drest[(i * KR + k) * 3 + ch]"), ("dmeans[3 * g + k] = gp[k]; dls[3 * g + k] = gl[k];", "dmeans[3 * i + k] = gp[k]; dls[3 * i + k] = gl[k];")] {
+            guard ps.contains(o) else { throw Fail("łatka pbwd: brak \(o)") }
+            ps = ps.replacingOccurrences(of: o, with: n)
+        }
+        try gpu.load(ps)
+        let g = (0..<11).map { exp(-pow(Double($0) - 5, 2) / (2 * 1.5 * 1.5)) }, gs = g.reduce(0, +)
+        gwin = gpu.buf(g.map { Float($0 / gs) })
+        gacc = gpu.zeros(4); gcnt = gpu.zeros(4)                                // właściwe (na pojemność) w run()
+    }
+
+    func ensureAdam() {
+        for (nm, b) in params() where mBufs[nm] == nil || mBufs[nm]!.length < b.length { mBufs[nm] = gpu.zeros(b.length); vBufs[nm] = gpu.zeros(b.length) }
+    }
+
+    func dims() -> [(String, Int)] { [("means", 3), ("ls3", 3), ("quats", 4), ("opac", 1), ("dc", 3), ("rest", model.restK * 3)] }
+
+    func params() -> [(String, MTLBuffer)] { [("means", model.means), ("ls3", model.ls3), ("quats", model.quats), ("opac", model.opac), ("dc", model.dc), ("rest", model.rest)] }
+
+    /// Jeden krok: render, straty, gradienty, Adam. Zwraca (L1, SSIM) do logu.
+    func step(_ k: Int, _ it: Int, _ steps: Int, _ ext: Float) throws -> (Float, Float) {
+        let W = Trainer.W, H = Trainer.H, n = model.n, c = cams[k]
+        let R: [Float] = [c[0], c[4], c[8], c[1], c[5], c[9], c[2], c[6], c[10]].map { Float($0) }
+        let t: [Float] = (0..<3).map { i in Float(-(c[i] * c[3] + c[4 + i] * c[7] + c[8 + i] * c[11])) }
+        let campos = (0..<3).map { j in -(R[j] * t[0] + R[3 + j] * t[1] + R[6 + j] * t[2]) }
+        let cp: [Float] = R + t + K + [Float(W), Float(H)] + campos                // stałe kamery (setBytes, bez bufora)
+        // odrzucanie i wybór widocznych (skan na GPU)
+        let vis = buf("vis", n), visu = buf("visu", 4 * n), off = buf("off", 4 * n), tot = buf("tot", 4)
+        gpu.batch { cb in
+            gpu.run("cull", n, [model.means, model.ls3, cp, vis, Int32(n)], cmd: cb)
+            gpu.run("vis_u32", n, [vis, visu, Int32(n)], cmd: cb)
+            gpu.run1("scan_excl", [visu, off, Int32(n), tot], cmd: cb)
+        }
+        let ns = Int(tot.ptr(UInt32.self)[0]); let sel = buf("sel", 4 * ns)
+        let NPL = 11, ip: [Int32] = [Int32(ns), Int32(model.deg), Int32(model.restK), Int32(NPL)]
+        let m2 = buf("m2", ns * 8), con = buf("con", ns * 12), rad = buf("rad", ns * 4), z = buf("z", ns * 4), vis2 = buf("vis2", ns), pl = buf("pl", ns * NPL * 4)
+        let col = buf("col", ns * 12), nc = buf("nc", ns * 12), kd = buf("kd", ns * 4), lrx = buf("lrx", ns * 4), op = buf("op", ns * 4), ft = buf("ft", ns * 24)
+        gpu.batch { cb in
+            gpu.run("compact", n, [vis, off, sel, Int32(n)], cmd: cb)
+            gpu.run("pfwd", ns, [model.means, model.ls3, model.quats, model.dc, model.rest, sel, cp, ip, m2, con, rad, z, vis2, pl, col, nc, kd, lrx], cmd: cb)
+            gpu.run("gather_xyz", ns, [model.opac, sel, col, model.means, op, ft, Int32(ns)], cmd: cb)
+        }
+        let (gidx, starts, counts, _) = try TileSort.bin(m2, rad, vis2, kd, n: ns, W: W, H: H)
+        let tw = (W + 15) / 16, th = (H + 15) / 16, nt = tw * th, F = 6
+        let out = buf("out", nt * 256 * F * 4), outz = buf("outz", nt * 256 * 32), T = buf("T", nt * 256 * 4), ncon = buf("ncon", nt * 256 * 4)
+        let imax = buf("imax", nt * 256 * 12), zc = buf("zc", nt * 256 * 4, zero: true), cam: [Float] = K + [0.1, 1.5]
+        // zdjęcie, maska, mapy klatki
+        let fr = photoStream!.take(it - 1); defer { photoStream!.release() }       // klatka przygotowana w tle (bufory Metal, bez kopii)
+        let gt8 = fr.gt, mb = fr.mask, wsmB = fr.wsm, hasX = fr.hasX, XZ = fr.xz, XC = fr.xc
+        let npx = W * H, Wo = W - 10, Ho = H - 10, nm = Wo * Ho
+        let X = buf("X", 12 * npx), Y = buf("Y", 12 * npx), Mf = buf("Mf", 4 * npx), acc = buf("acc", 64, zero: true)
+        let gcf = buf("gcf", 36 * nm)
+        let dX = buf("dX", 12 * npx)
+        let gi = buf("gi", nt * 256 * F * 4), gz = buf("gz", nt * 256 * 32), gT = buf("gT", nt * 256 * 4)
+        gpu.batch { cb in
+            gpu.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, zc, imax], cmd: cb)
+            gpu.run("prep", npx, [out, T, gt8, mb, X, Y, Mf, acc, Int32(W), Int32(H), Int32(tw)], cmd: cb)
+        }
+        let a0 = acc.floats(3); let nM = a0[0], nCov = a0[1]
+        let dLdS = Float(-0.2 / Double(3 * nm)); _ = Ho
+        var lp = LP(tolr: Trainer.RANGE_TOL, rsm: Trainer.RANGE_SMOOTH, xtol: Trainer.XYZC_TOL, xabs: Trainer.XYZC_ABS, fx: K[0], fy: K[1], cx: K[2], cy: K[3],
+                    R: (R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8]), t: (t[0], t[1], t[2]), campos: (campos[0], campos[1], campos[2]), hasX: hasX ? 1 : 0,
+                    l1w: 0.8 / (max(nM, 1) * 3), nM: nM, nCov: nCov)
+        let lpb = Data(bytes: &lp, count: MemoryLayout<LP>.stride)
+        let glrx = buf("glrx", ns * 4)
+        gpu.batch { cb in
+            gpu.run("ssim_fwd", 3 * nm, [X, Y, gcf, acc, gwin, Int32(W), Int32(H), dLdS], cmd: cb)
+            gpu.run("ssim_bwd", 3 * npx, [gcf, X, Y, dX, gwin, Int32(W), Int32(H)], cmd: cb)
+            gpu.run("grads", npx, [out, outz, T, X, Y, Mf, dX, wsmB, wsmB, XZ, XC, gi, gz, gT, acc, lpb, Int32(W), Int32(H), Int32(tw)], cmd: cb)
+            gpu.run("xyz_norm", nt * 256, [gi, gT, acc, Int32(nt * 256)], cmd: cb)
+            gpu.run("dext", ns, [lrx, glrx, acc, Int32(ns), Float(log(Trainer.DEXT_RATIO))], cmd: cb)
+        }
+        // wstecz
+        let dm = buf("dm", ns * 8, zero: true), dcn = buf("dcn", ns * 12, zero: true), dop = buf("dop", ns * 4, zero: true), dft = buf("dft", ns * 24, zero: true)
+        let dpl = buf("dpl", ns * NPL * 4, zero: true), dmabs = buf("dmabs", ns * 8, zero: true), tend = buf("tend", nt * 4)
+        let gcol = buf("gcol", ns * 12), zero3 = buf("zero3", ns * 12, zero: true), zero1 = buf("zero1", ns * 4, zero: true)
+        var grads = [String: MTLBuffer]()
+        for (nm_, k_) in dims() { grads[nm_] = buf("g_" + nm_, 4 * k_ * ns) }   // gradienty zwarte: tylko widoczne (pbwd_c / post zapisują każdy wiersz)
+        let inv = buf("inv", 4 * n)
+        gpu.batch { cb in
+            gpu.run("tend", nt, [ncon, tend, Int32(nt)], cmd: cb)
+            gpu.runGroups("bwd4", nt, 256, [m2, con, op, ft, pl, gidx, starts, tend, gi, gz, gT, T, ncon, dm, dcn, dop, dft, dpl, Int32(tw), Int32(F), cam, zc, imax, dmabs], cmd: cb)
+            gpu.run("post", ns, [sel, dop, op, dft, gcol, grads["opac"]!, Int32(ns)], cmd: cb)
+            gpu.run("inv_fill", n, [inv, Int32(n)], cmd: cb); gpu.run("inv_set", ns, [sel, inv, Int32(ns)], cmd: cb)
+            gpu.run("pbwd_c", ns, [model.means, model.ls3, model.quats, model.dc, model.rest, sel, cp, ip, dm, dcn, zero1, dpl, gcol, zero3,
+                                 grads["means"]!, grads["ls3"]!, grads["quats"]!, grads["dc"]!, grads["rest"]!, glrx], cmd: cb)
+            gpu.run("post2", ns, [sel, dft, grads["means"]!, dm, gacc, gcnt, Int32(ns), Float(W) / 2], cmd: cb)
+            // Adam
+            let tt = Float(it), bc1 = 1 - pow(Float(0.9), tt), bc2s = sqrt(1 - pow(Float(0.999), tt))
+            for (nm_, b) in params() {
+                let k_ = dims().first { $0.0 == nm_ }!.1
+                let lr: Float = nm_ == "means" ? Trainer.LR_MEAN * ext * pow(Trainer.LR_FINAL, Float(it) / Float(steps)) : nm_ == "ls3" ? Trainer.LR_SCALE :
+                    nm_ == "quats" ? Trainer.LR_ROT : nm_ == "opac" ? Trainer.LR_OPAC : nm_ == "dc" ? Trainer.LR_DC : Trainer.LR_DC / 20
+                if k_ > 0 { gpu.run("adam_s", n * k_, [b, grads[nm_]!, inv, mBufs[nm_]!, vBufs[nm_]!, lr, bc1, bc2s, Int32(n), Int32(k_)], cmd: cb) }
+            }
+            gpu.run("qnorm", n, [model.quats, Int32(n)], cmd: cb)
+            gpu.run("thick3", n, [model.ls3, Int32(n), Trainer.LOG_THIN], cmd: cb)
+        }
+        if let dp = ProcessInfo.processInfo.environment["LSP_DUMP_GRADS"], it == 1 {    // diagnostyka: gradienty pierwszego kroku
+            let sp = sel.ptr(Int32.self)
+            for (nm_, k_) in dims() {                                            // zwarte -> pełne (n wierszy) do porównania z Pythonem
+                var full = [Float](repeating: 0, count: k_ * n); let gp = grads[nm_]!.ptr(Float.self)
+                for i in 0..<ns { for c in 0..<k_ { full[Int(sp[i]) * k_ + c] = gp[i * k_ + c] } }
+                try full.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(dp)_\(nm_).f32")) }
+            }
+            try Data(bytes: dm.contents(), count: ns * 8).write(to: URL(fileURLWithPath: "\(dp)_m2.f32"))
+            try Data(bytes: gi.contents(), count: nt * 256 * F * 4).write(to: URL(fileURLWithPath: "\(dp)_gi.f32"))
+            try Data(bytes: gz.contents(), count: nt * 256 * 32).write(to: URL(fileURLWithPath: "\(dp)_gz.f32"))
+            try Data(bytes: gT.contents(), count: nt * 256 * 4).write(to: URL(fileURLWithPath: "\(dp)_gT.f32"))
+            try Data(bytes: sel.contents(), count: ns * 4).write(to: URL(fileURLWithPath: "\(dp)_sel.i32"))
+            print("gradienty kroku 1 (klatka \(k)) -> \(dp)_*"); exit(0)
+        }
+        let a = acc.floats(8)
+        return (a[2] / max(nM, 1) / 3, a[3] / Float(3 * nm))
+    }
+
+    func run(steps: Int, out: String) throws {
+        let t0 = Date()
+        if model.deg < Trainer.SH_DEG {                                         // SH stopnia 3 (nowe współczynniki 0)
+            let kr = (Trainer.SH_DEG + 1) * (Trainer.SH_DEG + 1) - 1, old = model.restK, nb = gpu.zeros(4 * model.n * kr * 3)
+            if old > 0 { let s = model.rest.ptr(Float.self), d = nb.ptr(Float.self); for i in 0..<model.n { for k in 0..<(old * 3) { d[i * kr * 3 + k] = s[i * old * 3 + k] } } }
+            model.rest = nb; model.restK = kr; model.deg = Trainer.SH_DEG
+        }
+        // pojemność: start × 1.25 (do MAX_GAUSS, ale nie mniej niż start - splat startowy bywa większy niż MAX_GAUSS, wtedy bez dogęszczania),
+        // rośnie ×1.5 w razie potrzeby (rzadko)
+        cap = max(model.n, min(Trainer.MAX_GAUSS, Int(Double(model.n) * 1.25)))
+        model.reserve(cap); gacc = gpu.zeros(4 * cap); gcnt = gpu.zeros(4 * cap)
+        let mh = model.meansHost(), n0 = model.n
+        var mu = [0.0, 0.0, 0.0]; for i in 0..<n0 { for c in 0..<3 { mu[c] += Double(mh[3 * i + c]) } }; mu = mu.map { $0 / Double(n0) }
+        var dist = [Double](repeating: 0, count: n0)
+        for i in 0..<n0 { var s2 = 0.0; for c in 0..<3 { let d = Double(mh[3 * i + c]) - mu[c]; s2 += d * d }; dist[i] = s2.squareRoot() }
+        let ext = Float(median(dist) * 2)
+        print("start: \(model.n) gaussianów z \(S)/init/seed.lsp")
+        ensureAdam()
+        var densT = 0.0, densN = 0
+        var rng = SplitMix(0), srng = SplitMix(1), order = [Int](), schedule = [Int]()     // kolejność klatek z góry (strumień zdjęć czyta ją w tle)
+        for _ in 0..<steps { if order.isEmpty { order = rng.permutation(train) }; schedule.append(order.removeLast()) }
+        photoStream = PhotoStream(S: S, names: names, schedule: schedule, W: Trainer.W, H: Trainer.H, rsm: Trainer.RANGE_SMOOTH,
+                                  win: max(3, Int(Double(Trainer.RANGE_WIN) * Double(Trainer.W) / 640) | 1))
+        print("klatek treningowych \(train.count); dane klatek przygotowywane w tle")
+        var tp = Date(); var l1s: Float = 0, sss: Float = 0
+        for it in 1...steps {
+            let k = schedule[it - 1]
+            let (l1, ss) = try autoreleasepool { try step(k, it, steps, ext) }; l1s += l1; sss += ss
+            if Trainer.DENSIFY_FROM <= it && it <= Trainer.DENSIFY_UNTIL && it % Trainer.DENSIFY_EVERY == 0 {
+                let td = Date()
+                let (pr, cl, sp) = autoreleasepool { densifyGPU(ext, &srng) }             // stare bufory zwalniane od razu (inaczej wyciek GB co 200 kroków)
+                densT += Date().timeIntervalSince(td); densN += 1
+                if it % (Trainer.DENSIFY_EVERY * 10) == 0 { print("  dogęszczanie \(it): usunięte \(pr), klony \(cl), podziały \(sp) -> \(model.n)") }
+            }
+            if it % 100 == 0 {
+                Progress.report(Double(it) / Double(steps))
+                var ti = mach_task_basic_info(); var cnt = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
+                _ = withUnsafeMutablePointer(to: &ti) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(cnt)) { task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &cnt) } }
+                print(String(format: "postęp: krok %d/%d, %.3f s/krok, gaussianów %d, L1 %.4f, SSIM %.4f; pamięć: proces %.2f GB, GPU %.2f GB", it, steps, Date().timeIntervalSince(tp) / 100,
+                             model.n, l1s / 100, sss / 100, Double(ti.resident_size) / 1e9, Double(gpu.dev.currentAllocatedSize) / 1e9))
+                tp = Date(); l1s = 0; sss = 0
+            }
+        }
+        try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
+        try model.save(lsp: "\(out)/splat_\(String(format: "%05d", steps)).lsp")
+        try model.save(ply: "\(out)/splat_\(String(format: "%05d", steps)).ply")
+        print(String(format: "dogęszczanie: %d razy, średnio %.3f s", densN, densT / Double(max(densN, 1))))
+        print(String(format: "GOTOWE: %d gaussianów -> %@; %.0f s", model.n, out, Date().timeIntervalSince(t0)))
+    }
+}

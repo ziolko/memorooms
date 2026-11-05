@@ -1,0 +1,750 @@
+// Okno programu (livesplat bez argumentów) dla osób nietechnicznych, po angielsku, bez żargonu: ekran startowy (wybór filmu, wskazówki
+// nagrywania, zapisane miejsca), film wybrany (miniatura, szacowany czas), praca (4 etapy zamiast 10 kroków, klatki filmu na ekranie,
+// czas do końca, szczegóły schowane), gotowe (spacer po miejscu, Preview.swift). Przetwarzanie: `livesplat run` jako proces potomny
+// (ten sam plik wykonywalny; postęp z wierszy "@@P" i znaczników kroków Pipeline). Okno tworzone przez AppKit (WindowGroup SwiftUI
+// w programie spoza pakietu .app czasem nie otwiera okna).
+import AVFoundation
+import AppKit
+import CoreImage
+import ImageIO
+import SwiftUI
+import UniformTypeIdentifiers
+import UserNotifications
+
+enum Brand {
+    static let name = "Lived In"
+    static let tagline = "Keep the places you've lived in. Walk through them again, years from now."
+    /// Miejsca: ~/Library/Application Support/Lived In/Places/<nazwa> (dawne przebiegi z ~/LiveSplat też widoczne).
+    static var places: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("\(name)/Places") }
+    static var legacy: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("LiveSplat") }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var window: NSWindow!
+    var app: AppModel!
+    func applicationDidFinishLaunching(_ n: Notification) {
+        MainActor.assumeIsolated {
+            app = AppModel()
+            window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+            window.title = Brand.name; window.titlebarAppearsTransparent = true; window.minSize = NSSize(width: 900, height: 640)
+            window.contentView = NSHostingView(rootView: RootView().environmentObject(app).environmentObject(app.job))
+            window.center(); window.setFrameAutosaveName("main")
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
+            if let p = ProcessInfo.processInfo.environment["LIVESPLAT_SHOT"] {        // diagnostyka: zrzut okna (bez warstw Metal) po 4 s
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [app, window] in
+                    guard let app, let s = window?.contentView?.bounds.size else { return }
+                    let v: AnyView = app.screen == .home ? AnyView(HomeView(scroll: false)) : AnyView(RootView())
+                    let r = ImageRenderer(content: v.environmentObject(app).environmentObject(app.job).frame(width: s.width).background(Color(nsColor: .windowBackgroundColor))); r.scale = 2
+                    if let im = r.nsImage, let t = im.tiffRepresentation, let b = NSBitmapImageRep(data: t) {
+                        try? b.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: p))
+                    }
+                }
+            }
+        }
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
+    func applicationWillTerminate(_ n: Notification) { MainActor.assumeIsolated { app?.job.stop() } }
+}
+
+/// Uruchomienie okna (z main.swift).
+@MainActor func runGUI() -> Never {
+    let a = NSApplication.shared, d = AppDelegate()
+    a.setActivationPolicy(.regular); a.delegate = d
+    let menu = NSMenu(), item = NSMenuItem(), sub = NSMenu()                  // menu programu: Ukryj (⌘H), Zakończ (⌘Q)
+    sub.addItem(withTitle: "Hide \(Brand.name)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+    sub.addItem(withTitle: "Quit \(Brand.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    item.submenu = sub; menu.addItem(item); a.mainMenu = menu
+    withExtendedLifetime(d) { a.run() }
+    exit(0)
+}
+
+// MARK: - miejsca
+
+/// Zapisane miejsce: folder z wynikami przebiegu.
+struct Place: Identifiable, Equatable {
+    let dir: URL
+    var id: String { dir.path }
+    var title: String
+    var created: Date
+    var done: Bool { FileManager.default.fileExists(atPath: splat) }
+    var splat: String { dir.path + "/splat/splat_10000.lsp" }
+    var thumb: URL { dir.appendingPathComponent("thumb.jpg") }
+    /// Poziomy kąt widzenia filmu (°) z obiektywu zmierzonego przez COLMAP (video.json po kroku 3); wcześniej nil (jest tylko założone 95°).
+    var fieldOfView: Double? {
+        guard FileManager.default.fileExists(atPath: dir.path + "/.done_colmap"),
+              let v = (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("video.json")))) as? [String: Any],
+              let w = v["width"] as? Double ?? (v["width"] as? Int).map(Double.init), let f = v["f"] as? Double, f > 0 else { return nil }
+        return 2 * atan(w / 2 / f) * 180 / .pi
+    }
+    /// Film nie z obiektywu 0,5× (kąt < 80°; ultraszeroki iPhone'a ~95-100°, główny 1× ~65°): działa, ale pokrycie pokoju zwykle słabsze.
+    var narrowLens: Bool { (fieldOfView ?? 95) < 80 }
+    static let narrowNote = "This video was filmed with the 1× camera. It will still work, but the 0.5× camera usually gives a more complete place."
+
+    var video: String? {
+        if let i = (try? Data(contentsOf: dir.appendingPathComponent("place.json"))).flatMap({ try? JSONDecoder().decode(PlaceInfo.self, from: $0) }) { return i.video }
+        return (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("video.json")))).flatMap { ($0 as? [String: Any])?["source"] as? String }
+    }
+}
+
+struct PlaceInfo: Codable { let title: String; let video: String; let created: Date }
+
+enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) }
+
+@MainActor final class AppModel: ObservableObject {
+    @Published var screen = Screen.home
+    @Published var places = [Place]()
+    @Published var notice: String? = nil
+    let job = Job()
+
+    init() {
+        reload()
+        let a = CommandLine.arguments                                         // livesplat gui <folder>: od razu to miejsce
+        if a.count > 2 && a[1] == "gui" {
+            let p = place(URL(fileURLWithPath: a[2]))
+            if ProcessInfo.processInfo.environment["LIVESPLAT_DEMO"] == "working" { job.demo(p.dir); screen = .working(p) }   // diagnostyka: ekran pracy
+            else if p.done { screen = .viewing(p) } else { job.show(p.dir); screen = .working(p) }
+        }
+        job.onFinish = { [weak self] ok in
+            guard let self, case .working(let p) = self.screen else { self?.reload(); return }
+            self.reload()
+            if ok { self.screen = .viewing(p); self.notify("Your place is ready", "\(p.title) is ready to walk through.") }
+        }
+    }
+
+    func place(_ d: URL) -> Place {
+        let info = (try? Data(contentsOf: d.appendingPathComponent("place.json"))).flatMap { try? JSONDecoder().decode(PlaceInfo.self, from: $0) }
+        let made = (try? FileManager.default.attributesOfItem(atPath: d.path)[.creationDate] as? Date) ?? Date()
+        return Place(dir: d, title: info?.title ?? d.lastPathComponent, created: info?.created ?? made)
+    }
+
+    func reload() {
+        let fm = FileManager.default
+        var out = [Place]()
+        for base in [Brand.places, Brand.legacy] {
+            for n in (try? fm.contentsOfDirectory(atPath: base.path)) ?? [] {
+                let d = base.appendingPathComponent(n)
+                if fm.fileExists(atPath: d.path + "/place.json") || fm.fileExists(atPath: d.path + "/run.log") {
+                    let p = place(d); out.append(p)
+                    if !fm.fileExists(atPath: p.thumb.path), let v = p.video, fm.fileExists(atPath: v) {   // brak miniatury: z filmu, potem odświeżenie
+                        Thumbs.save(URL(fileURLWithPath: v), to: p.thumb) { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
+                    }
+                }
+            }
+        }
+        places = out.sorted { $0.created > $1.created }
+    }
+
+    func choose(_ u: URL) { screen = .chosen(u) }
+
+    /// Nowe miejsce z filmu: folder, miniatura, opis; start przetwarzania.
+    func start(_ video: URL) {
+        let title = video.deletingPathExtension().lastPathComponent
+        var d = Brand.places.appendingPathComponent(title), k = 2
+        while FileManager.default.fileExists(atPath: d.path) { d = Brand.places.appendingPathComponent("\(title) \(k)"); k += 1 }
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(PlaceInfo(title: title, video: video.path, created: Date())).write(to: d.appendingPathComponent("place.json"))
+        Thumbs.save(video, to: d.appendingPathComponent("thumb.jpg"))
+        let p = place(d); reload()
+        screen = .working(p); job.start(video: video, dir: d)
+    }
+
+    /// Dokończenie przerwanego miejsca (gotowe kroki pomijane).
+    func resume(_ p: Place) {
+        guard let v = p.video, FileManager.default.fileExists(atPath: v) else { job.failedStep = "frames"; screen = .working(p); return }
+        screen = .working(p); job.start(video: URL(fileURLWithPath: v), dir: p.dir)
+    }
+
+    func open(_ p: Place) {
+        if p.done { screen = .viewing(p) }
+        else if job.running { if job.isFor(p) { screen = .working(p) } else { notice = "Another place is being created right now. You can continue “\(p.title)” when it's done." } }
+        else { job.show(p.dir); screen = .working(p) }                       // bez startu: „Continue” / „Try again” na ekranie miejsca
+    }
+
+    func trash(_ p: Place) { try? FileManager.default.trashItem(at: p.dir, resultingItemURL: nil); reload() }
+
+    func notify(_ title: String, _ body: String) {
+        guard Bundle.main.bundleIdentifier != nil, !NSApp.isActive else { return }
+        let c = UNMutableNotificationContent(); c.title = title; c.body = body; c.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+    }
+}
+
+enum Thumbs {
+    /// Kadr z 3. sekundy filmu jako JPEG (miniatura miejsca).
+    static func save(_ video: URL, to out: URL, done: (@Sendable () -> Void)? = nil) {
+        let g = AVAssetImageGenerator(asset: AVURLAsset(url: video)); g.appliesPreferredTrackTransform = true; g.maximumSize = CGSize(width: 960, height: 960)
+        g.generateCGImageAsynchronously(for: CMTime(seconds: 3, preferredTimescale: 600)) { im, _, _ in
+            guard let im, let d = CGImageDestinationCreateWithURL(out as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+            CGImageDestinationAddImage(d, im, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary); CGImageDestinationFinalize(d)
+            done?()
+        }
+    }
+    static func duration(_ video: URL) async -> Double { (try? await AVURLAsset(url: video).load(.duration).seconds) ?? 0 }
+}
+
+// MARK: - przebieg
+
+/// Przebieg pipeline'u w procesie potomnym: kroki, postęp, dziennik.
+@MainActor final class Job: ObservableObject {
+    enum State { case pending, running, done, skipped, failed }
+    struct Step: Identifiable { let id: String; let weight: Double; var state = State.pending; var frac = 0.0 }
+    /// Etap widoczny dla użytkownika: nazwa, opis, symbol, kroki pipeline'u.
+    struct Stage { let title: String; let detail: String; let symbol: String; let steps: [String] }
+    // wagi = typowy czas kroku (s, IMG_0912) - do łącznego postępu i czasu do końca
+    static let plan: [(String, Double)] = [("frames", 10), ("masks", 75), ("colmap", 1170), ("scale", 3), ("session", 15), ("depth", 300), ("split", 9),
+                                          ("depth_cons", 20), ("init", 105), ("train", 790)]
+    static let stages = [
+        Stage(title: "Watching your video", detail: "Picking the sharpest moments and leaving out people.", symbol: "film", steps: ["frames", "masks"]),
+        Stage(title: "Retracing your steps", detail: "Working out where you stood and where you looked.", symbol: "figure.walk", steps: ["colmap", "scale", "session"]),
+        Stage(title: "Measuring the room", detail: "Finding how far away every wall and object is.", symbol: "ruler", steps: ["depth", "split", "depth_cons"]),
+        Stage(title: "Rebuilding your place", detail: "Shaping the room in 3D until it looks just like your video.", symbol: "cube.transparent", steps: ["init", "train"]),
+    ]
+
+    @Published var steps = Job.plan.map { Step(id: $0.0, weight: $0.1) }
+    @Published var log = [String]()
+    @Published var running = false
+    @Published var failedStep: String? = nil
+    @Published var started: Date? = nil
+    @Published var now = Date()
+    var dir: URL? = nil
+    /// Czy przebieg dotyczy tego miejsca (porównanie ścieżek: URL folderu ma końcowe „/” albo nie, zależnie od tego, czy folder już istniał).
+    func isFor(_ p: Place) -> Bool { dir.map { $0.standardizedFileURL.path == p.dir.standardizedFileURL.path } ?? false }
+    var onFinish: ((Bool) -> Void)? = nil
+    var startFrac = 0.0
+    private var proc: Process? = nil
+    private var buf = Data()
+    private var timer: Timer? = nil
+    private var stopping = false
+
+    var overall: Double { steps.reduce(0) { $0 + $1.weight * ($1.state == .done || $1.state == .skipped ? 1 : $1.frac) } / steps.reduce(0) { $0 + $1.weight } }
+    var elapsed: Double { started.map { now.timeIntervalSince($0) } ?? 0 }
+    /// Czas do końca z tempa tego przebiegu (po pierwszej minucie), wcześniej nil.
+    var eta: Double? { let d = overall - startFrac; guard running, d > 0.01, elapsed > 60 else { return nil }; return elapsed / d * (1 - overall) }
+
+    func stageFrac(_ s: Stage) -> Double {
+        let st = steps.filter { s.steps.contains($0.id) }, w = st.reduce(0) { $0 + $1.weight }
+        return st.reduce(0) { $0 + $1.weight * ($1.state == .done || $1.state == .skipped ? 1 : $1.frac) } / w
+    }
+    func stageState(_ s: Stage) -> State {
+        let st = steps.filter { s.steps.contains($0.id) }
+        if st.contains(where: { $0.state == .failed }) { return .failed }
+        if st.allSatisfy({ $0.state == .done || $0.state == .skipped }) { return .done }
+        if running && st.contains(where: { $0.state == .running || $0.state == .done || $0.state == .skipped }) { return .running }
+        return .pending
+    }
+
+    /// Błąd po ludzku: co się stało i co zrobić.
+    var problem: (String, String)? {
+        guard let f = failedStep else { return nil }
+        switch f {
+        case "frames": return ("We couldn't open this video.", "Try another video file, or record a new one with your phone's camera app.")
+        case "colmap", "scale", "session":
+            return ("We couldn't retrace how you moved.", "This usually means the video moves too fast or the room is too dark. Try recording again: walk slowly, turn gently, and switch on the lights.")
+        case "stopped": return ("Paused.", "You can continue any time - everything finished so far is kept.")
+        default: return ("Something went wrong.", "Try again. If it keeps happening, record the room again.")
+        }
+    }
+
+    /// Stan pokazowy (zrzut ekranu pracy bez liczenia): dwa etapy gotowe, trzeci w połowie, 25 min od startu.
+    func demo(_ d: URL) {
+        dir = d
+        for i in steps.indices { steps[i].state = i < 5 ? .done : i == 5 ? .running : .pending; steps[i].frac = i == 5 ? 0.5 : 0 }
+        running = true; started = Date().addingTimeInterval(-1500); now = Date()
+    }
+
+    /// Stan miejsca bez uruchamiania: kroki ze znaczników, ostatni błąd z run.log (krok przerwany), inaczej wstrzymane.
+    func show(_ d: URL) {
+        guard !running else { return }
+        dir = d; log = []; started = nil
+        for i in steps.indices { steps[i].state = FileManager.default.fileExists(atPath: d.path + "/.done_\(steps[i].id)") ? .done : .pending; steps[i].frac = 0 }
+        let run = (try? String(contentsOfFile: d.path + "/run.log", encoding: .utf8)) ?? ""
+        var failed: String? = nil
+        for l in run.split(separator: "\n") {
+            if l.contains("== livesplat") { failed = nil }
+            if let r = l.range(of: "BŁĄD: krok ") { failed = String(l[r.upperBound...].prefix { $0 != " " }).replacingOccurrences(of: "-", with: "_") }
+        }
+        if let f = failed, let i = steps.firstIndex(where: { $0.id == f }) { steps[i].state = .failed; failedStep = f } else { failedStep = "stopped" }
+    }
+
+    func start(video: URL, dir d: URL) {
+        guard !running else { return }
+        dir = d; log = []; failedStep = nil
+        for i in steps.indices {
+            steps[i].state = FileManager.default.fileExists(atPath: d.path + "/.done_\(steps[i].id)") ? .skipped : .pending; steps[i].frac = 0
+        }
+        let p = Process()
+        p.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        p.arguments = ["run", video.path, d.path]
+        var env = ProcessInfo.processInfo.environment
+        env["LIVESPLAT_PROGRESS"] = "1"; env["LIVESPLAT_MODELS"] = Paths.models
+        p.environment = env; p.currentDirectoryURL = d
+        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let data = h.availableData
+            Task { @MainActor in self?.feed(data) }
+        }
+        p.terminationHandler = { [weak self] pr in
+            let code = pr.terminationStatus
+            Task { @MainActor in self?.ended(code) }
+        }
+        do { try p.run() } catch { failedStep = "unknown"; return }
+        proc = p; running = true; started = Date(); now = Date(); startFrac = overall
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.now = Date() } }
+    }
+
+    /// Zatrzymanie całego drzewa procesów: przebieg -> proces kroku -> COLMAP (od liści, żeby nic nie zostało osierocone).
+    func stop() {
+        guard let p = proc, p.isRunning else { return }
+        func children(_ pid: Int32) -> [Int32] {
+            let k = Process(), o = Pipe(); k.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep"); k.arguments = ["-P", "\(pid)"]; k.standardOutput = o
+            guard (try? k.run()) != nil else { return [] }
+            k.waitUntilExit()
+            return String(decoding: o.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: "\n").compactMap { Int32($0) }
+        }
+        func tree(_ pid: Int32) -> [Int32] { children(pid).flatMap { tree($0) } + [pid] }
+        stopping = true
+        for pid in tree(p.processIdentifier) { kill(pid, SIGTERM) }
+    }
+
+    private func feed(_ data: Data) {
+        if data.isEmpty { return }
+        buf.append(data)
+        while let nl = buf.firstIndex(of: 10) {
+            let line = String(decoding: buf[buf.startIndex..<nl], as: UTF8.self); buf.removeSubrange(buf.startIndex...nl)
+            handle(line)
+        }
+    }
+
+    private func handle(_ line: String) {
+        if line.hasPrefix("@@P ") {
+            if let f = Double(line.dropFirst(4)), let i = steps.firstIndex(where: { $0.state == .running }) { steps[i].frac = f }
+            return
+        }
+        log.append(line); if log.count > 400 { log.removeFirst(log.count - 400) }
+        // znaczniki Pipeline: "HH:mm:ss START x", "HH:mm:ss OK x (N s)", "pominięty (zrobiony): x"
+        let body = line.count > 9 && line.dropFirst(2).hasPrefix(":") ? String(line.dropFirst(9)) : line
+        if body.hasPrefix("START "), let i = steps.firstIndex(where: { $0.id == String(body.dropFirst(6)) }) { steps[i].state = .running; steps[i].frac = 0 }
+        else if body.hasPrefix("OK "), let n = body.dropFirst(3).split(separator: " ").first, let i = steps.firstIndex(where: { $0.id == n }) { steps[i].state = .done; steps[i].frac = 1 }
+        else if body.hasPrefix("pominięty (zrobiony): "), let i = steps.firstIndex(where: { $0.id == String(body.dropFirst(22)) }) { steps[i].state = .skipped }
+    }
+
+    private func ended(_ code: Int32) {
+        if !buf.isEmpty { handle(String(decoding: buf, as: UTF8.self)); buf = Data() }
+        running = false; timer?.invalidate(); timer = nil; now = Date(); proc = nil
+        let ok = code == 0 && steps.allSatisfy { $0.state == .done || $0.state == .skipped }
+        if !ok {
+            let f = steps.first { $0.state == .running }
+            for i in steps.indices where steps[i].state == .running { steps[i].state = .failed }
+            failedStep = stopping ? "stopped" : f?.id ?? "unknown"
+        }
+        stopping = false
+        onFinish?(ok)
+    }
+}
+
+func humanTime(_ s: Double) -> String {
+    let m = Int((s / 60).rounded())
+    if m < 1 { return "less than a minute" }
+    if m < 60 { return m == 1 ? "about 1 minute" : "about \(m) minutes" }
+    let h = m / 60, r = (m % 60 + 2) / 5 * 5
+    return "about \(h) hour\(h > 1 ? "s" : "")" + (r > 0 && r < 60 ? " \(r) minutes" : "")
+}
+
+// MARK: - widoki
+
+struct RootView: View {
+    @EnvironmentObject var app: AppModel
+    var body: some View {
+        Group {
+            switch app.screen {
+            case .home: HomeView()
+            case .chosen(let u): ChosenView(video: u)
+            case .working(let p): WorkingView(place: p)
+            case .viewing(let p): PlaceViewer(place: p) { app.reload(); app.screen = .home }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .animation(.easeInOut(duration: 0.25), value: app.screen)
+    }
+}
+
+/// Wybór filmu (okno systemowe).
+@MainActor func pickVideo() -> URL? {
+    let p = NSOpenPanel(); p.allowedContentTypes = [.movie]; p.message = "Choose a video of the place you want to keep"; p.prompt = "Choose"
+    return p.runModal() == .OK ? p.url : nil
+}
+
+struct HomeView: View {
+    @EnvironmentObject var app: AppModel
+    @State var dropping = false
+    var scroll = true                                                         // false: bez przewijania (zrzut diagnostyczny)
+    var body: some View { if scroll { ScrollView { content } } else { content } }
+    var content: some View {
+            VStack(spacing: 34) {
+                VStack(spacing: 14) {
+                    Image(systemName: "house.lodge").font(.system(size: 56, weight: .light)).foregroundStyle(.tint)
+                    Text(Brand.name).font(.system(size: 40, weight: .semibold, design: .rounded))
+                    Text(Brand.tagline).font(.title3).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }.padding(.top, 36)
+                VStack(spacing: 14) {
+                    Button { if let u = pickVideo() { app.choose(u) } } label: {
+                        Label("Choose a video", systemImage: "video.badge.plus").font(.title3.weight(.medium)).padding(.horizontal, 26).padding(.vertical, 12)
+                    }.buttonStyle(.borderedProminent).controlSize(.large).buttonBorderShape(.capsule)
+                    Text("or drop a video here").foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: 640).padding(30)
+                .background(RoundedRectangle(cornerRadius: 22).strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                    .foregroundStyle(dropping ? Color.accentColor : Color.secondary.opacity(0.35)))
+                .onDrop(of: [.fileURL], isTargeted: $dropping) { items in
+                    _ = items.first?.loadObject(ofClass: URL.self) { u, _ in
+                        if let u, UTType(filenameExtension: u.pathExtension)?.conforms(to: .movie) == true { Task { @MainActor in app.choose(u) } }
+                    }
+                    return true
+                }
+                TipsView()
+                if !app.places.isEmpty { PlacesGrid() }
+            }
+            .alert(app.notice ?? "", isPresented: Binding(get: { app.notice != nil }, set: { if !$0 { app.notice = nil } })) { Button("OK") {} }
+            .padding(.horizontal, 40).padding(.bottom, 40).frame(maxWidth: .infinity)
+    }
+}
+
+struct TipsView: View {
+    let tips = [("figure.walk", "Walk slowly", "Take small steps and turn gently."),
+                ("arrow.triangle.2.circlepath", "Go all the way around", "Film every wall, corner and doorway."),
+                ("lightbulb", "Switch on the lights", "Bright rooms come out best."),
+                ("camera.aperture", "Use the 0.5× lens", "It sees more of the room at once.")]
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("How to film a good video").font(.headline)
+            HStack(alignment: .top, spacing: 14) {
+                ForEach(tips, id: \.1) { t in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Image(systemName: t.0).font(.system(size: 26)).foregroundStyle(.tint).frame(height: 32)
+                        Text(t.1).font(.subheadline.weight(.semibold))
+                        Text(t.2).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14).frame(maxWidth: .infinity, minHeight: 130, alignment: .topLeading)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(Color.secondary.opacity(0.08)))
+                }
+            }
+        }.frame(maxWidth: 900)
+    }
+}
+
+struct PlacesGrid: View {
+    @EnvironmentObject var app: AppModel
+    @EnvironmentObject var job: Job
+    @State var toDelete: Place? = nil
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Your places").font(.headline)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 200, maximum: 260), spacing: 18)], alignment: .leading, spacing: 18) {
+                ForEach(app.places) { p in
+                    Button { app.open(p) } label: { PlaceCard(place: p, busy: job.running && job.isFor(p)) }.buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([p.dir]) }
+                            Button("Move to Trash", role: .destructive) { toDelete = p }
+                        }
+                }
+            }
+        }
+        .frame(maxWidth: 900)
+        .confirmationDialog("Move “\(toDelete?.title ?? "")” to the Trash?", isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } })) {
+            Button("Move to Trash", role: .destructive) { if let p = toDelete { app.trash(p) }; toDelete = nil }
+        } message: { Text("You can get it back from the Trash.") }
+    }
+}
+
+struct PlaceCard: View {
+    let place: Place
+    let busy: Bool
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack {
+                Color.secondary.opacity(0.15)
+                if let im = NSImage(contentsOf: place.thumb) { Image(nsImage: im).resizable().scaledToFill() }
+                else { Image(systemName: "photo").font(.largeTitle).foregroundStyle(.tertiary) }
+            }
+            .frame(height: 140).clipped().clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(alignment: .topTrailing) {
+                if busy { Label("Working", systemImage: "hourglass").font(.caption.weight(.medium)).padding(6).background(.thinMaterial, in: Capsule()).padding(8) }
+                else if !place.done { Label("Not finished", systemImage: "pause.circle").font(.caption.weight(.medium)).padding(6).background(.thinMaterial, in: Capsule()).padding(8) }
+            }
+            Text(place.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+            Text(place.created.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary)
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+struct ChosenView: View {
+    @EnvironmentObject var app: AppModel
+    let video: URL
+    @State var thumb: NSImage? = nil
+    @State var seconds = 0.0
+    var body: some View {
+        VStack(spacing: 26) {
+            Spacer()
+            ZStack {
+                Color.secondary.opacity(0.15)
+                if let thumb { Image(nsImage: thumb).resizable().scaledToFit() } else { ProgressView() }
+            }
+            .frame(maxWidth: 560, maxHeight: 360).clipShape(RoundedRectangle(cornerRadius: 18)).shadow(radius: 12, y: 6)
+            VStack(spacing: 8) {
+                Text(video.deletingPathExtension().lastPathComponent).font(.title2.weight(.semibold))
+                if seconds > 0 {
+                    Text("This will take \(humanTime(max(600, seconds * 9))). You can keep using your Mac in the meantime.")
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+            }
+            HStack(spacing: 14) {
+                Button("Choose another video") { if let u = pickVideo() { app.choose(u) } }.controlSize(.large)
+                Button { app.start(video) } label: { Label("Start", systemImage: "play.fill").padding(.horizontal, 18).padding(.vertical, 4) }
+                    .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
+            }
+            Button("Back") { app.screen = .home }.buttonStyle(.link)
+            Spacer()
+        }
+        .padding(40)
+        .task(id: video) {
+            seconds = await Thumbs.duration(video)
+            let g = AVAssetImageGenerator(asset: AVURLAsset(url: video)); g.appliesPreferredTrackTransform = true; g.maximumSize = CGSize(width: 1200, height: 1200)
+            if let im = try? await g.image(at: CMTime(seconds: min(3, seconds / 3), preferredTimescale: 600)).image {
+                thumb = NSImage(cgImage: im, size: NSSize(width: im.width, height: im.height))
+            }
+        }
+    }
+}
+
+struct WorkingView: View {
+    @EnvironmentObject var app: AppModel
+    @EnvironmentObject var job: Job
+    let place: Place
+    @State var details = false
+    var body: some View {
+        HStack(spacing: 0) {
+            FramesShow(place: place).frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(job.problem?.0 ?? "Creating your place").font(.title.weight(.semibold))
+                    Text(place.title).foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 18) {
+                    ForEach(Job.stages, id: \.title) { s in StageRow(stage: s) }
+                }
+                if place.narrowLens { LensNote() }
+                if let pr = job.problem {
+                    Text(pr.1).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button(job.failedStep == "stopped" ? "Continue" : "Try again") { app.resume(place) }.buttonStyle(.borderedProminent)
+                        Button("Back to my places") { app.reload(); app.screen = .home }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ProgressView(value: job.overall).controlSize(.large)
+                        Text(job.eta.map { t in let s = humanTime(t); return s.prefix(1).uppercased() + s.dropFirst() + " left" } ?? "Working out how long this will take…")
+                            .foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    Text("You can keep using your Mac. We'll let you know when your place is ready.").font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("Pause") { job.stop() }
+                        Button("Back to my places") { app.reload(); app.screen = .home }.buttonStyle(.link)
+                    }
+                }
+                Spacer()
+                DisclosureGroup("Details", isExpanded: $details) { DetailsView(place: place) }.font(.callout).foregroundStyle(.secondary)
+            }
+            .padding(32).frame(width: 400)
+            .background(Color(nsColor: .windowBackgroundColor))
+        }
+    }
+}
+
+/// Uwaga o obiektywie (film nie z 0,5×).
+struct LensNote: View {
+    var body: some View {
+        Label { Text(Place.narrowNote).font(.callout).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "camera.aperture").foregroundStyle(.orange) }
+            .padding(12).background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.12)))
+    }
+}
+
+/// Szczegóły przebiegu (dla pomocy technicznej): kroki z czasami i błąd po angielsku (z run.log), kopiowanie raportu, plik dziennika,
+/// końcówka dziennika (na żywo z przebiegu, inaczej z output.log miejsca).
+struct DetailsView: View {
+    @EnvironmentObject var job: Job
+    let place: Place
+    @State var copied = false
+    var body: some View {
+        let r = RunReport(place: place, job: job)
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(r.steps, id: \.0) { s in
+                    HStack { Text(s.1); Spacer(); Text(s.2).monospacedDigit().foregroundStyle(s.2 == "failed" ? Color.red : Color.secondary) }.font(.caption)
+                }
+            }
+            if let p = r.problem { Text(p).font(.caption).foregroundStyle(.red).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                Button(copied ? "Copied" : "Copy report") {
+                    NSPasteboard.general.clearContents(); NSPasteboard.general.setString(r.text, forType: .string)
+                    copied = true; DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                }
+                Button("Show log file") { NSWorkspace.shared.activateFileViewerSelecting([place.dir.appendingPathComponent(r.logFile)]) }
+            }.controlSize(.small)
+            ScrollViewReader { sv in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(Array(r.lines.enumerated()), id: \.offset) { i, l in Text(l).font(.system(size: 10, design: .monospaced)).id(i) }
+                    }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                }
+                .frame(height: 140)
+                .onAppear { if !r.lines.isEmpty { sv.scrollTo(r.lines.count - 1, anchor: .bottom) } }
+                .onChange(of: r.lines.count) { _, n in if n > 0 { sv.scrollTo(n - 1, anchor: .bottom) } }
+            }
+        }.padding(.top, 6)
+    }
+}
+
+/// Raport przebiegu miejsca: kroki (nazwa po angielsku, czas albo stan) z run.log, błąd, końcówka dziennika, tekst do skopiowania.
+struct RunReport {
+    static let names = ["frames": "Reading the video", "masks": "Leaving out people", "colmap": "Retracing camera movement", "scale": "Working out the size",
+                        "session": "Preparing frames", "depth": "Measuring distances", "split": "Checking frame quality", "depth_cons": "Making distances agree",
+                        "init": "Building a first draft", "train": "Refining the place"]
+    var steps = [(String, String, String)]()                                  // (krok, nazwa, czas / stan)
+    var problem: String? = nil
+    var lines = [String]()
+    var logFile = "output.log"
+    var text = ""
+
+    @MainActor init(place: Place, job: Job) {
+        let d = place.dir.path, run = (try? String(contentsOfFile: d + "/run.log", encoding: .utf8)) ?? ""
+        // ostatnia próba: od ostatniego nagłówka "== livesplat"; czasy kroków z całego pliku (kroki z wcześniejszych prób są pominięte w kolejnych)
+        var secs = [String: String](), lastErr: String? = nil
+        for l in run.split(separator: "\n") {
+            let b = l.count > 9 && l.dropFirst(2).hasPrefix(":") ? l.dropFirst(9) : l[...]
+            if b.hasPrefix("== livesplat") { lastErr = nil }
+            if b.hasPrefix("OK "), let p = b.dropFirst(3).split(separator: " ").first {
+                let n = b.split(separator: "(").last.map { $0.dropLast(3) } ?? ""; secs[String(p)] = n.isEmpty ? "done" : fmtSecs(Double(n) ?? 0)
+            }
+            if b.hasPrefix("BŁĄD: krok ") { lastErr = String(b) }
+        }
+        let running = job.running && job.isFor(place)
+        for (id, _) in Job.plan {
+            let st = running ? job.steps.first { $0.id == id }?.state : nil
+            let v = st == .running ? "working…" : secs[id] ?? (lastErr?.contains("krok \(id == "depth_cons" ? "depth-cons" : id) ") == true ? "failed" : "–")
+            steps.append((id, RunReport.names[id] ?? id, v))
+        }
+        if let e = lastErr {
+            let id = Job.plan.map { $0.0 }.first { e.contains("krok \($0 == "depth_cons" ? "depth-cons" : $0) ") } ?? "", name = RunReport.names[id] ?? "A step"
+            if let sig = e.range(of: "sygnał ") { problem = "\(name) stopped unexpectedly (crash, signal \(e[sig.upperBound...].prefix { $0.isNumber }))." }
+            else if let c = e.range(of: "kodem ") { problem = "\(name) ended with an error (code \(e[c.upperBound...].prefix { $0.isNumber || $0 == "-" }))." }
+            else { problem = "\(name) failed." }
+        }
+        // dziennik: na żywo (ten przebieg), inaczej końcówka output.log (dawne przebiegi: run.log)
+        if running || (job.isFor(place) && !job.log.isEmpty) { lines = job.log }
+        else {
+            if !FileManager.default.fileExists(atPath: d + "/output.log") { logFile = "run.log" }
+            let s = (try? String(contentsOfFile: d + "/" + logFile, encoding: .utf8)) ?? ""
+            lines = Array(s.split(separator: "\n", omittingEmptySubsequences: false).map(String.init).filter { !$0.hasPrefix("@@P") }.suffix(300))
+        }
+        let msg = lines.last { $0.hasPrefix("BŁĄD:") && !$0.hasPrefix("BŁĄD: krok ") }   // komunikat samego kroku
+        if let msg, problem != nil { problem! += " Message: " + msg.dropFirst(6) }
+        let os = ProcessInfo.processInfo.operatingSystemVersionString
+        let fov = place.fieldOfView.map { String(format: "%.0f° (%@)", $0, $0 < 80 ? "not 0.5× camera" : "0.5× camera") } ?? "not measured yet"
+        text = "\(Brand.name) report\nPlace: \(place.title)\nVideo: \(place.video ?? "-")\nField of view: \(fov)\nmacOS: \(os)\n\nSteps:\n"
+            + steps.map { "  \($0.1): \($0.2)" }.joined(separator: "\n") + "\n" + (problem.map { "\nProblem: \($0)\n" } ?? "")
+            + "\nLog (last \(min(lines.count, 200)) lines):\n" + lines.suffix(200).joined(separator: "\n") + "\n"
+    }
+}
+
+func fmtSecs(_ s: Double) -> String { let t = Int(s.rounded()); return t < 60 ? "\(t) s" : t < 3600 ? "\(t / 60) min \(t % 60) s" : "\(t / 3600) h \(t / 60 % 60) min" }
+
+struct StageRow: View {
+    @EnvironmentObject var job: Job
+    let stage: Job.Stage
+    var body: some View {
+        let st = job.stageState(stage)
+        let tint: Color = st == .done ? .green : st == .running ? .accentColor : st == .failed ? .red : .secondary
+        HStack(alignment: .center, spacing: 14) {                             // ikona na środku wiersza (nazwa albo nazwa + opis + pasek)
+            ZStack {
+                Circle().fill(tint.opacity(st == .pending ? 0.1 : 0.18))
+                Image(systemName: st == .done ? "checkmark" : st == .failed ? "exclamationmark" : stage.symbol).font(.system(size: 17, weight: .medium)).foregroundStyle(tint)
+            }.frame(width: 40, height: 40)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(stage.title).font(.headline).foregroundStyle(st == .pending ? .secondary : .primary)
+                if st == .running {
+                    Text(stage.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    ProgressView(value: job.stageFrac(stage)).controlSize(.small)
+                }
+            }
+        }
+    }
+}
+
+/// Klatka robocza do pokazania: bez pasów (valid_rows z video.json) i obrócona z powrotem tak, by „góra” (up_cam) była u góry.
+enum FrameLook {
+    static let ctx = CIContext()
+    static func load(_ path: String, _ dir: URL) -> NSImage? {
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), var im = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        let v = (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("video.json")))) as? [String: Any]
+        if let rows = v?["valid_rows"] as? [Int], rows.count == 2, rows[1] > rows[0], let c = im.cropping(to: CGRect(x: 0, y: rows[0], width: im.width, height: rows[1] - rows[0])) { im = c }
+        let up = v?["up_cam"] as? [Double] ?? [0, -1, 0]
+        let o: CGImagePropertyOrientation? = up[0] < -0.5 ? .right : up[0] > 0.5 ? .left : up[1] > 0.5 ? .down : nil
+        if let o, let r = ctx.createCGImage(CIImage(cgImage: im).oriented(o), from: CIImage(cgImage: im).oriented(o).extent) { im = r }
+        return NSImage(cgImage: im, size: NSSize(width: im.width, height: im.height))
+    }
+}
+
+/// Klatki filmu na dużym ekranie w trakcie pracy (pokaz z przenikaniem i powolnym przybliżeniem); przed wyciągnięciem klatek - miniatura.
+struct FramesShow: View {
+    let place: Place
+    @State var files = [String]()
+    @State var idx = 0
+    @State var image: NSImage? = nil
+    @State var zoom = false
+    var body: some View {
+        Color.black.overlay {                                                 // zdjęcie wypełnia miejsce, ale nie wyznacza układu
+            if let image {
+                Image(nsImage: image).resizable().scaledToFill()
+                    .scaleEffect(zoom ? 1.08 : 1.0).animation(.linear(duration: 3.5), value: zoom)
+                    .id(idx).transition(.opacity.animation(.easeInOut(duration: 1)))
+            }
+        }.clipped()
+        // pętla w zadaniu widoku (żyje mimo odświeżania panelu co sekundę; Timer.publish w strukturze widoku powstawał od nowa i nie strzelał)
+        .task(id: place.id) {
+            while !Task.isCancelled { refresh(); next(); try? await Task.sleep(for: .seconds(3.5)) }
+        }
+    }
+    @State var final = false
+    /// Do ~60 klatek równo z całego filmu, po kolei: klatki kluczowe (najostrzejsze w otoczeniu, keyframes.json po kroku masek) - wtedy lista
+    /// już się nie zmienia; wcześniej wszystkie dotąd wyciągnięte klatki (lista odświeżana co slajd, żeby nie utknąć na początku filmu).
+    func refresh() {
+        if final { return }
+        let d = place.dir.appendingPathComponent("video").path
+        var names = [String]()
+        if let kd = try? Data(contentsOf: place.dir.appendingPathComponent("keyframes.json")), let key = try? JSONDecoder().decode(Masks.Keyframes.self, from: kd),
+           let vd = try? Data(contentsOf: place.dir.appendingPathComponent("video.json")),
+           let fr = (try? JSONSerialization.jsonObject(with: vd) as? [String: Any])?["frames"] as? [[String: Any]] {
+            names = key.key.compactMap { $0 < fr.count ? fr[$0]["file"] as? String : nil }; final = !names.isEmpty
+        }
+        if names.isEmpty { names = ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).filter { $0.hasSuffix(".jpg") }.sorted() }
+        guard !names.isEmpty else { return }
+        let step = max(1.0, Double(names.count) / 60)
+        let pick = stride(from: 0.0, to: Double(names.count), by: step).map { "\(d)/\(names[Int($0)])" }
+        if pick != files {                                                    // ta sama pozycja w filmie po zmianie listy
+            let at = files.isEmpty ? 0 : Double(idx % files.count) / Double(files.count)
+            files = pick; idx = Int(at * Double(pick.count))
+        }
+    }
+    func next() {
+        let im = files.isEmpty ? NSImage(contentsOf: place.thumb) : FrameLook.load(files[idx % files.count], place.dir)
+        if let im { withAnimation { image = im; idx += 1 } }
+        if ProcessInfo.processInfo.environment["LIVESPLAT_SHOT"] != nil { print("slajd \(idx) z \(files.count)") }   // diagnostyka
+        zoom = false; DispatchQueue.main.async { zoom = true }
+    }
+}

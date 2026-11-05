@@ -1,0 +1,66 @@
+// Krok 8 (stage3/steps/s08_split.py): ocena póz klatek i podział. Dla każdej klatki 2000 losowych pikseli (SplitMix64) z głębią da3p
+// rzutowane do co trzeciej klatki odległej w nagraniu o >= 40 (inne okrążenia); zgodność = udział widocznych punktów, których głębia
+// zgadza się z głębią sąsiada w 5 %. Dobra klatka: zgodność >= THR albo brak klatek do porównania. Trening na wszystkich dobrych.
+// Zapis <D>/session/good_frames.json, <D>/session/split.json ({"train": [...]}). Rachunek w Float32 jak w Pythonie (MPS).
+import Foundation
+
+enum Split {
+    static let THR = 0.3
+
+    struct Good: Codable { let good: [String]; let agree: [String: Double?]; let thr: Double }
+
+    /// Mapa głębi .bin (uint16 mm + bajt źródła): głębia w metrach (Float).
+    static func readDepth(_ path: String, _ n: Int) throws -> [Float] {
+        guard let d = FileManager.default.contents(atPath: path) else { throw Fail("brak \(path)") }
+        return d.withUnsafeBytes { b in (0..<n).map { Float(b.loadUnaligned(fromByteOffset: 2 * $0, as: UInt16.self)) / 1000 } }
+    }
+
+    static func run(D: String) throws {
+        let Se = "\(D)/session"
+        let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(Se)/index.json")))
+        let W = idx.tex[0], H = idx.tex[1], N = idx.images.count
+        let fx = Float(idx.K[0]), fy = Float(idx.K[1]), cx = Float(idx.K[2]), cy = Float(idx.K[3])
+        let Z = try idx.images.map { try readDepth("\(Se)/depth/da3p/\($0.name.dropLast(4)).bin", W * H) }
+        let M = idx.images.map { $0.c2w.map { Float($0) } }                     // c2w wierszami (4×4)
+        let Mi: [[Float]] = M.map { m in                                         // odwrotność: [Rᵀ | -Rᵀ c]
+            let R = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], c = [m[3], m[7], m[11]]
+            var o = [Float](repeating: 0, count: 12)
+            for i in 0..<3 { for j in 0..<3 { o[4 * i + j] = R[j][i] }; o[4 * i + 3] = -(R[0][i] * c[0] + R[1][i] * c[1] + R[2][i] * c[2]) }
+            return o
+        }
+        var rng = SplitMix(0); var agr = [Double?](repeating: nil, count: N)
+        let refs = Array(stride(from: 0, to: N, by: 3))
+        for k in 0..<N {
+            let z = Z[k]; var ii = [Int](); for (p, v) in z.enumerated() where v > 0.1 { ii.append(p) }
+            if ii.count < 500 { continue }
+            let samp = (0..<2000).map { _ in ii[Int(rng.next() % UInt64(ii.count))] }
+            let m = M[k]
+            let X: [(Float, Float, Float)] = samp.map { p in
+                let z0 = z[p], xc = (Float(p % W) + 0.5 - cx) / fx * z0, yc = (Float(p / W) + 0.5 - cy) / fy * z0
+                return (m[0] * xc + m[1] * yc + m[2] * z0 + m[3], m[4] * xc + m[5] * yc + m[6] * z0 + m[7], m[8] * xc + m[9] * yc + m[10] * z0 + m[11])
+            }
+            var nv = 0, na = 0
+            for j in refs where abs(j - k) >= 40 {
+                let q = Mi[j], zj = Z[j]
+                for x in X {
+                    let yz = q[8] * x.0 + q[9] * x.1 + q[10] * x.2 + q[11]
+                    let qz = max(yz, 1e-3)
+                    let u = Int((fx * (q[0] * x.0 + q[1] * x.1 + q[2] * x.2 + q[3]) / qz + cx).rounded(.towardZero))
+                    let v = Int((fy * (q[4] * x.0 + q[5] * x.1 + q[6] * x.2 + q[7]) / qz + cy).rounded(.towardZero))
+                    guard yz > 0.1, u >= 0, u < W, v >= 0, v < H else { continue }
+                    let d = zj[v * W + u]; if d <= 0 { continue }
+                    let lr = log(max(yz, 1e-3) / max(d, 1e-3))
+                    if lr < 0.05 { nv += 1; if abs(lr) < 0.05 { na += 1 } }
+                }
+            }
+            if nv >= 500 { agr[k] = Double(na) / Double(nv) }
+        }
+        let good = (0..<N).filter { agr[$0] == nil || agr[$0]! >= THR }
+        var ag = [String: Double?](); for k in 0..<N { ag[idx.images[k].name] = agr[k] }
+        try JSONEncoder().encode(Good(good: good.map { idx.images[$0].name }, agree: ag, thr: THR)).write(to: URL(fileURLWithPath: "\(Se)/good_frames.json"))
+        try JSONSerialization.data(withJSONObject: ["train": good]).write(to: URL(fileURLWithPath: "\(Se)/split.json"))
+        let a = agr.compactMap { $0 }.sorted(); let pc = { (p: Double) in a.isEmpty ? .nan : a[Int(p * Double(a.count - 1))] }
+        print(String(format: "GOTOWE: zgodność p10/p50/p90 %.2f/%.2f/%.2f; bez porównania %d; dobre klatki (>= %.1f): %d/%d", pc(0.1), pc(0.5), pc(0.9),
+                     N - a.count, THR, good.count, N))
+    }
+}
