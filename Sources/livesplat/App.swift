@@ -193,8 +193,8 @@ enum Thumbs {
     struct Step: Identifiable { let id: String; let weight: Double; var state = State.pending; var frac = 0.0 }
     /// Etap widoczny dla użytkownika: nazwa, opis, symbol, kroki pipeline'u.
     struct Stage { let title: String; let detail: String; let symbol: String; let steps: [String] }
-    // wagi = typowy czas kroku (s, IMG_0912) - do łącznego postępu i czasu do końca
-    static let plan: [(String, Double)] = [("frames", 10), ("masks", 75), ("colmap", 1170), ("scale", 3), ("session", 15), ("depth", 300), ("split", 9),
+    // wagi = typowy czas kroku (s, IMG_0912; colmap bez programu COLMAP od 6.11: SIFT GPU + nasz mapper) - do łącznego postępu i czasu do końca
+    static let plan: [(String, Double)] = [("frames", 10), ("masks", 75), ("colmap", 250), ("scale", 3), ("session", 15), ("depth", 300), ("split", 9),
                                           ("depth_cons", 20), ("init", 105), ("train", 790)]
     static let stages = [
         Stage(title: "Watching your video", detail: "Picking the sharpest moments and leaving out people.", symbol: "film", steps: ["frames", "masks"]),
@@ -529,6 +529,8 @@ struct WorkingView: View {
     var body: some View {
         HStack(spacing: 0) {
             FramesShow(place: place).frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            // panel przewijany: rozwinięte szczegóły nie powiększają okna
+            GeometryReader { g in ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(job.problem?.0 ?? "Creating your place").font(.title.weight(.semibold))
@@ -558,9 +560,19 @@ struct WorkingView: View {
                     }
                 }
                 Spacer()
-                DisclosureGroup("Details", isExpanded: $details) { DetailsView(place: place) }.font(.callout).foregroundStyle(.secondary)
+                // przycisk zamiast DisclosureGroup: ten na macOS reagował tylko na strzałkę i przy częstym odświeżaniu w trakcie treningu
+                // gubił kliknięcia; tekst w kolorze drugorzędnym wyglądał na wyłączony
+                Button { withAnimation(.easeInOut(duration: 0.15)) { details.toggle() } } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right").rotationEffect(.degrees(details ? 90 : 0)).font(.caption.weight(.semibold))
+                        Text("Details")
+                        Spacer()
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).font(.callout)
+                if details { DetailsView(place: place).font(.callout) }
             }
-            .padding(32).frame(width: 400)
+            .padding(32).frame(width: 400).frame(minHeight: g.size.height, alignment: .top)
+            } }.frame(width: 400)
             .background(Color(nsColor: .windowBackgroundColor))
         }
     }

@@ -36,10 +36,12 @@ do {
     case "split" where args.count == 3: try Split.run(D: args[2])
     case "depth" where args.count == 3: try Depth.run(D: args[2])
     case "init" where args.count == 3: try Init.run(D: args[2])
-    case "train" where args.count >= 3: try Trainer(D: args[2]).run(steps: args.count > 3 ? Int(args[3])! : 10000, out: "\(args[2])/splat")
+    case "train" where args.count >= 3: try Trainer(D: args[2]).run(steps: args.count > 3 ? Int(args[3])! : 10000, out: args.count > 4 ? args[4] : "\(args[2])/splat")
     case "depth-cons" where args.count == 3: try DepthCons.run(D: args[2])
     case "debug-colmap-points" where args.count == 4:                           // model COLMAP -> points_colmap.json (sprawdzian czytnika)
         try Colmap.writePoints(try Colmap.load(args[2]), args[3])
+    case "debug-colmap-check" where args.count == 4:                            // model COLMAP, liczba klatek kluczowych: kontrola wiarygodności
+        do { try Colmap.check(try Colmap.load(args[2]), Int(args[3])!); print("model wiarygodny") } catch { print("PRZERWANIE: \(error)") }
     case "debug-jpeg" where args.count == 4: try Image8.read(args[2]).writeJPEG(args[3])   // zapis JPEG jak cv2.imwrite (sprawdzian)
     case "debug-shrink" where args.count == 4: try Image8.read(args[2]).shrink(3).write(args[3])
     case "debug-render" where args.count == 7:                                  // model.lsp index.json klatka szerokość wyjście.f32 (rgb, A, D)
@@ -65,6 +67,37 @@ do {
         MainActor.assumeIsolated {
             let d = URL(fileURLWithPath: args[2]); print(RunReport(place: Place(dir: d, title: d.lastPathComponent, created: Date()), job: Job()).text.split(separator: "\n").prefix(22).joined(separator: "\n"))
         }
+    case "colmap-finish" where args.count == 3:                                // model w <D>/colmap/sparse/* -> model, points_colmap.json, obiektyw w video.json (koniec kroku colmap)
+        let D = args[2]
+        var video = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))) as! [String: Any]
+        let key = try JSONDecoder().decode(Masks.Keyframes.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/keyframes.json"))).key
+        try Colmap.finish(D: D, video: &video, nKey: key.count, f0: video["f"] as! Double)
+    case "mapper" where args.count >= 4: try Mapper.run(db: args[2], out: args[3], f0: args.count > 4 ? Double(args[4]) : nil)   // baza z cechami i dopasowaniami -> model
+    case "sift-db" where args.count >= 4: try Sift.runDB(db: args[2], images: args[3], masks: args.count > 4 ? args[4] : nil, Sift.Opts(peak: Double(Colmap.PEAK)!, maxFeatures: Int(Colmap.NFEAT)!)) { print($0) }   // cechy SIFT na GPU -> baza
+    case "test-sift" where args.count >= 4: try Sift.compare(db: args[2], images: args[3], masks: args.count > 5 ? args[5] : nil, n: args.count > 4 ? Int(args[4])! : 3, Sift.Opts(peak: Double(Colmap.PEAK)!, maxFeatures: Int(Colmap.NFEAT)!))
+    case "rot-db" where args.count == 4: try Mapper.rotDB(db: args[2], out: args[3])   // same obroty z geometrii bazy (sprawdzian)
+    case "verify-db" where args.count >= 3:                                     // sama weryfikacja geometryczna -> two_view_geometries (sprawdzian)
+        let d = try Match.DB(args[2]), (kp, _) = try d.keypoints(), cam = try d.camera()
+        var lens = Geom.Lens(K: cam.params, w: Double(cam.w), h: Double(cam.h)); if args.count > 3, let f = Double(args[3]) { lens.K[0] = f; lens.K[1] = f }
+        let t = Date(), pairs = Mapper.verify(try d.matches().filter { $0.2.count >= Mapper.MIN_INLIERS }, kp: kp, lens: lens, calibrated: cam.prior)
+        try d.writeGeometries(pairs)
+        var cfg = [Geom.Config: Int](); for p in pairs { cfg[p.g.config, default: 0] += 1 }
+        print("GOTOWE: \(pairs.count) par, konfiguracje \(cfg.sorted { $0.key.rawValue < $1.key.rawValue }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")); \(Int(Date().timeIntervalSince(t))) s")
+    case "test-geom" where args.count == 2: try Geom.test()                   // geometria dwóch widoków: F, H, E, pozy, znak wodny
+    case "test-gp" where args.count == 2: try GP.test()                       // pozycje globalne: prawdziwe obroty, losowy start
+    case "test-tri" where args.count == 2: try Tri.test()                     // triangulacja, uzupełnianie, łączenie, RANSAC, cały mapper
+    case "test-mapper" where args.count == 2: try Mapper.test()               // uśrednianie obrotów, składowe, ogniskowa z F, ślady
+    case "test-sift-synth" where args.count == 2: try Sift.test()             // SIFT: plamy o znanych skalach, obrót 90°, maska, limit cech
+    case "test-all" where args.count == 2: try Sift.test(); try Match.test(); try Geom.test(); try Mapper.test(); try BA.test(); try GP.test(); try Tri.test()
+    case "test-ba" where args.count == 2: try BA.test()                       // BA na GPU: syntetyczna scena, zaburzenie, odzyskanie
+    case "ba-once" where args.count == 4: try BA.once(input: args[2], output: args[3])
+    case "tri" where args.count == 5: try Tri.runCLI(db: args[2], input: args[3], output: args[4])   // retriangulacja + BA (jak global_mapper)
+    case "gp" where args.count >= 4: try GP.run(input: args[2], output: args[3], seed: args.count > 4 ? UInt64(args[4])! : 0)   // pozycje globalne na GPU: model z obrotami i śladami -> model
+    case "ba" where args.count == 4: try BA.run(input: args[2], output: args[3])   // BA na GPU: model COLMAP-a -> model (jak BA global_mapper)
+    case "match-db" where args.count >= 3: try Match.matchDB(args[2], log: args[2] + ".retriever.log", gpuLoops: !(args.count > 3 && args[3] == "vt"))   // pary + dopasowanie GPU -> matches bazy
+    case "debug-pairs" where args.count >= 3: try Match.checkPairs(db: args[2], gpu: args.count > 3 && args[3] == "gpu")   // pary jak sequential_matcher vs tabela matches bazy
+    case "test-match" where args.count == 2: try Match.test()                 // sprawdziany dopasowania (z testów COLMAP-a) + duże losowe
+    case "debug-match" where args.count >= 3: try Match.check(db: args[2], limit: args.count > 3 ? Int(args[3])! : .max)   // dopasowanie cech na GPU vs wzorzec CPU i COLMAP (baza tylko do odczytu)
     case "debug-resize" where args.count == 4:                                  // obraz -> 640×480 dwusześciennie -> 384×384 dwuliniowo (PNG)
         let im = try Image8.read(args[2])
         try Resample.resize(Resample.resize(im, 640, 480, .bicubic), 384, 384, .bilinear).write(args[3])

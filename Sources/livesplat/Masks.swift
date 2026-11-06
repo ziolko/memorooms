@@ -121,6 +121,10 @@ enum Masks {
             if n % 20 == 0 { Progress.report(Double(n) / Double(todo.count)) }
             if n % 500 == 0 { print("\(n)/\(todo.count); \(Int(Date().timeIntervalSince(t0))) s") }
         }
-        print(String(format: "GOTOWE: maska (osoba + pasy) średnio %.1f %% kadru; %.0f s", cov / Double(todo.count) * 100, Date().timeIntervalSince(t0)))
+        // klatki spoza kluczowych niepotrzebne w dalszych krokach (COLMAP, sesja, głębia, trening, pokaz slajdów) - usuwane (miejsce na dysku)
+        let keep = Set(key.map { fr[$0].file }); var freed = 0
+        for f in fr where !keep.contains(f.file) { if (try? FileManager.default.removeItem(atPath: "\(D)/video/\(f.file)")) != nil { freed += 1 } }
+        print(String(format: "GOTOWE: maska (osoba + pasy) średnio %.1f %% kadru; usunięte klatki spoza kluczowych: %d; %.0f s", cov / Double(todo.count) * 100,
+                     freed, Date().timeIntervalSince(t0)))
     }
 }

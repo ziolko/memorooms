@@ -1,18 +1,21 @@
-// Krok 3 (stage3/steps/s03_colmap.py): COLMAP na klatkach kluczowych. Pary z kolejności (±SEQ, kwadratowo) + pętle z drzewa słów
-// (plik z lokalnej pamięci ~/.cache/colmap, nic z sieci); jedna kamera OPENCV (samokalibracja zniekształceń, UNDIST) z ogniskową startową
-// z kroku 1, doprecyzowaną przez mapper globalny. SIFT z niższym progiem PEAK (domyślny 0.0067 dawał ~290 cech na zdjęcie białego pokoju). Maski osób z kroku 2.
-// Największy model -> <D>/colmap/model (+ points_colmap.json: punkty zdjęć z głębią), ogniskowa i punkt główny do video.json.
-// Model COLMAP czytany wprost z plików binarnych (cameras.bin, images.bin, points3D.bin).
+// Krok 3 (stage3/steps/s03_colmap.py): rekonstrukcja rzadka na klatkach kluczowych - od 6.11 w całości nasza, bez programu COLMAP,
+// ten sam algorytm co jego potok globalny (feature_extractor, sequential_matcher, geometric_verifier, view_graph_calibrator,
+// global_mapper): cechy SIFT na GPU (Sift.swift), pary z kolejności (±SEQ, kwadratowo) + pętle i dopasowanie na GPU (Match.swift),
+// weryfikacja geometryczna, ogniskowa z grafu widoków, uśrednianie obrotów i ślady (Geom.swift, Mapper.swift), pozycje globalne,
+// bundle adjustment i retriangulacja (GP.swift, BA.swift, Tri.swift). Baza SQLite i model w układzie COLMAP-a (narzędzia COLMAP-a
+// nadal mogą je czytać). Jedna kamera OPENCV (samokalibracja zniekształceń) z ogniskową startową z kroku 1 bez flagi „znana”,
+// doprecyzowaną z grafu widoków i w BA. SIFT z niższym progiem PEAK (domyślny 0.0067 dawał ~290 cech na zdjęcie białego pokoju).
+// Maski osób z kroku 2. Model -> <D>/colmap/model (+ points_colmap.json: punkty zdjęć z głębią), ogniskowa i punkt główny do video.json.
+// Model czytany wprost z plików binarnych (cameras.bin, images.bin, points3D.bin).
 import Foundation
+import SQLite3
 
 enum Colmap {
     static let SEQ = 12, PEAK = "0.002", NFEAT = "8192"
-    /// Samokalibracja zniekształceń (domyślnie od 5.11): kamera OPENCV (fx, fy, cx, cy, k1, k2, p1, p2) dopasowywana w mapperze, klatki
-    /// prostowane w kroku 5. ARKitScenes ultrawide (surowa kamera): k1 0.039, k2 -0.037, +2.9 dB; iPhone 15 Pro 0.5× (IMG_0912): k1 -0.0035,
-    /// k2 0.0003 (iOS już prostuje - poprawka bliska zeru). LSP_UNDISTORT=0 - bez (SIMPLE_PINHOLE).
-    static let UNDIST = ProcessInfo.processInfo.environment["LSP_UNDISTORT"] != "0"
+    // Samokalibracja zniekształceń (5.11): kamera OPENCV (fx, fy, cx, cy, k1, k2, p1, p2) dopasowywana w mapperze, klatki prostowane w kroku 5.
+    // ARKitScenes ultrawide (surowa kamera): k1 0.039, k2 -0.037, +2.9 dB; iPhone 15 Pro 0.5× (IMG_0912): k1 -0.0035, k2 0.0003 (iOS prostuje).
 
-    /// params: dla SIMPLE_PINHOLE (f, cx, cy). Kamera OPENCV (samokalibracja, LSP_UNDISTORT=1) przy wczytaniu zamieniana na równoważny
+    /// params: dla SIMPLE_PINHOLE (f, cx, cy). Kamera OPENCV (samokalibracja) przy wczytaniu zamieniana na równoważny
     /// obiektyw bez zniekształceń (f = (fx + fy)/2, ten sam punkt główny; obserwacje wyprostowane), oryginał w dist (fx, fy, cx, cy, k1, k2, p1, p2).
     struct Camera { var model: Int32; let w: UInt64; let h: UInt64; var params: [Double]; var dist: [Double]? = nil }
     struct Image { let id: UInt32; let q: [Double]; let t: [Double]; let cam: UInt32; let name: String; let xy: [(Double, Double)]; let pid: [Int64] }
@@ -138,42 +141,6 @@ enum Colmap {
     static func run(D: String) throws {
         let O = "\(D)/colmap", fm = FileManager.default, t0 = Date()
         func log(_ s: String) { print("\(s); \(Int(Date().timeIntervalSince(t0))) s") }
-        // postęp kroku z dziennika COLMAP: ostatni wiersz "<rodzaj> image|file [i/n]" -> ułamek kroku przez map (np. dopasowanie: Indexing,
-        // Processing po kolei, Processing dla wykrywania pętli - mniejsze n); polecenie bez liczników (map nil): rośnie z czasem do 95 %
-        // odcinka [p0, p0 + dp]; nigdy nie maleje
-        // stage (global_mapper, bez liczników): z dziennika polecenia etap (u od, u do, typowy czas s) - w etapie rośnie z czasem, skala czasu z
-        // tempa dotychczasowych etapów
-        func sh(_ a: [String], _ p0: Double, _ dp: Double, _ map: ((Substring, Double, Double) -> Double?)? = nil,
-                stage: ((String) -> (Double, Double, Double)?)? = nil) throws {
-            log("$ " + a.prefix(2).joined(separator: " "))
-            let p = Process(); p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/colmap"); p.arguments = Array(a.dropFirst())
-            if !fm.fileExists(atPath: "\(O)/log.txt") { fm.createFile(atPath: "\(O)/log.txt", contents: nil) }   // dopisywanie (dziennik wszystkich poleceń)
-            let fh = try FileHandle(forWritingTo: URL(fileURLWithPath: "\(O)/log.txt")); fh.seekToEndOfFile()
-            p.standardOutput = fh; p.standardError = fh
-            let start = (try? fm.attributesOfItem(atPath: "\(O)/log.txt")[.size] as? UInt64) ?? 0   // tylko wiersze tego polecenia
-            try p.run()
-            let ts = Date(); var best = p0, cur: (Double, Double, Double)? = nil, entered = ts, scale = 1.0
-            let rx = try! Regex<(Substring, Substring, Substring, Substring)>(#"(\w+) (?:image|file) \[(\d+)/(\d+)\]"#)
-            while p.isRunning {
-                Thread.sleep(forTimeInterval: 2)
-                guard Progress.on, let r = FileHandle(forReadingAtPath: "\(O)/log.txt") else { continue }
-                let end = r.seekToEndOfFile(), back: UInt64 = stage == nil ? 4096 : 1 << 18; r.seek(toFileOffset: max(start, end > back ? end - back : 0))
-                let tail = String(decoding: r.readDataToEndOfFile(), as: UTF8.self); try? r.close()
-                var f = map == nil ? p0 + dp * 0.95 * (1 - exp(-Date().timeIntervalSince(ts) / 300)) : best   // z licznikami: czekamy na pierwszy
-                if let map, let m = tail.matches(of: rx).last, let i = Double(m.2), let n = Double(m.3), n > 0, let v = map(m.1, i, n) { f = v }
-                if let stage, let st = stage(tail) {
-                    if cur == nil || cur!.0 != st.0 {                                 // nowy etap: skala czasu = dotychczasowy czas / typowy (240 s · u)
-                        cur = st; entered = Date()
-                        if st.0 > 0.03 { scale = min(5, max(0.3, entered.timeIntervalSince(ts) / (240 * st.0))) }
-                    }
-                    let dt = Date().timeIntervalSince(entered) / (st.2 * scale)
-                    f = p0 + dp * (st.0 + (st.1 - st.0) * 0.95 * (1 - exp(-1.5 * dt)))
-                }
-                best = max(best, min(f, p0 + dp)); Progress.report(best)
-            }
-            try fh.close()
-            if p.terminationStatus != 0 { throw Fail("błąd: \(a.prefix(2).joined(separator: " ")) (zob. \(O)/log.txt)") }
-        }
         var video = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))) as! [String: Any]
         let fr = video["frames"] as! [[String: Any]]
         let key = try JSONDecoder().decode(Masks.Keyframes.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/keyframes.json"))).key
@@ -183,7 +150,7 @@ enum Colmap {
         for k in key {
             let n = fr[k]["file"] as! String
             try fm.createSymbolicLink(atPath: "\(O)/images/\(n)", withDestinationPath: URL(fileURLWithPath: "\(D)/video/\(n)").standardizedFileURL.path)
-            let m = try Image8.read("\(D)/masks/\(n.dropLast(4)).png", channels: 1)  // COLMAP: czarne = pomiń (jak maska: 0 = osoba / pas)
+            let m = try Image8.read("\(D)/masks/\(n.dropLast(4)).png", channels: 1)  // jak w COLMAP: czarne = pomiń (maska: 0 = osoba / pas)
             var big = Image8(w: W, h: H, c: 1)                                    // najbliższy sąsiad do pełnej rozdzielczości
             for y in 0..<H { let sy = y * m.h / H; for x in 0..<W { big.px[y * W + x] = m.px[sy * m.w + x * m.w / W] } }
             try big.write("\(O)/masks/\(n).png")
@@ -191,31 +158,55 @@ enum Colmap {
         log("zdjęć: \(key.count) z \(fr.count) klatek")
         let db = "\(O)/database.db"
         let f0 = video["f"] as! Double, cx0 = video["cx"] as! Double, cy0 = video["cy"] as! Double
-        try sh(["colmap", "feature_extractor", "--database_path", db, "--image_path", "\(O)/images", "--ImageReader.mask_path", "\(O)/masks",
-                "--ImageReader.single_camera", "1", "--ImageReader.camera_model", UNDIST ? "OPENCV" : "SIMPLE_PINHOLE",
-                "--ImageReader.camera_params", UNDIST ? "\(f0),\(f0),\(cx0),\(cy0),0,0,0,0" : "\(f0),\(cx0),\(cy0)", "--FeatureExtraction.use_gpu", "0",
-                "--SiftExtraction.max_num_features", NFEAT, "--SiftExtraction.peak_threshold", PEAK], 0, 0.2) { k, i, n in k == "Processed" ? 0.2 * i / n : nil }
-        try sh(["colmap", "sequential_matcher", "--database_path", db, "--SequentialMatching.overlap", "\(SEQ)", "--SequentialMatching.quadratic_overlap", "1",
-                "--SequentialMatching.loop_detection", "1", "--SequentialMatching.loop_detection_period", "5", "--FeatureMatching.use_gpu", "0"], 0.2, 0.6) { k, i, n in
-                    // czasy IMG_0912: indeks ~1,5 min, kolejne klatki ~6,5 min, pętle (co 5. klatka, n ~ 1/5 zdjęć) ~3,5 min
-                    k == "Indexing" ? 0.2 + 0.08 * i / n : k != "Processing" ? nil : n >= 0.5 * Double(key.count) ? 0.28 + 0.37 * i / n : 0.65 + 0.15 * i / n }
-        try fm.createDirectory(atPath: "\(O)/sparse", withIntermediateDirectories: true)
-        try sh(["colmap", "global_mapper", "--database_path", db, "--image_path", "\(O)/images", "--output_path", "\(O)/sparse",
-                "--GlobalMapper.ba_refine_focal_length", "1", "--GlobalMapper.ba_refine_principal_point", "0", "--GlobalMapper.ba_refine_extra_params", UNDIST ? "1" : "0"], 0.8, 0.2, stage: mapperStage)
+        // baza w układzie COLMAP-a (jedna kamera OPENCV bez flagi znanej ogniskowej) i cechy SIFT na GPU (Sift.swift = VLFeat/COLMAP CPU,
+        // 99.9 % tych samych punktów); dalej dopasowanie (Match.swift: pary kolejne + pętle na GPU, dopasowanie na GPU) -> tabela matches
+        let imgNames = key.map { fr[$0]["file"] as! String }.sorted()
+        try Match.DB.create(db, w: W, h: H, params: [f0, f0, cx0, cy0, 0, 0, 0, 0], prior: false, names: imgNames)
+        try Sift.runDB(db: db, images: "\(O)/images", masks: "\(O)/masks", Sift.Opts(peak: Double(PEAK)!, maxFeatures: Int(NFEAT)!), progress: { Progress.report(0.2 * $0) }) { log($0) }
+        try Match.matchDB(db, log: "\(O)/retriever.log") { Progress.report(0.2 + 0.45 * $0) }
+        // ogniskowa z danych, nie z założenia o kamerze (6.11, Meetingroom: start 95° dawał złe minimum): weryfikacja przez macierz F,
+        // ogniskowa z grafu widoków (Fetzer), pozy par, uśrednianie obrotów i ślady - nasze (Mapper.swift, to samo co geometric_verifier,
+        // view_graph_calibrator i global_mapper COLMAP-a, sprawdzone na IMG_0912, ultrawide i Meetingroom); geometrie i kamera z powrotem do bazy
+        let d = try Match.DB(db)
+        let (kp, names) = try d.keypoints(), cam = try d.camera()
+        let lens = Geom.Lens(K: [f0, f0, cx0, cy0, 0, 0, 0, 0], w: Double(cam.w), h: Double(cam.h))
+        let matches = try d.matches()
+        var m = try Mapper.front(kp: kp, names: names, matches: matches, lens: lens) { msg in log(msg); if msg.hasPrefix("weryfikacja") { Progress.report(0.7) } }
+        try d.writeGeometries(m.1); try d.updateCamera(m.2)
+        log(String(format: "ogniskowa z grafu widoków: %.0f px (start %.0f)", m.2.f, f0)); Progress.report(0.72)
+        try fm.createDirectory(atPath: "\(O)/sparse/0", withIntermediateDirectories: true)
+        // pozycje globalne, bundle adjustment i retriangulacja (GP.swift, BA.swift, Tri.swift - to samo co global_mapper), zapis do sparse/0
+        guard m.0.images.count >= MIN_REG else { throw Fail("za mało zdjęć z obrotami: \(m.0.images.count) z \(key.count) klatek kluczowych (wymagane >= \(MIN_REG))") }
+        log("model 0: \(m.0.images.count) zdjęć, pozycje globalne"); Progress.report(0.75)
+        try GP.solve(&m.0); GP.postFilter(&m.0)
+        log("model 0: bundle adjustment"); Progress.report(0.8)
+        try BA.iterative(&m.0)
+        log("model 0: retriangulacja"); Progress.report(0.9)
+        try Tri.run(&m.0, graph: Tri.Graph(model: m.0, matches: m.1.filter { $0.g.config != .degenerate && $0.g.config != .undefined }.map { (Match.DB.pairId($0.a, $0.b), $0.a, $0.b, $0.g.inliers) }))
+        try BA.save(m.0, "\(O)/sparse/0", rigs: nil)
+        Progress.report(1)
         try finish(D: D, video: &video, nKey: key.count, f0: f0)
     }
 
-    /// Etap global_mapper z dziennika (od najpóźniejszego): (u od, u do, typowy czas s); udziały i czasy z IMG_0912 (240 s: obroty i ślady 9 s,
-    /// global positioning 77 s, bundle adjustment 101 s w 3 iteracjach z licznikiem, retriangulacja 54 s).
-    static func mapperStage(_ s: String) -> (Double, Double, Double)? {
-        if s.contains("Reconstruction done") { return (0.99, 1, 5) }
-        if s.contains("Running iterative retriangulation") { return (0.78, 0.99, 54) }
-        if let m = s.matches(of: try! Regex<(Substring, Substring, Substring)>(#"adjustment iteration (\d+) / (\d+) finished"#)).last,
-           let i = Double(m.1), let n = Double(m.2), n > 0 { return (0.36 + 0.42 * i / n, 0.36 + 0.42 * min(i + 1, n) / n, 101 / n) }
-        if s.contains("Running iterative bundle adjustment") { return (0.36, 0.5, 34) }
-        if s.contains("Running global positioning") { return (0.04, 0.36, 77) }
-        if s.contains("Running rotation averaging") { return (0.01, 0.04, 9) }
-        return nil
+    /// Przerwanie potoku, gdy wynik niewiarygodny (5.11): za mało zdjęć z pozą (< MIN_REG albo < MIN_REG_FRAC klatek kluczowych) albo
+    /// samokalibracja od czapy - zniekształcenie niemonotoniczne w kadrze albo przesuwające rogi o > MAX_SHIFT promienia
+    /// (np. 25 z 86 zdjęć IMG_9987: przerwane przez liczbę zdjęć).
+    static let MIN_REG = 30, MIN_REG_FRAC = 0.6, MAX_SHIFT = 0.3
+    static func check(_ m: Model, _ nKey: Int) throws {
+        let n = m.images.count
+        if n < MIN_REG || Double(n) < MIN_REG_FRAC * Double(nKey) {
+            throw Fail(String(format: "za mało zdjęć z pozą: %d z %d klatek kluczowych (wymagane >= %d i >= %.0f %%)", n, nKey, MIN_REG, MIN_REG_FRAC * 100))
+        }
+        guard let c = m.cameras.values.first, let p = c.dist else { return }
+        var r2max = 0.0                                                          // najdalszy róg kadru (współrzędne znormalizowane)
+        for (u, v) in [(0.0, 0.0), (Double(c.w), 0), (0, Double(c.h)), (Double(c.w), Double(c.h))] {
+            let x = (u - p[2]) / p[0], y = (v - p[3]) / p[1]; r2max = max(r2max, x * x + y * y)
+        }
+        let k1 = p[4], k2 = p[5], shift = abs(k1 * r2max + k2 * r2max * r2max)
+        let mono = stride(from: 0.0, through: r2max, by: r2max / 50).allSatisfy { 1 + 3 * k1 * $0 + 5 * k2 * $0 * $0 > 0 }
+        if !mono || shift > MAX_SHIFT {
+            throw Fail(String(format: "samokalibracja niewiarygodna: k1 %.4f, k2 %.4f (przesunięcie rogów %.0f %%%@)", k1, k2, shift * 100, mono ? "" : ", niemonotoniczne"))
+        }
     }
 
     /// Wybór największego modelu, punkty zdjęć, obiektyw do video.json (osobno: sprawdzian na modelu z Pythona).
@@ -228,6 +219,7 @@ enum Colmap {
             if best == nil || m.images.count > best!.0.images.count { best = (m, d) }
         }
         guard let (m, d) = best else { throw Fail("COLMAP nie zbudował modelu") }
+        try check(m, nKey)
         if fm.fileExists(atPath: "\(O)/model") { try fm.removeItem(atPath: "\(O)/model") }
         try fm.copyItem(atPath: "\(O)/sparse/\(d)", toPath: "\(O)/model")
         try writePoints(m, "\(O)/points_colmap.json")

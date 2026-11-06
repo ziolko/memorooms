@@ -9,7 +9,7 @@ import Metal
 
 final class PhotoStream {
     static let SLOTS = 4
-    struct Slot { let gt: MTLBuffer, mask: MTLBuffer, wsm: MTLBuffer, xz: MTLBuffer, xc: MTLBuffer; var hasX = false }
+    struct Slot { let gt: MTLBuffer, mask: MTLBuffer, wsm: MTLBuffer, xz: MTLBuffer, xc: MTLBuffer, fz: MTLBuffer; var hasX = false }
     let W: Int, H: Int
     var slots: [Slot]
     let free = DispatchSemaphore(value: PhotoStream.SLOTS), ready = DispatchSemaphore(value: 0)
@@ -17,7 +17,7 @@ final class PhotoStream {
 
     init(S: String, names: [String], schedule: [Int], W: Int, H: Int, rsm: Float, win: Int) {
         self.W = W; self.H = H; let g = GPU.shared
-        slots = (0..<PhotoStream.SLOTS).map { _ in Slot(gt: g.zeros(W * H * 3), mask: g.zeros((W * H + 7) / 8), wsm: g.zeros(4 * W * H), xz: g.zeros(320 * 240 * 2), xc: g.zeros(320 * 240 * 2)) }
+        slots = (0..<PhotoStream.SLOTS).map { _ in Slot(gt: g.zeros(W * H * 3), mask: g.zeros((W * H + 7) / 8), wsm: g.zeros(4 * W * H), xz: g.zeros(320 * 240 * 2), xc: g.zeros(320 * 240 * 2), fz: g.zeros(320 * 240 * 4)) }
         thread = Thread { [unowned self] in
             for (t, k) in schedule.enumerated() {
                 self.free.wait()
@@ -52,7 +52,11 @@ final class PhotoStream {
         let mu = box(gray, W, H, 3), m2 = box(g2, W, H, 3)
         var wsm = [Float](repeating: 0, count: n)
         for i in 0..<n { let sd = max(m2[i] - mu[i] * mu[i], 0).squareRoot(); wsm[i] = 1 / (1 + (sd / rsm) * (sd / rsm)) }
+        let fzp = s.fz.ptr(Float.self); memset(fzp, 0, 320 * 240 * 4)
         if let d = FileManager.default.contents(atPath: "\(S)/depth/da3c/\(name).bin"), d.count >= 640 * 480 * 3 {
+            d.withUnsafeBytes { b in                                            // głębia da3c (także niepewna) do kary wolnej przestrzeni, 320×240
+                for y in 0..<240 { for x in 0..<320 { fzp[y * 320 + x] = Float(b.loadUnaligned(fromByteOffset: 2 * ((y * 2) * 640 + x * 2), as: UInt16.self)) / 1000 } }
+            }
             var fi = [Float](repeating: 0, count: n)
             d.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
                 let src = b.bindMemory(to: UInt8.self)
@@ -74,7 +78,7 @@ final class PhotoStream {
         for y in 0..<480 { for x in 0..<640 {
             var mx: Float = 0, mn: Float = 1e9
             for dy in -1...1 { for dx in -1...1 { let v = z[min(max(y + dy, 0), 479) * 640 + min(max(x + dx, 0), 639)]; mx = max(mx, v); mn = min(mn, v > 0 ? v : 1e9) } }
-            if mx - mn > 0.03 * max(z[y * 640 + x], 0.1) + 0.02 { e[y * 640 + x] = true }
+            if mx - mn > Trainer.EDGE_REL * max(z[y * 640 + x], 0.1) + Trainer.EDGE_ABS { e[y * 640 + x] = true }   // ta sama miara co w płaskości
         } }
         for _ in 0..<2 {
             var e2 = e

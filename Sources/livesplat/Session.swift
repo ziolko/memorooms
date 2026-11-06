@@ -62,8 +62,12 @@ enum Session {
         print(String(format: "pion z ułożenia telefonu (zgodność %.2f); płaszczyzna pozioma: %d punktów, poprawka %.1f°; skala %.4f m/jedn. COLMAP",
                      spread, ninl, acos(max(-1, min(1, dot(up, up0)))) * 180 / .pi, s))
         for d in ["tex", "frames", "masks"] { try fm.createDirectory(atPath: "\(O)/\(d)", withIntermediateDirectories: true) }
-        let cam = m.cameras.values.first!
-        if cam.dist != nil { try fm.createDirectory(atPath: "\(D)/undist", withIntermediateDirectories: true) }
+        let cam = m.cameras.values.first!, cp = cam.params                       // model bez zniekształceń (dawne sesje): prostowanie tożsamościowe
+        let dist = cam.dist ?? [cp[0], cp[0], cp[1], cp[2], 0, 0, 0, 0]
+        let donePath = "\(D)/video/.undistorted"                                // klatki już wyprostowane (po nazwie pliku)
+        if !fm.fileExists(atPath: donePath) { fm.createFile(atPath: donePath, contents: nil) }
+        var done = Set((try? String(contentsOfFile: donePath, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? [])
+        let doneLog = try FileHandle(forWritingTo: URL(fileURLWithPath: donePath)); defer { try? doneLog.close() }
         try JSONEncoder().encode(World(A: A, s: s, C0: C0)).write(to: URL(fileURLWithPath: "\(O)/world.json"))
         var out = [Img](), pts = [String: [[Double]]]()
         for (n_, (k, im)) in ims.enumerated() {
@@ -72,24 +76,22 @@ enum Session {
             out.append(Img(name: "\(name).jpg", src: f.file, c2w: [Rw[0][0], Rw[0][1], Rw[0][2], Cw[0], Rw[1][0], Rw[1][1], Rw[1][2], Cw[1],
                                                                  Rw[2][0], Rw[2][1], Rw[2][2], Cw[2], 0, 0, 0, 1], t: f.time))
             let link = "\(O)/frames/\(name).jpg"
-            if let dist = cam.dist {                                            // samokalibracja: klatka i maska wyprostowane (poza obrazem maska 0)
-                let (ud, _) = Colmap.undistort(try Image8.read("\(D)/video/\(f.file)"), dist, s: 1, rows: (video.valid_rows[0], video.valid_rows[1]), nearest: false)
-                try ud.writeJPEG("\(D)/undist/\(f.file)")
-                try ud.shrink(video.width / TW).writeJPEG("\(O)/tex/\(name).jpg")
-                if (try? fm.destinationOfSymbolicLink(atPath: link)) == nil {
-                    try fm.createSymbolicLink(atPath: link, withDestinationPath: URL(fileURLWithPath: "\(D)/undist/\(f.file)").standardizedFileURL.path)
-                }
-                let mk = try Image8.read("\(D)/masks/\(f.file.dropLast(4)).png", channels: 1)
-                var (um, ok) = Colmap.undistort(mk, dist, s: Double(mk.w) / Double(video.width), rows: (0, mk.h), nearest: true)
-                for i in 0..<(um.w * um.h) where !ok[i] { um.px[i] = 0 }
-                try um.write("\(O)/masks/\(name).png")
-            } else {
-                try Image8.read("\(D)/video/\(f.file)").shrink(video.width / TW).writeJPEG("\(O)/tex/\(name).jpg")
-                if (try? fm.destinationOfSymbolicLink(atPath: link)) == nil {
-                    try fm.createSymbolicLink(atPath: link, withDestinationPath: URL(fileURLWithPath: "\(D)/video/\(f.file)").standardizedFileURL.path)
-                }
-                try fm.copyItem(atPath: "\(D)/masks/\(f.file.dropLast(4)).png", toPath: "\(O)/masks/\(name).png")
+            // samokalibracja: klatka wyprostowana w miejscu (video/; lista wyprostowanych - wznowienie nie prostuje drugi raz), maska też (poza obrazem 0)
+            let vp = "\(D)/video/\(f.file)"
+            var ud = try Image8.read(vp)
+            if !done.contains(f.file) {
+                ud = Colmap.undistort(ud, dist, s: 1, rows: (video.valid_rows[0], video.valid_rows[1]), nearest: false).0
+                try ud.writeJPEG(vp + ".tmp.jpg"); _ = try fm.replaceItemAt(URL(fileURLWithPath: vp), withItemAt: URL(fileURLWithPath: vp + ".tmp.jpg"))
+                done.insert(f.file); doneLog.seekToEndOfFile(); doneLog.write(Data((f.file + "\n").utf8))
             }
+            try ud.shrink(video.width / TW).writeJPEG("\(O)/tex/\(name).jpg")
+            if (try? fm.destinationOfSymbolicLink(atPath: link)) == nil {
+                try fm.createSymbolicLink(atPath: link, withDestinationPath: URL(fileURLWithPath: vp).standardizedFileURL.path)
+            }
+            let mk = try Image8.read("\(D)/masks/\(f.file.dropLast(4)).png", channels: 1)
+            var (um, ok) = Colmap.undistort(mk, dist, s: Double(mk.w) / Double(video.width), rows: (0, mk.h), nearest: true)
+            for i in 0..<(um.w * um.h) where !ok[i] { um.px[i] = 0 }
+            try um.write("\(O)/masks/\(name).png")
             var pp = [[Double]]()
             for q in Colmap.imagePoints(m, im) {
                 let u = (q[0] - 1) * S, v = (q[1] - 1) * S, z = q[2] * s
