@@ -39,18 +39,25 @@ final class Trainer {
     /// Mapa jasności klatki GX×GY (6.11, jak --gain-map 4x3 w Pythonie, zatwierdzone 3.11): log mnożnika na węzłach, dopasowanie bez
     /// gradientu od kroku GM_START (nowa = (1-BLEND)·stara + BLEND·SHRINK·pomiar, |log| <= GM_MAX); zjada automatyczną ekspozycję i
     /// lokalne mapowanie tonów iPhone'a (ta sama szafa: 0,53 z jadalni, 0,60 z bliska), które inaczej wychodzi jako ciemne gaussiany.
-    static let GX = 4, GY = 3, GM_START = 2000, GM_BLEND: Float = 0.5, GM_SHRINK: Float = 0.8, GM_MAX: Float = 0.25
+    /// 7.11: mapa per kanał RGB (GC = 3 mapy na klatkę) - auto-balans bieli zmienia B/R między klatkami o ±9 % (47331177), czego mapa
+    /// luminancyjna nie zdejmowała; wychodziło jako plamy koloru na jednolitych ścianach z widoków spoza trajektorii.
+    /// 7.11 wieczór, test 12×9 od kroku 0 (47331177): strata treningowa lepsza (L1 0,0272 -> 0,0228), ale model bez mapy odstaje od zdjęć
+    /// bardziej (globalnie -8 %, per klatka do 0,13) i plamy na ścianie z boku bez zmian - mapa zjada wygląd klatek; zostaje 4×3 od 2000.
+    /// Otwarte: cecha (średnia map po klatkach = 0), bo i przy 4×3 model renderuje ~8 % jaśniej niż zdjęcia.
+    static let GX = 4, GY = 3, GC = 3, GM_START = 2000, GM_BLEND: Float = 0.5, GM_SHRINK: Float = 0.8, GM_MAX: Float = 0.25
 
     static let src = """
     #include <metal_stdlib>
     using namespace metal;
     constant int TW_ = 80;
-    constant int GX_ = 4, GY_ = 3;
-    // mapa jasności klatki: dwuliniowo z węzłów na rogach kadru (align_corners), mnożnik exp(log)
-    inline float gmapAt(int x, int y, int W, int H, constant float* gm) {
+    constant int GX_ = \(Trainer.GX), GY_ = \(Trainer.GY), GN_ = \(Trainer.GX * Trainer.GY);
+    // mapa jasności klatki per kanał: dwuliniowo z węzłów na rogach kadru (align_corners), mnożniki exp(log); gm[3·węzeł + kanał]
+    inline float3 gmapAt(int x, int y, int W, int H, constant float* gm) {
         float u = (float)x * (GX_ - 1) / (float)(W - 1), v = (float)y * (GY_ - 1) / (float)(H - 1);
         int i0 = min((int)u, GX_ - 2), j0 = min((int)v, GY_ - 2); float fu = u - i0, fv = v - j0;
-        float g = (1 - fu) * (1 - fv) * gm[j0 * GX_ + i0] + fu * (1 - fv) * gm[j0 * GX_ + i0 + 1] + (1 - fu) * fv * gm[(j0 + 1) * GX_ + i0] + fu * fv * gm[(j0 + 1) * GX_ + i0 + 1];
+        int a = 3 * (j0 * GX_ + i0), b = a + 3, c = 3 * ((j0 + 1) * GX_ + i0), d = c + 3;
+        float3 g = (1 - fu) * (1 - fv) * float3(gm[a], gm[a + 1], gm[a + 2]) + fu * (1 - fv) * float3(gm[b], gm[b + 1], gm[b + 2])
+                 + (1 - fu) * fv * float3(gm[c], gm[c + 1], gm[c + 2]) + fu * fv * float3(gm[d], gm[d + 1], gm[d + 2]);
         return exp(g);
     }
     kernel void compact(device const char* vis [[buffer(0)]], device const uint* off [[buffer(1)]], device int* sel [[buffer(2)]], constant int& n [[buffer(3)]],
@@ -73,8 +80,8 @@ final class Trainer {
     inline float vigr2(int x, int y, int W, int H, float cx, float cy) {
         float dx = ((float)x + 0.5f - cx) / (float)W, dy = ((float)y + 0.5f - cy) / (float)H; return 2 * (dx * dx + dy * dy); }
     inline float vig(float r2, float a, float b) { return 1 + a * r2 + b * r2 * r2; }
-    // dopasowanie mapy jasności klatki (bez gradientu): log(lum zdjęcia / lum renderu·G) w komórkach GX×GY (piksele poza maską
-    // i prawie czarne / białe pominięte) -> acc[16 + komórka] suma, acc[32 + komórka] liczba
+    // dopasowanie mapy jasności klatki (bez gradientu): log(zdjęcie / render·G) per kanał w komórkach GX×GY (piksele poza maską
+    // i prawie czarne / białe wg luminancji pominięte) -> acc[16 + 3·komórka + kanał] suma, acc[16 + 3·GN_ + komórka] liczba
     kernel void gfit(device const float* out [[buffer(0)]], device const uchar* gt8 [[buffer(1)]], device const uchar* mbits [[buffer(2)]],
                      device atomic_float* acc [[buffer(3)]], constant int& W [[buffer(4)]], constant int& H [[buffer(5)]], constant int& tw [[buffer(6)]],
                      constant float* vg [[buffer(7)]], uint p [[thread_position_in_grid]]) {
@@ -85,10 +92,12 @@ final class Trainer {
         float l0 = G * (0.299f * out[6 * s] + 0.587f * out[6 * s + 1] + 0.114f * out[6 * s + 2]);
         float lg = (0.299f * gt8[3 * p] + 0.587f * gt8[3 * p + 1] + 0.114f * gt8[3 * p + 2]) / 255.0f;
         if (l0 <= 0.05f || lg <= 0.05f || l0 >= 0.97f || lg >= 0.97f) return;
-        float lr = clamp(log(max(lg, 1e-3f) / max(l0, 1e-3f)), -0.5f, 0.5f);
         int cell = (y * GY_ / H) * GX_ + x * GX_ / W;
-        atomic_fetch_add_explicit(&acc[16 + cell], lr, memory_order_relaxed);
-        atomic_fetch_add_explicit(&acc[32 + cell], 1.0f, memory_order_relaxed);
+        for (int c = 0; c < 3; c++) {
+            float lr = clamp(log(max(float(gt8[3 * p + c]) / 255.0f, 1e-3f) / max(G * out[6 * s + c], 1e-3f)), -0.5f, 0.5f);
+            atomic_fetch_add_explicit(&acc[16 + 3 * cell + c], lr, memory_order_relaxed);
+        }
+        atomic_fetch_add_explicit(&acc[16 + 3 * GN_ + cell], 1.0f, memory_order_relaxed);
     }
     // przygotowanie: obraz x = G·rgb·M + gt·(1-M) (do SSIM), sumy: ΣM, Σ(A>0.5)·M, |G·rgb-gt|·M (do logu); vg = [a, b, cx, cy],
     // gm = mapa jasności klatki (GX×GY log), G = winieta · mapa
@@ -100,9 +109,9 @@ final class Trainer {
         int x = p % W, y = p / W, s = tidx(x, y, tw);
         float m = (mbits[p >> 3] >> (7 - (p & 7))) & 1;
         float a = max(1 - T[s], 1e-4f); float l1 = 0;
-        float G = vig(vigr2(x, y, W, H, vg[2], vg[3]), vg[0], vg[1]) * gmapAt(x, y, W, H, gm);
+        float3 G = vig(vigr2(x, y, W, H, vg[2], vg[3]), vg[0], vg[1]) * gmapAt(x, y, W, H, gm);
         for (int c = 0; c < 3; c++) {
-            float r = G * out[6 * s + c], g = float(gt8[3 * p + c]) / 255.0f;
+            float r = G[c] * out[6 * s + c], g = float(gt8[3 * p + c]) / 255.0f;
             X[c * W * H + p] = r * m + g * (1 - m); Y[c * W * H + p] = g; l1 += fabs(r - g) * m;
         }
         Mf[p] = m;
@@ -293,12 +302,13 @@ final class Trainer {
         float covm = (a > 0.5f ? 1.0f : 0.0f) * m;
         // zdjęcie: L1 + SSIM (przez x = G·M·rgb·M + gt·(1-M), G winieta, M mapa jasności klatki); dL/drgb = G·M·dL/dx,
         // dL/da = Σ dL/dx·rgb·M·r², dL/db = Σ dL/dx·rgb·M·r⁴ -> acc[9], acc[10]
-        float r2 = vigr2(x, y, W, H, L.cx, L.cy), Mg = gmapAt(x, y, W, H, gm), G = vig(r2, L.ga, L.gb) * Mg, dga = 0, dgb = 0;
+        float r2 = vigr2(x, y, W, H, L.cx, L.cy), V = vig(r2, L.ga, L.gb), dga = 0, dgb = 0;
+        float3 Mg = gmapAt(x, y, W, H, gm);
         for (int c = 0; c < 3; c++) {
-            float r0 = out[6 * s + c], r = G * r0, g = Y[c * n + p], d = r - g;
+            float G = V * Mg[c], r0 = out[6 * s + c], r = G * r0, g = Y[c * n + p], d = r - g;
             float sg = d > 0 ? 1.0f : (d < 0 ? -1.0f : 0.0f);
             float gq = L.l1w * sg * m + dX[c * n + p] * m;
-            gi[6 * s + c] = gq * G; dga += gq * r0 * Mg * r2; dgb += gq * r0 * Mg * r2 * r2;
+            gi[6 * s + c] = gq * G; dga += gq * r0 * Mg[c] * r2; dgb += gq * r0 * Mg[c] * r2 * r2;
         }
         if (m > 0) { atomic_fetch_add_explicit(&acc[9], dga, memory_order_relaxed); atomic_fetch_add_explicit(&acc[10], dgb, memory_order_relaxed); }
         // zakres głębi
@@ -472,7 +482,7 @@ final class Trainer {
         let fr = photoStream!.take(it - 1); defer { photoStream!.release() }       // klatka przygotowana w tle (bufory Metal, bez kopii)
         let gt8 = fr.gt, mb = fr.mask, wsmB = fr.wsm, hasX = fr.hasX, XZ = fr.xz, XC = fr.xc
         let npx = W * H, Wo = W - 10, Ho = H - 10, nm = Wo * Ho
-        let X = buf("X", 12 * npx), Y = buf("Y", 12 * npx), Mf = buf("Mf", 4 * npx), acc = buf("acc", 256, zero: true)
+        let X = buf("X", 12 * npx), Y = buf("Y", 12 * npx), Mf = buf("Mf", 4 * npx), acc = buf("acc", 4 * (16 + 4 * Trainer.GX * Trainer.GY), zero: true)   // sumy strat + mapa jasności
         let gcf = buf("gcf", 36 * nm)
         let dX = buf("dX", 12 * npx)
         let gi = buf("gi", nt * 256 * F * 4), gz = buf("gz", nt * 256 * 32), gT = buf("gT", nt * 256 * 4)
@@ -481,14 +491,22 @@ final class Trainer {
             gpu.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, zc, imax], cmd: cb)
             if fitMap { gpu.run("gfit", npx, [out, gt8, mb, acc, Int32(W), Int32(H), Int32(tw), vg], cmd: cb) }
         }
-        if fitMap {                                                             // mapa jasności klatki: pomiar w komórkach -> mieszanie ze starą
-            let s = acc.floats(48), cellPx = Float(npx) / Float(NG)
-            for c in 0..<NG {
-                let fit: Float = s[32 + c] > 0.05 * cellPx ? s[16 + c] / s[32 + c] : 0
-                gmap[k * NG + c] = min(max((1 - Trainer.GM_BLEND) * gmap[k * NG + c] + Trainer.GM_BLEND * Trainer.GM_SHRINK * fit, -Trainer.GM_MAX), Trainer.GM_MAX)
-            }
+        let NC = NG * Trainer.GC
+        if fitMap {                                                             // mapa jasności klatki per kanał: pomiar w komórkach -> mieszanie ze starą
+            let s = acc.floats(16 + 4 * NG), cellPx = Float(npx) / Float(NG)
+            for c in 0..<NG { for ch in 0..<Trainer.GC {
+                let cnt = s[16 + 3 * NG + c]
+                let fit: Float = cnt > 0.05 * cellPx ? s[16 + 3 * c + ch] / cnt : 0, i = k * NC + 3 * c + ch
+                gmap[i] = min(max((1 - Trainer.GM_BLEND) * gmap[i] + Trainer.GM_BLEND * Trainer.GM_SHRINK * fit, -Trainer.GM_MAX), Trainer.GM_MAX)
+            } }
+            // cecha (7.11): średnia map po klatkach = 0 w każdym węźle i kanale - mapy niosą tylko różnice między klatkami, a średnią
+            // jasność i kolor nagrania trzyma model (bez tego model dryfował ~8 % jaśniej niż zdjęcia, a mapy to maskowały)
+            let nf = gmap.count / NC; var mean = [Float](repeating: 0, count: NC)
+            for f in 0..<nf { for j in 0..<NC { mean[j] += gmap[f * NC + j] } }
+            for j in 0..<NC { mean[j] /= Float(max(nf, 1)) }
+            for f in 0..<nf { for j in 0..<NC { gmap[f * NC + j] -= mean[j] } }
         }
-        let gm = Array(gmap[(k * NG)..<(k * NG + NG)])
+        let gm = Array(gmap[(k * NC)..<(k * NC + NC)])
         gpu.batch { cb in
             gpu.run("prep", npx, [out, T, gt8, mb, X, Y, Mf, acc, Int32(W), Int32(H), Int32(tw), vg, gm], cmd: cb)
         }
@@ -584,7 +602,7 @@ final class Trainer {
         photoStream = PhotoStream(S: S, names: names, schedule: schedule, W: Trainer.W, H: Trainer.H, rsm: Trainer.RANGE_SMOOTH,
                                   win: max(3, Int(Double(Trainer.RANGE_WIN) * Double(Trainer.W) / 640) | 1))
         print("klatek treningowych \(train.count); dane klatek przygotowywane w tle")
-        gmap = [Float](repeating: 0, count: cams.count * Trainer.GX * Trainer.GY)
+        gmap = [Float](repeating: 0, count: cams.count * Trainer.GX * Trainer.GY * Trainer.GC)
         var tp = Date(); var l1s: Float = 0, sss: Float = 0, pls: Float = 0
         for it in 1...steps {
             let k = schedule[it - 1]
@@ -609,8 +627,8 @@ final class Trainer {
         try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
         try model.save(lsp: "\(out)/splat_\(String(format: "%05d", steps)).lsp")
         try model.save(ply: "\(out)/splat_\(String(format: "%05d", steps)).ply")
-        try "{\"vignette\": [\(vig[0]), \(vig[1])], \"gainmap\": [\(Trainer.GX), \(Trainer.GY)]}\n".write(toFile: "\(out)/train.json", atomically: true, encoding: .utf8)
-        try gmap.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(out)/gainmap.f32")) }   // klatka × GY·GX log mnożnika (diagnostyka)
+        try "{\"vignette\": [\(vig[0]), \(vig[1])], \"gainmap\": [\(Trainer.GX), \(Trainer.GY), \(Trainer.GC)]}\n".write(toFile: "\(out)/train.json", atomically: true, encoding: .utf8)
+        try gmap.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(out)/gainmap.f32")) }   // klatka × GY·GX × kanał log mnożnika (diagnostyka)
         print(String(format: "dogęszczanie: %d razy, średnio %.3f s; winietowanie a %.4f b %.4f (róg kadru %.3f)", densN, densT / Double(max(densN, 1)), vig[0], vig[1], 1 + vig[0] + vig[1]))
         print(String(format: "GOTOWE: %d gaussianów -> %@; %.0f s", model.n, out, Date().timeIntervalSince(t0)))
     }

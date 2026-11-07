@@ -1,11 +1,31 @@
 // Krok 8 (stage3/steps/s08_split.py): ocena póz klatek i podział. Dla każdej klatki 2000 losowych pikseli (SplitMix64) z głębią da3p
 // rzutowane do co trzeciej klatki odległej w nagraniu o >= 40 (inne okrążenia); zgodność = udział widocznych punktów, których głębia
 // zgadza się z głębią sąsiada w 5 %. Dobra klatka: zgodność >= THR albo brak klatek do porównania. Trening na wszystkich dobrych.
+// Pozy odstające (7.11): klatka dalej niż max(OUT_K × mediana, OUT_M m) od mediany położeń kamer w symetrycznym oknie ±OUT_S s
+// (co najmniej OUT_N klatek z każdej strony) = błędna rejestracja SfM (47331177: skoki o 2-167 m, rozmazany korytarz) - wyłączona.
 // Zapis <D>/session/good_frames.json, <D>/session/split.json ({"train": [...]}). Rachunek w Float32 jak w Pythonie (MPS).
 import Foundation
 
 enum Split {
     static let THR = 0.3
+    static let OUT_S = 3.0, OUT_N = 3, OUT_K = 10.0, OUT_M = 1.0
+
+    /// Indeksy klatek o pozach odstających od lokalnej trasy (patrz nagłówek).
+    static func poseOutliers(_ ims: [Session.Img]) -> [Int] {
+        let n = ims.count, C = ims.map { [$0.c2w[3], $0.c2w[7], $0.c2w[11]] }, t = ims.map { $0.t }
+        var dev = [Double?](repeating: nil, count: n)
+        for k in 0..<n {
+            let b = (0..<k).filter { t[k] - t[$0] <= OUT_S }, a = ((k + 1)..<n).filter { t[$0] - t[k] <= OUT_S }
+            guard b.count >= OUT_N, a.count >= OUT_N else { continue }
+            let m = min(b.count, a.count), nb = Array(b.suffix(m)) + Array(a.prefix(m))
+            var med = [0.0, 0.0, 0.0]
+            for j in 0..<3 { let v = nb.map { C[$0][j] }.sorted(); med[j] = v.count % 2 == 1 ? v[v.count / 2] : 0.5 * (v[v.count / 2 - 1] + v[v.count / 2]) }
+            dev[k] = ((0..<3).map { (C[k][$0] - med[$0]) * (C[k][$0] - med[$0]) }.reduce(0, +)).squareRoot()
+        }
+        let d = dev.compactMap { $0 }.sorted(); guard !d.isEmpty else { return [] }
+        let thr = max(OUT_K * d[d.count / 2], OUT_M)
+        return (0..<n).filter { dev[$0] != nil && dev[$0]! > thr }
+    }
 
     struct Good: Codable { let good: [String]; let agree: [String: Double?]; let thr: Double }
 
@@ -55,12 +75,13 @@ enum Split {
             }
             if nv >= 500 { agr[k] = Double(na) / Double(nv) }
         }
-        let good = (0..<N).filter { agr[$0] == nil || agr[$0]! >= THR }
+        let outl = Set(poseOutliers(idx.images))
+        let good = (0..<N).filter { (agr[$0] == nil || agr[$0]! >= THR) && !outl.contains($0) }
         var ag = [String: Double?](); for k in 0..<N { ag[idx.images[k].name] = agr[k] }
         try JSONEncoder().encode(Good(good: good.map { idx.images[$0].name }, agree: ag, thr: THR)).write(to: URL(fileURLWithPath: "\(Se)/good_frames.json"))
         try JSONSerialization.data(withJSONObject: ["train": good]).write(to: URL(fileURLWithPath: "\(Se)/split.json"))
         let a = agr.compactMap { $0 }.sorted(); let pc = { (p: Double) in a.isEmpty ? .nan : a[Int(p * Double(a.count - 1))] }
-        print(String(format: "GOTOWE: zgodność p10/p50/p90 %.2f/%.2f/%.2f; bez porównania %d; dobre klatki (>= %.1f): %d/%d", pc(0.1), pc(0.5), pc(0.9),
-                     N - a.count, THR, good.count, N))
+        print(String(format: "GOTOWE: zgodność p10/p50/p90 %.2f/%.2f/%.2f; bez porównania %d; pozy odstające %d%@; dobre klatki (>= %.1f): %d/%d", pc(0.1), pc(0.5), pc(0.9),
+                     N - a.count, outl.count, outl.isEmpty ? "" : " (" + outl.sorted().map { idx.images[$0].name } .joined(separator: ", ") + ")", THR, good.count, N))
     }
 }
