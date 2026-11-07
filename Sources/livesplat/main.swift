@@ -57,6 +57,19 @@ do {
         print(String(format: "render %d×%d: %.3f s; kernele GPU na render: ", W, H, Date().timeIntervalSince(t0) / 5)
               + GPU.shared.kernelTime.map { String(format: "%@ %.2f ms", $0.key, $0.value / 5 * 1000) }.sorted().joined(separator: ", "))
         try (o.rgb + o.A + o.D).withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: args[6])) }
+    case "walk-stats" where args.count >= 3:                                   // model.lsp [index.json]: siatka zajętości i krok z pozy pierwszej klatki (sprawdzian trybu chodzenia)
+        let m = try Gaussians(lsp: args[2]), t = Date()
+        let w = Walker(means: m.meansHost(), opac: m.opacHost(), ls: m.lsHost())
+        var C: [Double] = [0, 0, 0], yaw = 0.0
+        if args.count > 3, let idx = try? JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: args[3]))), let c = idx.images.first?.c2w {
+            C = [c[3], c[7], c[11]]; yaw = atan2(c[2], c[10]); w.calibrate(poses: idx.images.map { $0.c2w })
+        }
+        print(String(format: "siatka w %.2f s; ", Date().timeIntervalSince(t)) + w.stats(at: C, yaw: yaw))
+        for a in stride(from: 0.0, to: 2 * Double.pi, by: Double.pi / 4) {     // ściana w 8 kierunkach z pozy startowej
+            var d = 0.0, x = C[0], z = C[2], ft = w.feet(under: C)
+            while d < 20 { x += 0.05 * sin(a); z += 0.05 * cos(a); guard let nf = w.tryStep(x: x, z: z, feet: ft) else { break }; ft = nf; d += 0.05 }
+            print(String(format: "  kierunek %3.0f°: wolne %.2f m, stopy na końcu %.2f m", a * 180 / .pi, d, ft))
+        }
     case "debug-photo" where args.count == 3:                                   // czas: dekodowanie klatki 1920×1440 + zmniejszenie do 1280×960
         var t = Date(); var im = try Image8.read(args[2]); let td = Date().timeIntervalSince(t); t = Date()
         for _ in 0..<5 { im = try Image8.read(args[2]) }

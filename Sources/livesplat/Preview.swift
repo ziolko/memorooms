@@ -1,7 +1,9 @@
 // Podgląd splata w oknie: render ścieżką treningu (LiveRender) wprost do tekstury MTKView, gdy zmieni się kamera (co najwyżej 60 razy/s).
 // Start z pozy pierwszej klatki nagrania (session/index.json); świat y w górę, kamera jak OpenCV (x w prawo, y w dół, z do przodu).
-// Sterowanie: przeciąganie - rozglądanie, W S / kółko - przód i tył, A D - w bok, Q E - w dół i w górę (płynnie, dopóki wciśnięte; Shift
-// szybciej), ← → - poprzednia / następna klatka nagrania.
+// Sterowanie: przeciąganie - rozglądanie, W S / kółko - przód i tył poziomo (kierunek patrzenia bez pochylenia), A D - w bok, Q E - w dół
+// i w górę w świecie (zawsze pionowo; płynnie, dopóki wciśnięte; Shift szybciej), ← → - poprzednia / następna klatka nagrania, G - chodzenie / lot,
+// spacja - skok (chodzenie). Prędkość z suwaka w pasku, zapisywana w <miejsce>/viewer.json. Chodzenie (domyślne, Walk.swift): ruch poziomo, kamera na
+// wysokości oczu nad podłożem, po przeszkodach (stopień do 0,6 m), ściany blokują; lot: jak dotąd, bez kolizji.
 import AppKit
 import MetalKit
 import SwiftUI
@@ -17,6 +19,12 @@ import SwiftUI
     var poseIdx = 0
     var fx0 = 0.0, w0 = 1.0                                                   // ogniskowa nagrania (piksele tekstury o szerokości w0)
     var C: [Double] = [0, 0, 0], yaw = 0.0, pitch = 0.0
+    @Published var walking = true                                             // chodzenie (siatka zajętości) / lot
+    @Published var speed = 1.0                                                // jedn. świata/s (Shift ×3); suwak, zapis w <miejsce>/viewer.json
+    var walker: Walker? = nil
+    var feet = 0.0, feetT = 0.0, eyeH = Walker.EYE                            // stopy: bieżące (wygładzane) i docelowe (podłoże); wysokość oczu
+    var airborne = false, vy = 0.0                                            // skok (spacja): lot balistyczny stóp do podłoża
+    static let JUMP_H = 0.35, G = 9.81                                        // wysokość skoku i grawitacja (m × jednostka ciała)
     private let q = DispatchQueue(label: "podgląd")
     private var dirty = false, infoT = Date.distantPast, snapped = false
 
@@ -27,14 +35,17 @@ import SwiftUI
             let m = try? Gaussians(lsp: p)
             var lr: LiveRender? = nil
             if let m { lr = try? LiveRender(m) }
+            let wk = m.map { Walker(means: $0.meansHost(), opac: $0.opacHost(), ls: $0.lsHost()) }
             let se = URL(fileURLWithPath: p).deletingLastPathComponent().deletingLastPathComponent().path + "/session/index.json"
             let idx = (try? Data(contentsOf: URL(fileURLWithPath: se))).flatMap { try? JSONDecoder().decode(Session.Index.self, from: $0) }
             DispatchQueue.main.async {
                 self.loading = false
                 guard let m, let lr else { self.failed = true; return }
-                self.model = m; self.live = lr; self.path = p
+                self.model = m; self.live = lr; self.path = p; self.walker = wk
                 self.poses = idx?.images.map { $0.c2w } ?? []
                 if let idx { self.fx0 = idx.K[0]; self.w0 = Double(idx.tex[0]) } else { self.fx0 = 0.6; self.w0 = 1 }
+                self.eyeH = wk?.calibrate(poses: self.poses) ?? Walker.EYE     // wymiary ciała z wysokości nagrania (skala metryczna bywa błędna)
+                self.loadSettings()
                 self.poseIdx = 0; self.jump(0)
             }
         }
@@ -48,7 +59,28 @@ import SwiftUI
         C = [c[3], c[7], c[11]]
         let f = [c[2], c[6], c[10]]
         yaw = atan2(f[0], f[2]); pitch = asin(max(-1, min(1, f[1])))
-        render()
+        snap(); render()
+    }
+
+    /// Chodzenie: stopy na podłożu pod kamerą (albo na globalnej podłodze), kamera na wysokości oczu.
+    func snap() {
+        guard walking, let w = walker else { return }
+        feetT = w.feet(under: C); feet = feetT; C[1] = feet + eyeH
+    }
+    func toggleWalk() { walking.toggle(); airborne = false; snap(); render() }
+
+    /// Ustawienia podglądu miejsca (<miejsce>/viewer.json): prędkość.
+    var settingsURL: URL? { path.map { URL(fileURLWithPath: $0).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("viewer.json") } }
+    func loadSettings() {
+        guard let u = settingsURL, let d = try? Data(contentsOf: u), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
+        if let s = j["speed"] as? Double { speed = min(5, max(0.2, s)) }
+    }
+    func saveSettings() { if let u = settingsURL { try? JSONSerialization.data(withJSONObject: ["speed": speed]).write(to: u) } }
+
+    /// Skok (spacja, tylko chodzenie): prędkość pionowa na wysokość JUMP_H, opadanie z grawitacją G aż do podłoża.
+    func hop() {
+        guard walking, let w = walker, !airborne else { return }
+        airborne = true; vy = (2 * Self.G * w.unit * Self.JUMP_H * w.unit).squareRoot(); startTick()
     }
 
     func look(_ dx: Double, _ dy: Double) { yaw -= dx * 0.005; pitch = max(-1.5, min(1.5, pitch - dy * 0.005)); render() }
@@ -57,32 +89,54 @@ import SwiftUI
     // i hamowanie ~0,1 s), położenie z prędkości i rzeczywistego czasu między taktami (120 Hz); render tylko najnowszego widoku
     var held = Set<Character>(), fast = false
     private var vel = [0.0, 0.0, 0.0], tick: Timer? = nil, lastT = Date()
-    static let SPEED = 1.0, RAMP = 0.1
+    static let RAMP = 0.1
 
     func press(_ c: Character, down: Bool, shift: Bool) {
         if down { held.insert(c) } else { held.remove(c) }
         fast = shift
-        if tick == nil && !held.isEmpty {
-            lastT = Date()
-            tick = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.stepMove() } }
-        }
+        if !held.isEmpty { startTick() }
     }
     func releaseAll() { held.removeAll() }
+    private func startTick() {
+        guard tick == nil else { return }
+        lastT = Date()
+        let t = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.stepMove() } }
+        RunLoop.main.add(t, forMode: .common)                                     // także podczas przeciągania myszą (tryb śledzenia zdarzeń)
+        tick = t
+    }
 
     private func stepMove() {
         let now = Date(), dt = min(now.timeIntervalSince(lastT), 0.1); lastT = now
         func ax(_ p: Character, _ n: Character) -> Double { (held.contains(p) ? 1 : 0) - (held.contains(n) ? 1 : 0) }
-        let s = Self.SPEED * (fast ? 3 : 1), target = [ax("w", "s") * s, ax("d", "a") * s, ax("e", "q") * s]
+        let s = speed * (fast ? 3 : 1), target = [ax("w", "s") * s, ax("d", "a") * s, ax("e", "q") * s]
         let k = 1 - exp(-dt / Self.RAMP)
         for i in 0..<3 { vel[i] += (target[i] - vel[i]) * k }
-        if held.isEmpty && vel.allSatisfy({ abs($0) < 0.01 }) { vel = [0, 0, 0]; tick?.invalidate(); tick = nil; return }
+        let settling = walking && (abs(feetT - feet) > 0.001 || airborne)
+        if held.isEmpty && vel.allSatisfy({ abs($0) < 0.01 }) && !settling { vel = [0, 0, 0]; tick?.invalidate(); tick = nil; return }
         move(fwd: vel[0] * dt, side: vel[1] * dt, up: vel[2] * dt)
+        if walking {
+            if airborne {                                                         // skok: balistycznie, lądowanie na podłożu
+                let g = Self.G * (walker?.unit ?? 1)
+                feet += vy * dt; vy -= g * dt
+                if vy < 0 && feet <= feetT { feet = feetT; airborne = false }
+            } else {                                                              // stopy dochodzą do podłoża (~0,15 s): stopnie bez szarpnięć
+                feet += (feetT - feet) * (1 - exp(-dt / 0.15))
+            }
+            C[1] = feet + eyeH; render()
+        }
     }
 
+    /// W S i A D zawsze poziomo (kierunek patrzenia bez pochylenia głowy), Q E zawsze pionowo w świecie - niezależnie od obrotu widza.
     func move(fwd: Double, side: Double = 0, up: Double = 0) {
-        let (f, r) = axes()
-        for j in 0..<3 { C[j] += f[j] * fwd + r[j] * side }
-        C[1] += up; render()
+        let (_, r) = axes()
+        let dx = sin(yaw) * fwd + r[0] * side, dz = cos(yaw) * fwd + r[2] * side
+        if walking, let w = walker {                                              // z kolizją; zablokowany krok próbuje ślizgu po jednej osi
+            for (ex, ez) in [(dx, dz), (dx, 0), (0, dz)] where ex != 0 || ez != 0 {
+                if let nf = w.tryStep(x: C[0] + ex, z: C[2] + ez, feet: feetT) { C[0] += ex; C[2] += ez; feetT = nf; break }
+            }
+            render(); return
+        }
+        C[0] += dx; C[2] += dz; C[1] += up; render()
     }
 
     private func axes() -> ([Double], [Double]) {
@@ -161,7 +215,6 @@ struct PlaceViewer: View {
     @State var last: CGPoint? = nil
     @State var hint = true
     @State var lensSeen = false
-    @FocusState var focused: Bool
     var body: some View {
         ZStack {
             Color.black
@@ -173,13 +226,25 @@ struct PlaceViewer: View {
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { v in if let l = last { pm.look(v.location.x - l.x, v.location.y - l.y) }; last = v.location; hideHint() }
             .onEnded { _ in last = nil })
-        .background(ScrollCatcher { dy in pm.move(fwd: dy * 0.01); hideHint() })
+        .background(InputCatcher(pm: pm, onInput: hideHint))
         .overlay(alignment: .top) {
             HStack(spacing: 12) {
                 Button { onBack() } label: { Label("My places", systemImage: "chevron.left") }
                 Spacer()
                 Text(place.title).font(.headline)
                 Spacer()
+                Button { pm.toggleWalk() } label: { Label(pm.walking ? "Walking" : "Flying", systemImage: pm.walking ? "figure.walk" : "paperplane") }
+                    .help("G: switch between walking (floor, walls) and flying")
+                HStack(spacing: 6) {                                          // prędkość (zapisywana w viewer.json miejsca po puszczeniu suwaka)
+                    Image(systemName: "hare")
+                    Slider(value: $pm.speed, in: 0.2...5, onEditingChanged: { if !$0 { pm.saveSettings() } }).frame(width: 110)
+                    Text(String(format: "%.1f", pm.speed)).monospacedDigit().frame(width: 28, alignment: .leading)
+                }.help("Walking speed")
+                if let v = place.video {                                      // oryginalne nagranie w domyślnym odtwarzaczu (jeśli plik wciąż istnieje)
+                    let ok = FileManager.default.fileExists(atPath: v)
+                    Button { NSWorkspace.shared.open(URL(fileURLWithPath: v)) } label: { Label("Open video", systemImage: "play.rectangle") }
+                        .disabled(!ok).help(ok ? v : "The original video is no longer at \(v)")
+                }
                 Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: place.dir.path + "/splat/splat_10000.ply")]) } label: {
                     Label("Show file", systemImage: "folder") }
             }
@@ -204,22 +269,14 @@ struct PlaceViewer: View {
                     HintItem(symbol: "keyboard", text: "W A S D to walk")
                     HintItem(symbol: "shift", text: "Hold Shift to go faster")
                     HintItem(symbol: "arrow.left.arrow.right", text: "← → jump along your video")
+                    HintItem(symbol: "figure.walk", text: "G to walk or fly")
+                    HintItem(symbol: "space", text: "Space to jump")
                 }
                 .padding(.horizontal, 22).padding(.vertical, 14).background(.ultraThinMaterial, in: Capsule()).padding(24)
                 .transition(.opacity)
             }
         }
-        .focusable().focused($focused).focusEffectDisabled()
-        .onKeyPress(phases: [.down, .repeat, .up]) { k in
-            if let c = k.characters.lowercased().first, "wsadqe".contains(c) {
-                pm.press(c, down: k.phase != .up, shift: k.modifiers.contains(.shift)); hideHint(); return .handled
-            }
-            guard k.phase == .down else { return .ignored }
-            if k.key == .leftArrow { pm.jump(pm.poseIdx - 1) } else if k.key == .rightArrow { pm.jump(pm.poseIdx + 1) } else { return .ignored }
-            return .handled
-        }
-        .onChange(of: focused) { _, f in if !f { pm.releaseAll() } }
-        .onAppear { focused = true; pm.load(place.splat); DispatchQueue.main.asyncAfter(deadline: .now() + 8) { hideHint() } }
+        .onAppear { pm.load(place.splat); DispatchQueue.main.asyncAfter(deadline: .now() + 8) { hideHint() } }
         .environment(\.colorScheme, .dark)
     }
     func hideHint() { if hint { withAnimation(.easeOut(duration: 0.6)) { hint = false } } }
@@ -230,22 +287,49 @@ struct HintItem: View {
     var body: some View { HStack(spacing: 8) { Image(systemName: symbol).font(.title3); Text(text) }.foregroundStyle(.primary) }
 }
 
-/// Kółko myszy / gest na gładziku (SwiftUI nie ma zdarzenia przewijania poza ScrollView).
-struct ScrollCatcher: NSViewRepresentable {
-    let onScroll: (Double) -> Void
+/// Klawiatura, Shift i kółko myszy z monitora zdarzeń okna (nie przez fokus SwiftUI: Shift nie daje zdarzenia klawisza, a kliknięcie
+/// myszą zabierało fokus i zatrzymywało chodzenie). W S A D Q E - ruch (z powtórzeniami), Shift - flagsChanged, spacja - skok,
+/// G - chodzenie / lot, ← → - klatki nagrania; przy dezaktywacji aplikacji wszystkie klawisze puszczone.
+struct InputCatcher: NSViewRepresentable {
+    let pm: PreviewModel
+    let onInput: () -> Void
     final class V: NSView {
-        var onScroll: ((Double) -> Void)?
-        var mon: Any?
+        var pm: PreviewModel?, onInput: (() -> Void)?
+        var mons = [Any](), obs: Any?
         override func viewDidMoveToWindow() {
-            if let m = mon { NSEvent.removeMonitor(m); mon = nil }
+            for m in mons { NSEvent.removeMonitor(m) }; mons = []
+            if let o = obs { NotificationCenter.default.removeObserver(o); obs = nil }
             guard window != nil else { return }
-            mon = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
+            mons.append(NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
                 guard let s = self, let w = s.window, e.window == w, s.bounds.contains(s.convert(e.locationInWindow, from: nil)) else { return e }
-                s.onScroll?(Double(e.scrollingDeltaY) * (e.hasPreciseScrollingDeltas ? 1 : 10)); return nil
+                MainActor.assumeIsolated { s.pm?.move(fwd: Double(e.scrollingDeltaY) * (e.hasPreciseScrollingDeltas ? 1 : 10) * 0.01) }; s.onInput?(); return nil
+            }!)
+            mons.append(NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] e in
+                guard let s = self, let w = s.window, e.window == w else { return e }
+                MainActor.assumeIsolated { s.pm?.fast = e.modifierFlags.contains(.shift) }; return e
+            }!)
+            mons.append(NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] e in
+                guard let s = self, let w = s.window, e.window == w, let pm = s.pm, !e.modifierFlags.contains(.command) else { return e }
+                let down = e.type == .keyDown, shift = e.modifierFlags.contains(.shift)
+                if let c = e.charactersIgnoringModifiers?.lowercased().first, "wsadqe".contains(c) {
+                    MainActor.assumeIsolated { pm.press(c, down: down, shift: shift) }; s.onInput?(); return nil
+                }
+                guard down, !e.isARepeat else { return e }
+                switch e.keyCode {
+                case 49: MainActor.assumeIsolated { pm.hop() }                                      // spacja
+                case 123: MainActor.assumeIsolated { pm.jump(pm.poseIdx - 1) }                      // ←
+                case 124: MainActor.assumeIsolated { pm.jump(pm.poseIdx + 1) }                      // →
+                case 5: MainActor.assumeIsolated { pm.toggleWalk() }                                // G
+                default: return e
+                }
+                s.onInput?(); return nil
+            }!)
+            obs = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pm?.releaseAll(); self?.pm?.fast = false }
             }
         }
     }
-    func makeNSView(context: Context) -> V { let v = V(); v.onScroll = onScroll; return v }
-    func updateNSView(_ v: V, context: Context) { v.onScroll = onScroll }
+    func makeNSView(context: Context) -> V { let v = V(); v.pm = pm; v.onInput = onInput; return v }
+    func updateNSView(_ v: V, context: Context) { v.pm = pm; v.onInput = onInput }
 }
 

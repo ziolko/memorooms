@@ -27,6 +27,7 @@ enum Masks {
     }
 
     static func select(_ sh: [Double], step: Int = STEP, win: Int = 30) -> [Int] {
+        if step <= 1 { return Array(sh.indices) }                                // tempo <= KEY_RATE (sekwencja zdjęć): bez sąsiadów do wyboru, wszystkie klatki (7.11)
         var key = [Int]()
         for k in stride(from: 0, to: sh.count, by: step) {
             var k2 = k

@@ -13,8 +13,10 @@ enum Frames {
     static let RATE = 15.0                                                      // docelowo klatek/s (30 kl./s: co druga)
     /// Co która klatka filmu: ~RATE klatek/s niezależnie od kl./s filmu (30 -> 2, 60 -> 4, 10 -> 1).
     static func every(_ fps: Double) -> Int { max(1, Int((fps / RATE).rounded())) }
-    /// Szerokość klatek: wielokrotność 640 (tekstury sesji 640×480 = całkowite zmniejszenie), bez powiększania filmu, najwyżej W.
-    static func width(_ srcW: Int) -> Int { 640 * max(1, min(W / 640, srcW / 640)) }
+    /// Szerokość klatek: wielokrotność 640 (tekstury sesji 640×480 = całkowite zmniejszenie), najwyżej W; film może być powiększony
+    /// o najwyżej UPSCALE (7.11: film 1918 px, bo AVFoundation mnoży szerokość przez proporcję piksela, schodził do 1280 zamiast 1920).
+    static let UPSCALE = 0.05
+    static func width(_ srcW: Int) -> Int { 640 * max(1, min(W / 640, Int((Double(srcW) / 640 * (1 + UPSCALE)).rounded(.down)))) }
     static let HFOV = 95.0                                                      // startowy poziomy kąt widzenia (iPhone 0.5×); ogniskową wyznacza COLMAP
 
     struct FrameRec: Codable { let file: String; let time: Double; let sharp: Double }
@@ -119,6 +121,6 @@ enum Frames {
         let v = Video(source: (src as NSString).standardizingPath.hasPrefix("/") ? src : fm.currentDirectoryPath + "/" + src, fps: fps, width: W, height: H,
                       valid_rows: [top, top + hs], up_cam: upCam, f: fx, cx: Double(W) / 2, cy: Double(H) / 2, frames: recs.map { $0! })
         try JSONEncoder().encode(v).write(to: URL(fileURLWithPath: "\(D)/video.json"))
-        print("GOTOWE: \(k) klatek \(W)×\(H) (obraz \(W)×\(hs), pasy \(top) px), \(String(format: "%.2f", fps)) kl./s -> \(D)")
+        print("GOTOWE: \(k) klatek \(W)×\(H) (obraz \(W)×\(hs), pasy \(top) px; film \(lw)×\(lh)\(W > lw ? ", powiększony" : "")), \(String(format: "%.2f", fps)) kl./s -> \(D)")
     }
 }

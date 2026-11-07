@@ -1,0 +1,601 @@
+// Geometria dwóch widoków (6.11, zamiast colmap geometric_verifier): dla pary zdjęć z dopasowaniami macierz podstawowa F
+// (7-punktowy w RANSAC-u, 8-punktowy w optymalizacji lokalnej), homografia H (DLT), dla znanej kamery macierz E (8-punktowy na
+// promieniach); LO-RANSAC z losowym próbkowaniem i miarą M-estymatora (suma uciętych residuów), wybór konfiguracji (skalibrowana,
+// nieskalibrowana, płaska/panoramiczna, znak wodny, zdegenerowana) z progami COLMAP-a (estimators/two_view_geometry.cc), poza
+// względna z E (rozkład + cheiralność) albo z H (rozkład Malisa-Vargasa). Algebra 3×3 i rozkłady własne Jacobiego zamiast LAPACK.
+import Foundation
+
+enum Geom {
+    typealias M3 = [Double]                                                   // 3×3 wierszowo
+    typealias V3 = (Double, Double, Double)
+    typealias P2 = (Double, Double)
+
+    // MARK: algebra
+
+    static let I3: M3 = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+    static func mul(_ a: M3, _ b: M3) -> M3 {
+        var c = [Double](repeating: 0, count: 9)
+        for i in 0..<3 { for j in 0..<3 { c[3 * i + j] = a[3 * i] * b[j] + a[3 * i + 1] * b[3 + j] + a[3 * i + 2] * b[6 + j] } }
+        return c
+    }
+    static func tr(_ a: M3) -> M3 { [a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]] }
+    static func mulv(_ a: M3, _ v: V3) -> V3 { (a[0] * v.0 + a[1] * v.1 + a[2] * v.2, a[3] * v.0 + a[4] * v.1 + a[5] * v.2, a[6] * v.0 + a[7] * v.1 + a[8] * v.2) }
+    static func det(_ a: M3) -> Double { a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) + a[2] * (a[3] * a[7] - a[4] * a[6]) }
+    static func scale(_ a: M3, _ s: Double) -> M3 { a.map { $0 * s } }
+    static func dot(_ a: V3, _ b: V3) -> Double { a.0 * b.0 + a.1 * b.1 + a.2 * b.2 }
+    static func cross(_ a: V3, _ b: V3) -> V3 { (a.1 * b.2 - a.2 * b.1, a.2 * b.0 - a.0 * b.2, a.0 * b.1 - a.1 * b.0) }
+    static func norm(_ a: V3) -> Double { dot(a, a).squareRoot() }
+    static func unit(_ a: V3) -> V3 { let n = norm(a); return n > 0 ? (a.0 / n, a.1 / n, a.2 / n) : a }
+    static func sub(_ a: V3, _ b: V3) -> V3 { (a.0 - b.0, a.1 - b.1, a.2 - b.2) }
+    static func add(_ a: V3, _ b: V3) -> V3 { (a.0 + b.0, a.1 + b.1, a.2 + b.2) }
+    static func smul(_ a: V3, _ s: Double) -> V3 { (a.0 * s, a.1 * s, a.2 * s) }
+    static func crossMat(_ t: V3) -> M3 { [0, -t.2, t.1, t.2, 0, -t.0, -t.1, t.0, 0] }
+    /// Macierz kalibracji [f, 0, cx; 0, f, cy; 0, 0, 1].
+    static func K(_ fx: Double, _ fy: Double, _ cx: Double, _ cy: Double) -> M3 { [fx, 0, cx, 0, fy, cy, 0, 0, 1] }
+    static func Kinv(_ fx: Double, _ fy: Double, _ cx: Double, _ cy: Double) -> M3 { [1 / fx, 0, -cx / fx, 0, 1 / fy, -cy / fy, 0, 0, 1] }
+
+    /// Rozkład własny symetrycznej n×n (cykliczny Jacobi; A wierszowo): wartości rosnąco, wektory w kolumnach (vecs[n * i + k] = i-ta
+    /// składowa k-tego wektora).
+    static func symEig(_ A0: [Double], _ n: Int) -> (vals: [Double], vecs: [Double]) {
+        var A = A0, V = [Double](repeating: 0, count: n * n)
+        for i in 0..<n { V[n * i + i] = 1 }
+        for _ in 0..<60 {
+            var off = 0.0, dg = 0.0
+            for p in 0..<n { dg += A[n * p + p] * A[n * p + p]; for q in (p + 1)..<n { off += A[n * p + q] * A[n * p + q] } }
+            if off <= 1e-30 * max(dg, 1e-300) { break }
+            for p in 0..<n { for q in (p + 1)..<n where A[n * p + q] != 0 {
+                let th = (A[n * q + q] - A[n * p + p]) / (2 * A[n * p + q])
+                let t = (th >= 0 ? 1.0 : -1.0) / (abs(th) + (th * th + 1).squareRoot()), c = 1 / (t * t + 1).squareRoot(), s = t * c
+                for k in 0..<n { let akp = A[n * k + p], akq = A[n * k + q]; A[n * k + p] = c * akp - s * akq; A[n * k + q] = s * akp + c * akq }
+                for k in 0..<n { let apk = A[n * p + k], aqk = A[n * q + k]; A[n * p + k] = c * apk - s * aqk; A[n * q + k] = s * apk + c * aqk }
+                for k in 0..<n { let vkp = V[n * k + p], vkq = V[n * k + q]; V[n * k + p] = c * vkp - s * vkq; V[n * k + q] = s * vkp + c * vkq }
+            } }
+        }
+        let order = (0..<n).sorted { A[n * $0 + $0] < A[n * $1 + $1] }
+        var vals = [Double](repeating: 0, count: n), vecs = [Double](repeating: 0, count: n * n)
+        for (k, j) in order.enumerated() { vals[k] = A[n * j + j]; for i in 0..<n { vecs[n * i + k] = V[n * i + j] } }
+        return (vals, vecs)
+    }
+
+    /// SVD 3×3: A = U diag(s) Vᵀ, s malejąco; z rozkładu własnego AᵀA, U z A V / s (trzecia kolumna z iloczynu wektorowego, gdy s₃ ≈ 0).
+    static func svd3(_ A: M3) -> (U: M3, s: [Double], V: M3) {
+        let AtA = mul(tr(A), A), e = symEig(AtA, 3)
+        var V = [Double](repeating: 0, count: 9), s = [Double](repeating: 0, count: 3)
+        for k in 0..<3 { let j = 2 - k; s[k] = max(e.vals[j], 0).squareRoot(); for i in 0..<3 { V[3 * i + k] = e.vecs[3 * i + j] } }
+        var U = [Double](repeating: 0, count: 9)
+        var cols = [V3]()
+        for k in 0..<3 {
+            let v = (V[k], V[3 + k], V[6 + k]), av = mulv(A, v)
+            if k == 2 {                                                       // trzecia kolumna z iloczynu wektorowego (s₃ bywa ~0: E, F)
+                var u = unit(cross(cols[0], cols[1])); if s[2] > 1e-6 * s[0] && dot(u, av) < 0 { u = smul(u, -1) }; cols.append(u)
+            } else if s[k] > 1e-9 * max(s[0], 1e-300) { cols.append(smul(av, 1 / s[k])) } else {
+                cols.append(unit(k == 1 ? cross(cols[0], abs(cols[0].0) < 0.9 ? (1, 0, 0) : (0, 1, 0)) : (1, 0, 0)))
+            }
+        }
+        for k in 0..<3 { U[k] = cols[k].0; U[3 + k] = cols[k].1; U[6 + k] = cols[k].2 }
+        return (U, s, V)
+    }
+
+    /// k najmniejszych wektorów własnych AᵀA dla A o wierszach rows (DLT: przestrzeń zerowa).
+    static func nullSpace(_ rows: [[Double]], _ n: Int, k: Int) -> [[Double]] {
+        var AtA = [Double](repeating: 0, count: n * n)
+        for r in rows { for i in 0..<n { for j in i..<n { AtA[n * i + j] += r[i] * r[j] } } }
+        for i in 0..<n { for j in 0..<i { AtA[n * i + j] = AtA[n * j + i] } }
+        let e = symEig(AtA, n)
+        return (0..<k).map { c in (0..<n).map { e.vecs[n * $0 + c] } }
+    }
+
+    /// Pierwiastki rzeczywiste x³ + c2 x² + c1 x + c0 (jak FindCubicPolynomialRoots, z jedną iteracją Newtona).
+    static func cubicRoots(_ c2: Double, _ c1: Double, _ c0: Double) -> [Double] {
+        let c2o3 = c2 / 3, a = c1 - c2 * c2o3
+        var b = (2 * c2 * c2 * c2 - 9 * c2 * c1) / 27 + c0, c = b * b / 4 + a * a * a / 27
+        var real = [Double]()
+        if c > 0 { c = c.squareRoot(); b *= -0.5; real = [cbrt(b + c) + cbrt(b - c) - c2o3] }
+        else {
+            c = 3 * b / (2 * a) * (-3 / a).squareRoot(); let d = 2 * (-a / 3).squareRoot(), ac = acos(min(1, max(-1, c))) / 3
+            real = [d * cos(ac) - c2o3, d * cos(ac - 2 * .pi / 3) - c2o3, d * cos(ac - 4 * .pi / 3) - c2o3]
+        }
+        return real.map { x in let x2 = x * x; let dn = 3 * x2 + 2 * c2 * x + c1; return dn != 0 ? x - (x2 * x + c2 * x2 + c1 * x + c0) / dn : x }
+    }
+
+    /// Kwadrat błędu Sampsona pary (x1, x2) dla F (x2ᵀ F x1); max, gdy mianownik zerowy.
+    @inline(__always) static func sampsonSq(_ x1: V3, _ x2: V3, _ F: M3) -> Double {
+        let l1 = mulv(F, x1), num = dot(x2, l1)
+        let c0 = x2.0 * F[0] + x2.1 * F[3] + x2.2 * F[6], c1 = x2.0 * F[1] + x2.1 * F[4] + x2.2 * F[7]
+        let den = c0 * c0 + c1 * c1 + l1.0 * l1.0 + l1.1 * l1.1
+        return den == 0 ? .greatestFiniteMagnitude : num * num / den
+    }
+
+    /// Normalizacja Hartleya: środek w 0, średnia odległość √2; zwraca punkty i macierz T (p' = T p).
+    static func normalize(_ p: [P2]) -> ([P2], M3) {
+        let n = Double(p.count); var cx = 0.0, cy = 0.0
+        for q in p { cx += q.0; cy += q.1 }; cx /= n; cy /= n
+        var rms = 0.0; for q in p { rms += (q.0 - cx) * (q.0 - cx) + (q.1 - cy) * (q.1 - cy) }; rms = (rms / n).squareRoot()
+        let f = rms > 0 ? 2.0.squareRoot() / rms : 1
+        return (p.map { (f * ($0.0 - cx), f * ($0.1 - cy)) }, [f, 0, -f * cx, 0, f, -f * cy, 0, 0, 1])
+    }
+
+    // MARK: estymatory
+
+    /// 7-punktowy F (jak FundamentalMatrixSevenPointEstimator): przestrzeń zerowa 2-wymiarowa, det(λ f1 + f2) = 0.
+    static func f7(_ p1: [P2], _ p2: [P2]) -> [M3] {
+        // ograniczenia: e indeksowane kolumnowo (F(r, c) = e[3c + r]), wiersz i: x1 ⊗ x2h
+        var rows = [[Double]]()
+        for i in 0..<7 { let (x1, y1) = p1[i], (x2, y2) = p2[i]; rows.append([x1 * x2, x1 * y2, x1, y1 * x2, y1 * y2, y1, x2, y2, 1]) }
+        let ns = nullSpace(rows, 9, k: 2)
+        var f1 = ns[0]; let f2 = ns[1]
+        for k in 0..<9 { f1[k] -= f2[k] }
+        let t0 = f1[4] * f1[8] - f1[5] * f1[7], t1 = f1[3] * f1[8] - f1[5] * f1[6], t2 = f1[3] * f1[7] - f1[4] * f1[6]
+        let t3 = f2[4] * f2[8] - f2[5] * f2[7], t4 = f2[3] * f2[8] - f2[5] * f2[6], t5 = f2[3] * f2[7] - f2[4] * f2[6]
+        let c0 = f1[0] * t0 - f1[1] * t1 + f1[2] * t2
+        if abs(c0) < 1e-16 { return [] }
+        let c1 = f2[0] * t0 - f2[1] * t1 + f2[2] * t2 - f2[3] * (f1[1] * f1[8] - f1[2] * f1[7]) + f2[4] * (f1[0] * f1[8] - f1[2] * f1[6])
+            - f2[5] * (f1[0] * f1[7] - f1[1] * f1[6]) + f2[6] * (f1[1] * f1[5] - f1[2] * f1[4]) - f2[7] * (f1[0] * f1[5] - f1[2] * f1[3]) + f2[8] * (f1[0] * f1[4] - f1[1] * f1[3])
+        let c2 = f1[0] * t3 - f1[1] * t4 + f1[2] * t5 - f1[3] * (f2[1] * f2[8] - f2[2] * f2[7]) + f1[4] * (f2[0] * f2[8] - f2[2] * f2[6])
+            - f1[5] * (f2[0] * f2[7] - f2[1] * f2[6]) + f1[6] * (f2[1] * f2[5] - f2[2] * f2[4]) - f1[7] * (f2[0] * f2[5] - f2[2] * f2[3]) + f1[8] * (f2[0] * f2[4] - f2[1] * f2[3])
+        let c3 = f2[0] * t3 - f2[1] * t4 + f2[2] * t5
+        return cubicRoots(c1 / c0, c2 / c0, c3 / c0).map { r in
+            let e = (0..<9).map { f1[$0] * r + f2[$0] }, n = e.reduce(0) { $0 + $1 * $1 }.squareRoot()
+            return [e[0], e[3], e[6], e[1], e[4], e[7], e[2], e[5], e[8]].map { $0 / n }   // kolumnowo -> wierszowo
+        }
+    }
+
+    /// 8-punktowy F (znormalizowany, rząd 2) dla n >= 8 punktów.
+    static func f8(_ p1: [P2], _ p2: [P2]) -> [M3] {
+        let (n1, T1) = normalize(p1), (n2, T2) = normalize(p2)
+        var rows = [[Double]]()
+        for i in 0..<p1.count { let (x1, y1) = n1[i], (x2, y2) = n2[i]; rows.append([x2 * x1, x2 * y1, x2, y2 * x1, y2 * y1, y2, x1, y1, 1]) }
+        let e = nullSpace(rows, 9, k: 1)[0]
+        let (U, s, V) = svd3(e)
+        let F = mul(mul(U, [s[0], 0, 0, 0, s[1], 0, 0, 0, 0]), tr(V))
+        return [mul(mul(tr(T2), F), T1)]
+    }
+
+    /// Homografia DLT (jak HomographyMatrixEstimator): dla 4 punktów odrzuca trójki współliniowe; |det H| < 1e-8 odrzuca.
+    static func hDLT(_ p1: [P2], _ p2: [P2]) -> [M3] {
+        func collinear(_ p: [P2]) -> Bool {
+            func c(_ i: Int, _ j: Int, _ k: Int) -> Bool {
+                let d1 = (p[j].0 - p[i].0, p[j].1 - p[i].1), d2 = (p[k].0 - p[i].0, p[k].1 - p[i].1)
+                let s2 = (d1.0 * d1.0 + d1.1 * d1.1) * (d2.0 * d2.0 + d2.1 * d2.1), a = d1.0 * d2.1 - d1.1 * d2.0
+                return s2 == 0 || a * a <= 1e-24 * s2
+            }
+            return c(0, 1, 2) || c(0, 1, 3) || c(0, 2, 3) || c(1, 2, 3)
+        }
+        if p1.count == 4 && (collinear(p1) || collinear(p2)) { return [] }
+        var rows = [[Double]]()
+        for i in 0..<p1.count {
+            let (x1, y1) = p1[i], (x2, y2) = p2[i]
+            rows.append([x1, y1, 1, 0, 0, 0, -x2 * x1, -x2 * y1, -x2]); rows.append([0, 0, 0, x1, y1, 1, -y2 * x1, -y2 * y1, -y2])
+        }
+        let H = nullSpace(rows, 9, k: 1)[0]
+        if abs(det(H)) < 1e-8 * pow(H.reduce(0) { $0 + $1 * $1 }, 1.5) { return [] }   // skala H dowolna: względem normy³
+        return [H]
+    }
+    /// Kwadrat błędu przeniesienia p2 - H p1 (jak HomographyMatrixEstimator::Residuals).
+    @inline(__always) static func hResidual(_ p1: P2, _ p2: P2, _ H: M3) -> Double {
+        let w = H[6] * p1.0 + H[7] * p1.1 + H[8], iw = 1 / w
+        let dx = p2.0 - (H[0] * p1.0 + H[1] * p1.1 + H[2]) * iw, dy = p2.1 - (H[3] * p1.0 + H[4] * p1.1 + H[5]) * iw
+        return dx * dx + dy * dy
+    }
+
+    /// 8-punktowy E na promieniach (jak EssentialMatrixEightPointEstimator): rząd 2 (s₃ = 0).
+    static func e8(_ r1: [V3], _ r2: [V3]) -> [M3] {
+        var rows = [[Double]]()
+        for i in 0..<r1.count { let a = r1[i], b = r2[i]; rows.append([b.0 * a.0, b.0 * a.1, b.0 * a.2, b.1 * a.0, b.1 * a.1, b.1 * a.2, b.2 * a.0, b.2 * a.1, b.2 * a.2]) }
+        let e = nullSpace(rows, 9, k: 1)[0], (U, s, V) = svd3(e)
+        return [mul(mul(U, [s[0], 0, 0, 0, s[1], 0, 0, 0, 0]), tr(V))]
+    }
+
+    // MARK: LO-RANSAC (optim/loransac.h z RandomSampler i MEstimatorSupportMeasurer)
+
+    struct RansacOpts { var maxError = 4.0, confidence = 0.999, minInlierRatio = 0.25, dynMult = 3.0; var minTrials = 100, maxTrials = 10000 }
+    struct Report<M> { var model: M? = nil; var numInliers = 0; var score = Double.greatestFiniteMagnitude; var mask = [Bool](); var trials = 0; var success: Bool { model != nil } }
+
+    static func numTrials(_ inl: Int, _ n: Int, _ k: Int, _ conf: Double, _ mult: Double) -> Int {
+        var pin = 1.0; for i in 0..<k { pin *= Double(inl - i) / Double(n - i) }
+        let pout = 1 - pin; if pout <= 0 { return 1 }; if pout >= 1 { return .max }
+        return Int(min(ceil(log(1 - conf) / log(pout) * mult), 1e9))
+    }
+
+    /// LO-RANSAC: próbki minimalne minSamples (losowo, bez powtórzeń), wynik lepszy przy mniejszej sumie uciętych residuów;
+    /// przy poprawie do 10 kroków optymalizacji lokalnej na inlierach (estymator local, >= localMin próbek); koniec, gdy próby >=
+    /// dynamiczna liczba (z udziału inlierów) i >= minTrials. estimate/local zwracają 0..n modeli, residuals - kwadraty błędów.
+    static func loransac<M>(_ n: Int, minSamples: Int, localMin: Int, opts: RansacOpts, seed: UInt64,
+                            estimate: ([Int]) -> [M], residuals: (M) -> [Double], local: ([Int]) -> [M]) -> Report<M> {
+        var best = Report<M>()
+        if n < minSamples { return best }
+        let maxRes = opts.maxError * opts.maxError
+        let maxTrials = min(opts.maxTrials, numTrials(Int(opts.minInlierRatio * 100000), 100000, minSamples, opts.confidence, opts.dynMult))
+        var dyn = maxTrials, g = SplitMix(seed), trial = 0, stop = false
+        while trial < maxTrials && !stop {
+            let cur = trial; trial += 1
+            let sample = g.distinct(n, minSamples)
+            for m in estimate(sample) {
+                let res = residuals(m)
+                let sup = support(res, maxRes)
+                if !(sup.1 < best.score) { continue }
+                let (lmodel, lbest) = localSteps(m, res, sup, n: n, minSamples: minSamples, localMin: localMin, maxRes: maxRes, residuals: residuals, local: local)
+                if lbest.1 < best.score {
+                    best.model = lmodel; best.numInliers = lbest.0; best.score = lbest.1
+                    dyn = numTrials(best.numInliers, n, minSamples, opts.confidence, opts.dynMult)
+                }
+                if cur >= dyn && cur >= opts.minTrials { stop = true; break }
+            }
+        }
+        best.trials = trial
+        guard let m = best.model, best.numInliers >= minSamples else { best.model = nil; return best }
+        best.mask = residuals(m).map { $0 <= maxRes }
+        return best
+    }
+    /// Optymalizacja lokalna (do 10 kroków estymatora local na inlierach, krok zostaje tylko przy poprawie wsparcia).
+    static func localSteps<M>(_ m: M, _ res0: [Double], _ sup: (Int, Double), n: Int, minSamples: Int, localMin: Int, maxRes: Double,
+                              residuals: (M) -> [Double], local: ([Int]) -> [M]) -> (M, (Int, Double)) {
+        var lbest = sup, lmodel = m, res = res0
+        if sup.0 > minSamples && sup.0 >= localMin {
+            for _ in 0..<10 {
+                let inl = (0..<n).filter { res[$0] <= maxRes }
+                if inl.count < localMin { break }
+                var improved = false, bestRes = res
+                for lm in local(inl) {
+                    let r = residuals(lm), s = support(r, maxRes)
+                    if s.1 < lbest.1 { lbest = s; lmodel = lm; improved = true; bestRes = r }
+                }
+                if !improved { break }
+                res = bestRes
+            }
+        }
+        return (lmodel, lbest)
+    }
+    /// Dokończenie LO-RANSAC-a po próbkowaniu na GPU (Ransac.swift): optymalizacja lokalna najlepszego modelu i maska inlierów.
+    static func localOpt(_ raw: Ransac.Raw, n: Int, minSamples: Int, localMin: Int, opts: RansacOpts,
+                         residuals: (M3) -> [Double], local: ([Int]) -> [M3]) -> Report<M3> {
+        var best = Report<M3>(); best.trials = raw.trials
+        guard let m = raw.model, n >= minSamples else { return best }
+        let maxRes = opts.maxError * opts.maxError, res = residuals(m), sup = support(res, maxRes)
+        let (lmodel, lbest) = localSteps(m, res, sup, n: n, minSamples: minSamples, localMin: localMin, maxRes: maxRes, residuals: residuals, local: local)
+        guard lbest.0 >= minSamples else { return best }
+        best.model = lmodel; best.numInliers = lbest.0; best.score = lbest.1; best.mask = residuals(lmodel).map { $0 <= maxRes }
+        return best
+    }
+    @inline(__always) static func support(_ r: [Double], _ maxRes: Double) -> (Int, Double) {
+        var k = 0, s = 0.0; for v in r { if v <= maxRes { k += 1; s += v } else { s += maxRes } }; return (k, s)
+    }
+
+    /// F z LO-RANSAC (7-punktowy, lokalnie 8-punktowy; jak EstimateFundamentalMatrix bez udoskonalenia Sampsona).
+    static func ransacF(_ p1: [P2], _ p2: [P2], _ o: RansacOpts, seed: UInt64) -> Report<M3> {
+        let h1 = p1.map { ($0.0, $0.1, 1.0) }, h2 = p2.map { ($0.0, $0.1, 1.0) }
+        return loransac(p1.count, minSamples: 7, localMin: 8, opts: o, seed: seed,
+                        estimate: { s in f7(s.map { p1[$0] }, s.map { p2[$0] }) },
+                        residuals: { F in (0..<p1.count).map { sampsonSq(h1[$0], h2[$0], F) } },
+                        local: { s in f8(s.map { p1[$0] }, s.map { p2[$0] }) })
+    }
+    static func ransacH(_ p1: [P2], _ p2: [P2], _ o: RansacOpts, seed: UInt64) -> Report<M3> {
+        loransac(p1.count, minSamples: 4, localMin: 4, opts: o, seed: seed,
+                 estimate: { s in hDLT(s.map { p1[$0] }, s.map { p2[$0] }) },
+                 residuals: { H in (0..<p1.count).map { hResidual(p1[$0], p2[$0], H) } },
+                 local: { s in hDLT(s.map { p1[$0] }, s.map { p2[$0] }) })
+    }
+    /// E z LO-RANSAC na promieniach (8-punktowy; COLMAP: 5-punktowy); residua Sampsona w jednostkach promieni × f (≈ piksele).
+    static func ransacE(_ r1: [V3], _ r2: [V3], f: Double, _ o: RansacOpts, seed: UInt64) -> Report<M3> {
+        var op = o; op.maxError = o.maxError / f
+        return loransac(r1.count, minSamples: 8, localMin: 8, opts: op, seed: seed,
+                        estimate: { s in e8(s.map { r1[$0] }, s.map { r2[$0] }) },
+                        residuals: { E in (0..<r1.count).map { sampsonSq(r1[$0], r2[$0], E) } },
+                        local: { s in e8(s.map { r1[$0] }, s.map { r2[$0] }) })
+    }
+
+    // MARK: pozy względne
+
+    /// Rozkład E na (R1, R2, t) jak DecomposeEssentialMatrix.
+    static func decomposeE(_ E: M3) -> (M3, M3, V3) {
+        var (U, _, V) = svd3(E); var Vt = tr(V)
+        if det(U) < 0 { U = scale(U, -1) }
+        if det(Vt) < 0 { Vt = scale(Vt, -1) }
+        let W: M3 = [0, 1, 0, -1, 0, 0, 0, 0, 1]
+        return (mul(mul(U, W), Vt), mul(mul(U, tr(W)), Vt), unit((U[2], U[5], U[8])))
+    }
+    /// Indeksy promieni przed obiema kamerami (jak CheckCheirality, promienie jednostkowe).
+    static func cheirality(_ R: M3, _ t: V3, _ r1: [V3], _ r2: [V3]) -> [Int] {
+        var ok = [Int]()
+        for i in 0..<r1.count {
+            let r1in2 = mulv(R, r1[i]), a = -dot(r1in2, r2[i]), b1 = -dot(r1in2, t), b2 = dot(r2[i], t)
+            if b1 - a * b2 > 0 && b2 - a * b1 > 0 { ok.append(i) }
+        }
+        return ok
+    }
+    /// Poza (R, t) z E i promieni inlierów: z czterech kandydatów ta z największą liczbą punktów przed kamerami.
+    static func poseFromE(_ E: M3, _ r1: [V3], _ r2: [V3]) -> (R: M3, t: V3, valid: [Int]) {
+        let (R1, R2, t) = decomposeE(E); var best: (M3, V3, [Int]) = (R1, t, [])
+        for (R, tt) in [(R1, t), (R2, t), (R1, smul(t, -1)), (R2, smul(t, -1))] {
+            let v = cheirality(R, tt, r1, r2); if v.count >= best.2.count { best = (R, tt, v) }
+        }
+        return best
+    }
+
+    /// Punkt środkowy triangulacji (jak TriangulateMidPoint) w układzie kamery 1; nil gdy zdegenerowany.
+    static func midPoint(_ R: M3, _ t: V3, _ r1: V3, _ r2: V3) -> V3? {
+        let Rt = tr(R), r2in1 = mulv(Rt, r2), c2 = mulv(Rt, smul(t, -1))
+        let A: M3 = [r1.0, -r2in1.0, -c2.0, r1.1, -r2in1.1, -c2.1, r1.2, -r2in1.2, -c2.2]
+        let (_, _, V) = svd3(A)
+        let v = (V[2], V[5], V[8]); if v.2 == 0 { return nil }
+        let l1 = v.0 / v.2, l2 = v.1 / v.2
+        if l1 <= 0 || l2 <= 0 { return nil }
+        let p1 = smul(r1, l1), p2 = add(c2, smul(r2in1, l2))
+        return smul(add(p1, p2), 0.5)
+    }
+
+    /// Rozkład homografii (Malis, Vargas; jak DecomposeHomographyMatrix): cztery (R, t, n) albo czysty obrót.
+    static func decomposeH(_ H: M3, _ K1: M3, _ K2inv: M3) -> [(M3, V3, V3)] {
+        var Hn = mul(mul(K2inv, H), K1)
+        let s = svd3(Hn).s; Hn = scale(Hn, 1 / s[1])
+        if det(Hn) < 0 { Hn = scale(Hn, -1) }
+        var S = mul(tr(Hn), Hn); for k in 0..<3 { S[4 * k] -= 1 }
+        if S.map({ abs($0) }).max()! < 1e-3 { return [(Hn, (0, 0, 0), (0, 0, 0))] }
+        func m(_ r: Int, _ c: Int) -> Double {                                   // minus minor
+            let c1 = c == 0 ? 1 : 0, c2 = c == 2 ? 1 : 2, r1 = r == 0 ? 1 : 0, r2 = r == 2 ? 1 : 2
+            return S[3 * r1 + c2] * S[3 * r2 + c1] - S[3 * r1 + c1] * S[3 * r2 + c2]
+        }
+        let M00 = m(0, 0), M11 = m(1, 1), M22 = m(2, 2), rt00 = max(M00, 0).squareRoot(), rt11 = max(M11, 0).squareRoot(), rt22 = max(M22, 0).squareRoot()
+        func sgn(_ x: Double) -> Double { x > 0 ? 1 : (x < 0 ? -1 : 0) }
+        let e12 = sgn(m(1, 2)), e02 = sgn(m(0, 2)), e01 = sgn(m(0, 1))
+        let nS = [abs(S[0]), abs(S[4]), abs(S[8])], idx = nS.firstIndex(of: nS.max()!)!
+        var np1: V3, np2: V3
+        if idx == 0 { np1 = (S[0], S[1] + rt22, S[2] + e12 * rt11); np2 = (S[0], S[1] - rt22, S[2] - e12 * rt11) }
+        else if idx == 1 { np1 = (S[1] + rt22, S[4], S[5] - e02 * rt00); np2 = (S[1] - rt22, S[4], S[5] + e02 * rt00) }
+        else { np1 = (S[2] + e01 * rt11, S[5] + rt00, S[8]); np2 = (S[2] - e01 * rt11, S[5] - rt00, S[8]) }
+        let trS = S[0] + S[4] + S[8], v = 2 * max(1 + trS - M00 - M11 - M22, 0).squareRoot(), ESii = sgn(S[4 * idx])
+        let r = max(2 + trS + v, 0).squareRoot(), nt = max(2 + trS - v, 0).squareRoot()
+        let n1 = unit(np1), n2 = unit(np2), half = 0.5 * nt, er = ESii * r
+        let t1s = smul(sub(smul(n2, er), smul(n1, nt)), half), t2s = smul(sub(smul(n1, er), smul(n2, nt)), half)
+        func rot(_ ts: V3, _ n: V3) -> M3 {                                    // Hn (I - (2/v) ts nᵀ)
+            var M = I3; for i in 0..<3 { for j in 0..<3 { M[3 * i + j] -= 2 / v * [ts.0, ts.1, ts.2][i] * [n.0, n.1, n.2][j] } }
+            return mul(Hn, M)
+        }
+        let R1 = rot(t1s, n1), R2 = rot(t2s, n2), t1 = mulv(R1, t1s), t2 = mulv(R2, t2s)
+        return [(R1, t1, smul(n1, -1)), (R1, smul(t1, -1), n1), (R2, t2, smul(n2, -1)), (R2, smul(t2, -1), n2)]
+    }
+    /// Poza z H (jak PoseFromHomographyMatrix): kandydat z największą liczbą punktów przed kamerami, przy remisie z najmniejszym błędem.
+    static func poseFromH(_ H: M3, _ K1: M3, _ K2inv: M3, _ r1: [V3], _ r2: [V3]) -> (R: M3, t: V3, points: [V3]) {
+        var best: (M3, V3, [V3], Double) = (I3, (0, 0, 0), [], .greatestFiniteMagnitude)
+        for (R, t, _) in decomposeH(H, K1, K2inv) {
+            var pts = [V3](), err = 0.0
+            for i in 0..<r1.count {
+                guard let p = midPoint(R, t, r1[i], r2[i]) else { continue }
+                let p2 = add(mulv(R, p), t)
+                err += (1 - min(1, max(-1, dot(r1[i], unit(p))))) + (1 - min(1, max(-1, dot(r2[i], unit(p2))))); pts.append(p)
+            }
+            if pts.count > best.2.count || (pts.count == best.2.count && err < best.3) { best = (R, t, pts, err) }
+        }
+        return (best.0, best.1, best.2)
+    }
+
+    // MARK: geometria pary
+
+    enum Config: Int { case undefined = 0, degenerate = 1, calibrated = 2, uncalibrated = 3, planar = 4, panoramic = 5, planarOrPanoramic = 6, watermark = 7, multiple = 8 }
+    struct TVG {
+        var config = Config.undefined
+        var F: M3? = nil, E: M3? = nil, H: M3? = nil
+        var inliers = [(UInt32, UInt32)]()
+        var R: M3? = nil, t: V3? = nil                                         // cam2_from_cam1
+        var triAngle = 0.0
+    }
+    struct Opts {
+        var minNumInliers = 15, minInlierRatio = 0.0, minEF = 0.95, maxH = 0.8, detectWatermark = true
+        var wmMinInlierRatio = 0.7, wmBorder = 0.1, wmMaxError = 4.0, computePose = false
+        var ransac = RansacOpts()
+    }
+    /// Obiektyw OPENCV (fx, fy, cx, cy, k1, k2, p1, p2) i wymiary zdjęcia.
+    struct Lens { var K: [Double]; var w: Double, h: Double
+        var f: Double { (K[0] + K[1]) / 2 }
+        var Kmat: M3 { Geom.K(K[0], K[1], K[2], K[3]) }
+        var Kinv: M3 { Geom.Kinv(K[0], K[1], K[2], K[3]) }
+        /// Promień jednostkowy (wyprostowany); nil gdy prostowanie się nie zbiegło.
+        func ray(_ p: P2) -> V3? { guard let u = BA.undistort(K, p) else { return nil }; return unit((u.0, u.1, 1)) }
+    }
+
+    static func extract(_ p1: [P2], _ p2: [P2], _ m: [(UInt32, UInt32)]) -> ([P2], [P2]) { (m.map { p1[Int($0.0)] }, m.map { p2[Int($0.1)] }) }
+
+    /// Znak wodny (jak DetectWatermarkMatches): inliery na obrzeżu obu zdjęć opisane czystym przesunięciem.
+    static func watermark(_ q1: [P2], _ q2: [P2], _ mask: [Bool], lens: Lens, _ o: Opts, seed: UInt64) -> Bool {
+        let diag = (lens.w * lens.w + lens.h * lens.h).squareRoot(), b = o.wmBorder * diag
+        func inside(_ p: P2) -> Bool { p.0 >= b && p.0 <= lens.w - b && p.1 >= b && p.1 <= lens.h - b }
+        var i1 = [P2](), i2 = [P2](), border = 0
+        for i in 0..<mask.count where mask[i] { i1.append(q1[i]); i2.append(q2[i]); if !inside(q1[i]) && !inside(q2[i]) { border += 1 } }
+        if i1.isEmpty || Double(border) / Double(i1.count) < o.wmMinInlierRatio { return false }
+        var ro = o.ransac; ro.maxError = o.wmMaxError; ro.minInlierRatio = o.wmMinInlierRatio
+        let d = (0..<i1.count).map { (i2[$0].0 - i1[$0].0, i2[$0].1 - i1[$0].1) }
+        func mean(_ s: [Int]) -> [P2] { var x = 0.0, y = 0.0; for i in s { x += d[i].0; y += d[i].1 }; return [(x / Double(s.count), y / Double(s.count))] }
+        let rep = loransac(i1.count, minSamples: 1, localMin: 1, opts: ro, seed: seed, estimate: { s in [d[s[0]]] },
+                           residuals: { t in d.map { ($0.0 - t.0) * ($0.0 - t.0) + ($0.1 - t.1) * ($0.1 - t.1) } }, local: mean)
+        return rep.success && Double(rep.numInliers) / Double(i1.count) >= o.wmMinInlierRatio
+    }
+
+    static func inlierMatches(_ m: [(UInt32, UInt32)], _ mask: [Bool]) -> [(UInt32, UInt32)] { (0..<m.count).filter { mask[$0] }.map { m[$0] } }
+
+    /// Poza względna z geometrii (jak EstimateTwoViewGeometryPose): E (skalibrowana), F -> E (nieskalibrowana), H (płaska/panoramiczna).
+    static func relativePose(_ g: inout TVG, lens: Lens, _ p1: [P2], _ p2: [P2]) -> Bool {
+        if g.inliers.isEmpty { return false }
+        var r1 = [V3](), r2 = [V3]()
+        for (a, b) in g.inliers { r1.append(lens.ray(p1[Int(a)]) ?? (0, 0, 0)); r2.append(lens.ray(p2[Int(b)]) ?? (0, 0, 0)) }
+        switch g.config {
+        case .calibrated, .uncalibrated:
+            let E = g.config == .calibrated ? g.E! : mul(mul(tr(lens.Kmat), g.F!), lens.Kmat)
+            let (R, t, valid) = poseFromE(E, r1, r2); if valid.isEmpty { return false }
+            g.R = R; g.t = t
+            let Rt = tr(R); var angles = valid.map { i -> Double in
+                let a = acos(min(1, max(-1, dot(unit(r1[i]), unit(mulv(Rt, r2[i])))))); return min(a, .pi - a) }
+            angles.sort(); g.triAngle = angles[angles.count / 2]
+        case .planar, .panoramic, .planarOrPanoramic:
+            let (R, t, pts) = poseFromH(g.H!, lens.Kmat, lens.Kinv, r1, r2)
+            if g.config == .planarOrPanoramic { g.config = dot(t, t) < 1e-12 ? .panoramic : .planar }
+            if g.config == .planar && pts.isEmpty { return false }
+            g.R = R; g.t = t; g.triAngle = 0
+            if g.config == .planar {
+                let c2 = mulv(tr(R), smul(t, -1))
+                var angles = pts.map { p -> Double in
+                    let a = acos(min(1, max(-1, dot(unit(p), unit(sub(p, c2)))))); return min(a, .pi - a) }
+                angles.sort(); g.triAngle = angles[angles.count / 2]
+            }
+        default: return false
+        }
+        return true
+    }
+
+    /// Para bez znanej ogniskowej (jak EstimateUncalibratedTwoViewGeometry): F i H, konfiguracja, inliery, znak wodny, poza.
+    static func uncalibrated(_ p1: [P2], _ p2: [P2], matches: [(UInt32, UInt32)], lens: Lens, _ o: Opts, seed: UInt64) -> TVG {
+        var g = TVG()
+        if matches.count < o.minNumInliers { g.config = .degenerate; return g }
+        let (q1, q2) = extract(p1, p2, matches)
+        var ro = o.ransac; if o.minInlierRatio > 0 { ro.minInlierRatio = o.minInlierRatio }
+        let Fr = ransacF(q1, q2, ro, seed: seed)
+        let Hr = ransacH(q1, q2, hOpts(ro, o, Fr.numInliers, matches.count), seed: seed &+ 1)
+        return uncalibratedFrom(p1, p2, q1, q2, matches: matches, lens: lens, o, Fr: Fr, Hr: Hr, seed: seed)
+    }
+    /// Opcje RANSAC-a homografii: minimalny udział inlierów z progu płaskości i inlierów F (albo E).
+    static func hOpts(_ ro: RansacOpts, _ o: Opts, _ nF: Int, _ n: Int) -> RansacOpts { var ho = ro; ho.minInlierRatio = max(ro.minInlierRatio, o.maxH * Double(nF) / Double(n)); return ho }
+    static func uncalibratedFrom(_ p1: [P2], _ p2: [P2], _ q1: [P2], _ q2: [P2], matches: [(UInt32, UInt32)], lens: Lens, _ o: Opts, Fr: Report<M3>, Hr: Report<M3>, seed: UInt64) -> TVG {
+        var g = TVG(); g.F = Fr.model; g.H = Hr.model
+        let okF = Fr.success && Fr.numInliers >= o.minNumInliers, okH = Hr.success && Hr.numInliers >= o.minNumInliers
+        if !okF && !okH { g.config = .degenerate; return g }
+        var mask = Fr.mask, n = Fr.numInliers
+        if Fr.numInliers > 0 && Double(Hr.numInliers) / Double(Fr.numInliers) > o.maxH {
+            g.config = .planarOrPanoramic
+            if Hr.numInliers >= Fr.numInliers { n = Hr.numInliers; mask = Hr.mask }
+        } else if Fr.numInliers == 0 { g.config = .planarOrPanoramic; n = Hr.numInliers; mask = Hr.mask }
+        else { g.config = .uncalibrated }
+        g.inliers = inlierMatches(matches, mask)
+        if o.minInlierRatio > 0 && Double(n) / Double(matches.count) < o.minInlierRatio { g.config = .degenerate; return g }
+        if o.detectWatermark && watermark(q1, q2, mask, lens: lens, o, seed: seed &+ 2) { g.config = .watermark }
+        if o.computePose { _ = relativePose(&g, lens: lens, p1, p2) }
+        return g
+    }
+
+    /// Para ze znaną kamerą (jak EstimateCalibratedTwoViewGeometry): E na promieniach, F, H; wybór E/F/H z progami 0.95 i 0.8.
+    static func calibrated(_ p1: [P2], _ p2: [P2], matches: [(UInt32, UInt32)], lens: Lens, _ o: Opts, seed: UInt64) -> TVG {
+        var g = TVG()
+        if matches.count < o.minNumInliers { g.config = .degenerate; return g }
+        let (q1, q2) = extract(p1, p2, matches)
+        let r1 = q1.map { lens.ray($0) ?? (0, 0, 0) }, r2 = q2.map { lens.ray($0) ?? (0, 0, 0) }
+        var ro = o.ransac; if o.minInlierRatio > 0 { ro.minInlierRatio = o.minInlierRatio }
+        let Er = ransacE(r1, r2, f: lens.f, ro, seed: seed)
+        let Fr = ransacF(q1, q2, ro, seed: seed &+ 3)
+        let Hr = ransacH(q1, q2, hOpts(ro, o, min(Er.numInliers, Fr.numInliers), matches.count), seed: seed &+ 1)
+        return calibratedFrom(p1, p2, q1, q2, matches: matches, lens: lens, o, Er: Er, Fr: Fr, Hr: Hr, seed: seed)
+    }
+    static func calibratedFrom(_ p1: [P2], _ p2: [P2], _ q1: [P2], _ q2: [P2], matches: [(UInt32, UInt32)], lens: Lens, _ o: Opts, Er: Report<M3>, Fr: Report<M3>, Hr: Report<M3>, seed: UInt64) -> TVG {
+        var g = TVG(); g.E = Er.model; g.F = Fr.model; g.H = Hr.model
+        let okE = Er.success && Er.numInliers >= o.minNumInliers, okF = Fr.success && Fr.numInliers >= o.minNumInliers, okH = Hr.success && Hr.numInliers >= o.minNumInliers
+        if !okE && !okF && !okH { g.config = .degenerate; return g }
+        var mask: [Bool], n: Int
+        if okE && Fr.numInliers > 0 && Double(Er.numInliers) / Double(Fr.numInliers) > o.minEF {
+            if Er.numInliers >= Fr.numInliers { n = Er.numInliers; mask = Er.mask } else { n = Fr.numInliers; mask = Fr.mask }
+            if Double(Hr.numInliers) / Double(Er.numInliers) > o.maxH {
+                g.config = .planarOrPanoramic; if Hr.numInliers > n { n = Hr.numInliers; mask = Hr.mask }
+            } else { g.config = .calibrated }
+        } else if okE && Fr.numInliers == 0 {
+            n = Er.numInliers; mask = Er.mask
+            if Double(Hr.numInliers) / Double(Er.numInliers) > o.maxH { g.config = .planarOrPanoramic; if Hr.numInliers > n { n = Hr.numInliers; mask = Hr.mask } } else { g.config = .calibrated }
+        } else if okF {
+            n = Fr.numInliers; mask = Fr.mask
+            if Double(Hr.numInliers) / Double(Fr.numInliers) > o.maxH { g.config = .planarOrPanoramic; if Hr.numInliers > n { n = Hr.numInliers; mask = Hr.mask } } else { g.config = .uncalibrated }
+        } else { n = Hr.numInliers; mask = Hr.mask; g.config = .planarOrPanoramic }
+        g.inliers = inlierMatches(matches, mask)
+        if o.minInlierRatio > 0 && Double(n) / Double(matches.count) < o.minInlierRatio { g.config = .degenerate; return g }
+        if o.detectWatermark && watermark(q1, q2, mask, lens: lens, o, seed: seed &+ 2) { g.config = .watermark }
+        if o.computePose { _ = relativePose(&g, lens: lens, p1, p2) }
+        return g
+    }
+
+    /// Geometria wielu par naraz: próbkowanie RANSAC-a na GPU (Ransac.swift), reszta jak uncalibrated / calibrated, równolegle.
+    /// pairs[i] = (punkty zdjęcia a, zdjęcia b, dopasowania); seeds[i] jak seed pary.
+    static func verifyBatch(_ pairs: [([P2], [P2], [(UInt32, UInt32)])], lens: Lens, calibrated: Bool, _ o: Opts, seeds: [UInt64]) -> [TVG] {
+        let np = pairs.count
+        var ro = o.ransac; if o.minInlierRatio > 0 { ro.minInlierRatio = o.minInlierRatio }
+        let q = pairs.map { $0.2.count < o.minNumInliers ? ([P2](), [P2]()) : extract($0.0, $0.1, $0.2) }
+        let Fr = Ransac.F(q, opts: [RansacOpts](repeating: ro, count: np), seeds: calibrated ? seeds.map { $0 &+ 3 } : seeds)
+        var Er = [Report<M3>](repeating: Report<M3>(), count: np), rays = [([V3], [V3])]()
+        if calibrated {
+            rays = q.map { ($0.0.map { lens.ray($0) ?? (0, 0, 0) }, $0.1.map { lens.ray($0) ?? (0, 0, 0) }) }
+            Er = Ransac.E(rays, f: lens.f, opts: [RansacOpts](repeating: ro, count: np), seeds: seeds)
+        }
+        let ho = (0..<np).map { hOpts(ro, o, calibrated ? min(Er[$0].numInliers, Fr[$0].numInliers) : Fr[$0].numInliers, max(1, pairs[$0].2.count)) }
+        let Hr = Ransac.H(q, opts: ho, seeds: seeds.map { $0 &+ 1 })
+        var out = [TVG](repeating: TVG(), count: np)
+        out.withUnsafeMutableBufferPointer { op in
+            DispatchQueue.concurrentPerform(iterations: np) { i in
+                let (p1, p2, m) = pairs[i]
+                if m.count < o.minNumInliers { var g = TVG(); g.config = .degenerate; op[i] = g; return }
+                op[i] = calibrated ? calibratedFrom(p1, p2, q[i].0, q[i].1, matches: m, lens: lens, o, Er: Er[i], Fr: Fr[i], Hr: Hr[i], seed: seeds[i])
+                                   : uncalibratedFrom(p1, p2, q[i].0, q[i].1, matches: m, lens: lens, o, Fr: Fr[i], Hr: Hr[i], seed: seeds[i])
+            }
+        }
+        return out
+    }
+
+    // MARK: sprawdzian (jak estimators/two_view_geometry_test.cc: scena syntetyczna, szum, błędne dopasowania)
+
+    static func test() throws {
+        var g = SplitMix(21), ok = 0
+        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("NIE: \(what)") }; ok += 1; print("  ok: \(what)") }
+        func u() -> Double { Double(g.next() >> 11) / Double(1 << 53) }
+        let lens = Lens(K: [800, 800, 640, 480, 0, 0, 0, 0], w: 1280, h: 960)
+        func rotY(_ a: Double) -> M3 { [cos(a), 0, sin(a), 0, 1, 0, -sin(a), 0, cos(a)] }
+        func project(_ X: V3, _ R: M3, _ t: V3) -> P2? {
+            let c = add(mulv(R, X), t); if c.2 <= 0.1 { return nil }
+            let p = (800 * c.0 / c.2 + 640, 800 * c.1 / c.2 + 480); return p.0 >= 0 && p.0 < 1280 && p.1 >= 0 && p.1 < 960 ? p : nil
+        }
+        // scena 3D: punkty w sześcianie przed kamerami; kamera 2 obrócona o 10° i przesunięta
+        let R2 = rotY(10 * .pi / 180), t2: V3 = (-0.6, 0.1, 0.2)
+        func scene(planar: Bool, noise: Double, outlier: Double, n: Int) -> ([P2], [P2], [(UInt32, UInt32)], Int) {
+            var p1 = [P2](), p2 = [P2](), m = [(UInt32, UInt32)]()
+            while p1.count < n {
+                let X: V3 = (2 * u() - 1, 2 * u() - 1, planar ? 4 : 3 + 2 * u())
+                guard let a = project(X, I3, (0, 0, 0)), let b = project(X, R2, t2) else { continue }
+                p1.append((a.0 + noise * (2 * u() - 1), a.1 + noise * (2 * u() - 1))); p2.append((b.0 + noise * (2 * u() - 1), b.1 + noise * (2 * u() - 1)))
+                m.append((UInt32(p1.count - 1), UInt32(p2.count - 1)))
+            }
+            let nIn = m.count
+            for _ in 0..<Int(Double(n) * outlier / (1 - outlier)) { m.append((UInt32(g.next() % UInt64(n)), UInt32(g.next() % UInt64(n)))) }   // losowe błędne pary
+            return (p1, p2, m, nIn)
+        }
+        let (p1, p2, m, nIn) = scene(planar: false, noise: 0.5, outlier: 0.3, n: 300)
+        var o = Opts(); o.computePose = true
+        let gu = uncalibrated(p1, p2, matches: m, lens: lens, o, seed: 1)
+        let inSet = Set(m.prefix(nIn).map { UInt64($0.0) << 32 | UInt64($0.1) }), good = gu.inliers.filter { inSet.contains(UInt64($0.0) << 32 | UInt64($0.1)) }.count
+        try expect(gu.config == .uncalibrated && good >= nIn * 95 / 100 && gu.inliers.count - good <= nIn / 50,
+                   "nieskalibrowana, 30 % błędnych: konfiguracja \(gu.config), inlierów \(gu.inliers.count) (prawdziwych \(good)/\(nIn))")
+        func angDeg(_ A: M3, _ B: M3) -> Double { let M = mul(tr(A), B); return acos(min(1, max(-1, (M[0] + M[4] + M[8] - 1) / 2))) * 180 / .pi }
+        let tdeg = acos(min(1, max(-1, dot(unit(gu.t!), unit(t2))))) * 180 / .pi
+        try expect(angDeg(gu.R!, R2) < 0.3 && tdeg < 1.5, String(format: "poza z F -> E: obrót %.3f°, kierunek t %.2f° od prawdy", angDeg(gu.R!, R2), tdeg))
+        let gc = calibrated(p1, p2, matches: m, lens: lens, o, seed: 2)
+        let tdegc = acos(min(1, max(-1, dot(unit(gc.t!), unit(t2))))) * 180 / .pi
+        try expect(gc.config == .calibrated && angDeg(gc.R!, R2) < 0.3 && tdegc < 1.5,
+                   String(format: "skalibrowana: %@, inlierów %d, obrót %.3f°, kierunek t %.2f°", "\(gc.config)", gc.inliers.count, angDeg(gc.R!, R2), tdegc))
+        // scena płaska -> homografia, poza z H
+        let (q1, q2, mq, _) = scene(planar: true, noise: 0.5, outlier: 0.2, n: 200)
+        let gp = calibrated(q1, q2, matches: mq, lens: lens, o, seed: 3)
+        try expect(gp.config == .planar && angDeg(gp.R!, R2) < 0.5, String(format: "scena płaska: %@, obrót z H %.3f°", "\(gp.config)", gp.R.map { angDeg($0, R2) } ?? -1))
+        // czysty obrót -> panoramiczna
+        var r1 = [P2](), r2 = [P2](), mr = [(UInt32, UInt32)]()
+        while r1.count < 150 { let X: V3 = (2 * u() - 1, 2 * u() - 1, 3 + 2 * u())
+            guard let a = project(X, I3, (0, 0, 0)), let b = project(X, rotY(8 * .pi / 180), (0, 0, 0)) else { continue }
+            r1.append(a); r2.append(b); mr.append((UInt32(r1.count - 1), UInt32(r2.count - 1))) }
+        let gr = calibrated(r1, r2, matches: mr, lens: lens, o, seed: 4)
+        try expect(gr.config == .panoramic, "czysty obrót: \(gr.config)")
+        // znak wodny: inliery tylko na obrzeżu z jednakowym przesunięciem
+        var w1 = [P2](), w2 = [P2](), mw = [(UInt32, UInt32)]()
+        for i in 0..<60 { let p: P2 = i % 2 == 0 ? (20 + 40 * u(), 20 + 900 * u()) : (1200 + 60 * u(), 20 + 900 * u()); w1.append(p); w2.append((p.0 + 1, p.1 + 1)); mw.append((UInt32(i), UInt32(i))) }
+        let gw = uncalibrated(w1, w2, matches: mw, lens: lens, o, seed: 5)
+        try expect(gw.config == .watermark, "znak wodny: \(gw.config)")
+        // to samo wsadowo z próbkowaniem na GPU (Ransac.swift): te same konfiguracje i pozy
+        let gb = verifyBatch([(p1, p2, m), (q1, q2, mq), (r1, r2, mr), (w1, w2, mw)], lens: lens, calibrated: false, o, seeds: [1, 3, 4, 5])
+        let gc2 = verifyBatch([(p1, p2, m), (q1, q2, mq), (r1, r2, mr)], lens: lens, calibrated: true, o, seeds: [2, 3, 4])
+        let goodB = gb[0].inliers.filter { inSet.contains(UInt64($0.0) << 32 | UInt64($0.1)) }.count
+        try expect(gb[0].config == .uncalibrated && goodB >= nIn * 95 / 100 && gb[0].inliers.count - goodB <= nIn / 50 && angDeg(gb[0].R!, R2) < 0.3
+                   && gb[1].config == .planar && gb[2].config == .panoramic && gb[3].config == .watermark,   // z pozą: płaska/panoramiczna rozstrzygnięta
+                   "GPU, nieskalibrowane: \(gb.map { "\($0.config)" }), inlierów \(gb[0].inliers.count) (prawdziwych \(goodB)/\(nIn)), obrót \(String(format: "%.3f", angDeg(gb[0].R!, R2)))°")
+        try expect(gc2[0].config == .calibrated && angDeg(gc2[0].R!, R2) < 0.3 && gc2[1].config == .planar && gc2[2].config == .panoramic,
+                   "GPU, skalibrowane: \(gc2.map { "\($0.config)" }), obrót \(String(format: "%.3f", angDeg(gc2[0].R!, R2)))°")
+        print("sprawdziany geometrii: \(ok) ok")
+    }
+}
