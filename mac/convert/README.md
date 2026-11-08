@@ -1,4 +1,4 @@
-# Modele CoreML dla Lived In na Maca
+# Modele CoreML dla Memorooms na Maca
 
 Aplikacja używa dwóch sieci w CoreML (`mac/models/*.mlpackage`, razem ~1,2 GB, poza gitem). Przy pierwszym użyciu każda
 kompiluje się do `*.mlmodelc` obok (drugie tyle miejsca). Te skrypty robią je z wag Hugging Face; konwersja działa bez sieci, gdy wagi są już
@@ -11,7 +11,7 @@ w pamięci podręcznej HF (`~/.cache/huggingface`).
 
 ## Środowiska (raz)
 
-Dwa osobne, bo Depth Anything 3 potrzebuje nowszego torcha niż konwersja modeli transformers. Polecenia z katalogu `livedin/`:
+Dwa osobne, bo Depth Anything 3 potrzebuje nowszego torcha niż konwersja modeli transformers. Polecenia z głównego katalogu repozytorium:
 
 ```
 python3.9  -m venv .venv-hf  && .venv-hf/bin/pip  install -r mac/convert/requirements-hf.txt

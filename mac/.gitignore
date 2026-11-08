@@ -1,6 +1,7 @@
 # Wyniki budowania (swift build, make_app.sh)
 .build/
 .swiftpm/
+Memorooms.app/
 Lived In.app/
 *.app/
 

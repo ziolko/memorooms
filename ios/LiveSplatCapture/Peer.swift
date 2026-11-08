@@ -1,15 +1,20 @@
 import Foundation
 import Network
 
-/// Macy z otwartym Lived In („Receive from iPhone”) w pobliżu: Bonjour „_livesplat._tcp” z includePeerToPeer (AWDL, jak AirDrop) -
+/// Macy z otwartym Memorooms („Receive from iPhone”) w pobliżu: Bonjour „_memorooms._tcp” z includePeerToPeer (AWDL, jak AirDrop) -
 /// działa bez wspólnej sieci Wi‑Fi, wystarczy Wi‑Fi i Bluetooth włączone po obu stronach; przez wspólną sieć też.
+/// Lista Bonjour potrafi trzymać Maca długo po jego zniknięciu (zamknięta aplikacja, uśpienie, poza zasięgiem - bez pożegnania wpis
+/// żyje do końca TTL), więc pokazywane są tylko Macy, które co PROBE_EVERY s przyjmują połączenie w PROBE_TIMEOUT s.
 @MainActor final class MacFinder: ObservableObject {
     struct Mac: Identifiable, Equatable {
         let name: String, endpoint: NWEndpoint
         var id: String { name }
         static func == (a: Mac, b: Mac) -> Bool { a.name == b.name }
     }
-    @Published var macs: [Mac] = []
+    static let PROBE_EVERY = 5.0, PROBE_TIMEOUT = 4.0
+    @Published var macs: [Mac] = []                                           // znalezione i odpowiadające
+    private var found: [Mac] = []                                             // z Bonjour (mogą być nieaktualne)
+    private var alive = Set<String>()
     private var browser: NWBrowser? = nil
 
     func start() {
@@ -21,18 +26,67 @@ import Network
                 if case .service(let name, _, _, _) = r.endpoint { return Mac(name: name, endpoint: r.endpoint) }
                 return nil
             }.sorted { $0.name < $1.name }
-            Task { @MainActor in self?.macs = list }
+            Task { @MainActor in guard let self else { return }; self.found = list; self.publish(); await self.probe() }
         }
         b.start(queue: .global(qos: .utility)); browser = b
+        Task { [weak self] in
+            while let self {
+                try? await Task.sleep(for: .seconds(Self.PROBE_EVERY))
+                await self.probe()
+            }
+        }
+    }
+
+    private func publish() {
+        let now = found.filter { alive.contains($0.name) }
+        if now != macs { macs = now }
+    }
+
+    /// Sprawdzenie wszystkich znalezionych naraz; wynik od razu na liście.
+    private func probe() async {
+        let list = found
+        let ok = await withTaskGroup(of: (String, Bool).self) { g in
+            for m in list { g.addTask { (m.name, await Self.reachable(m.endpoint)) } }
+            var r = [String: Bool](); for await (n, v) in g { r[n] = v }; return r
+        }
+        for (n, v) in ok { if v { alive.insert(n) } else { alive.remove(n) } }
+        alive.formIntersection(found.map(\.name))
+        publish()
+    }
+
+    /// Czy Mac przyjmuje połączenie (samo połączenie TCP, bez wiadomości - Mac zamyka je po cichu).
+    nonisolated static func reachable(_ e: NWEndpoint) async -> Bool {
+        let p = NWParameters.tcp; p.includePeerToPeer = true
+        let c = NWConnection(to: e, using: p)
+        let r: Bool = await withCheckedContinuation { k in
+            let once = Once()
+            func finish(_ v: Bool) { if once.take() { k.resume(returning: v) } }
+            c.stateUpdateHandler = { st in
+                switch st {
+                case .ready: finish(true)
+                case .failed, .waiting, .cancelled: finish(false)                   // .waiting: np. odmowa połączenia
+                default: break
+                }
+            }
+            c.start(queue: .global(qos: .utility))
+            DispatchQueue.global().asyncAfter(deadline: .now() + PROBE_TIMEOUT) { finish(false) }
+        }
+        c.cancel()
+        return r
+    }
+
+    private final class Once: @unchecked Sendable {
+        private let l = NSLock(); private var done = false
+        func take() -> Bool { l.lock(); defer { l.unlock() }; if done { return false }; done = true; return true }
     }
 }
 
-/// Wysyłka sesji do Lived In po jednym połączeniu TCP (protokół v1, swift/Sources/livesplat/Peer.swift): wiadomość = 4 bajty BE
+/// Wysyłka sesji do Memorooms po jednym połączeniu TCP (protokół v1, mac/Sources/livesplat/Peer.swift): wiadomość = 4 bajty BE
 /// długości nagłówka, nagłówek JSON {v, session, name, size}, treść; odpowiedź = 4 bajty BE + JSON statusu. Duże pliki kawałkami
 /// po 1 MB prosto z dysku.
 actor PeerUploader {
     struct Status: Decodable { let state: String; let stage: String; let lines: [String] }
-    static let service = "_livesplat._tcp"
+    static let service = "_memorooms._tcp"
     static let chunk = 1 << 20
     private let endpoint: NWEndpoint
     private let session: String
@@ -119,5 +173,5 @@ actor PeerUploader {
         return d
     }
 
-    private static func error(_ s: String) -> NSError { NSError(domain: "LivedIn", code: 1, userInfo: [NSLocalizedDescriptionKey: s]) }
+    private static func error(_ s: String) -> NSError { NSError(domain: "Memorooms", code: 1, userInfo: [NSLocalizedDescriptionKey: s]) }
 }

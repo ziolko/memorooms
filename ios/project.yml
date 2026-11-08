@@ -1,4 +1,4 @@
-# Aplikacja na iPhone'a (Lived In): nagranie pokoju kamerą 0,5× (+ LiDAR), wysyłane do Lived In na Macu (wprost między urządzeniami).
+# Aplikacja na iPhone'a (Memorooms): nagranie pokoju kamerą 0,5× (+ LiDAR), wysyłane do Memorooms na Macu (wprost między urządzeniami).
 #   cd ios && xcodegen && open LiveSplatCapture.xcodeproj
 name: LiveSplatCapture
 options:
@@ -17,14 +17,14 @@ targets:
     sources: [LiveSplatCapture]
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.ziolko.livesplatcapture
-        DEVELOPMENT_TEAM: 6J97B56MD7      # darmowy "Personal Team": aplikacja działa 7 dni; TestFlight: płatny zespół (release.sh TEAM=...)
+        PRODUCT_BUNDLE_IDENTIFIER: com.memorooms.ios
+        DEVELOPMENT_TEAM: 6J97B56MD7      # Apple Developer Program (od 8.11 płatny)
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: Lived In
+        INFOPLIST_KEY_CFBundleDisplayName: Memorooms
         INFOPLIST_KEY_NSCameraUsageDescription: The camera records the room you want to keep.
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Recordings are sent to Lived In on your Mac, over Wi‑Fi or directly between the devices.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Recordings are sent to Memorooms on your Mac, over Wi‑Fi or directly between the devices.
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
@@ -32,5 +32,5 @@ targets:
     info:
       path: LiveSplatCapture/Info.plist
       properties:
-        NSBonjourServices: [_livesplat._tcp]      # szukanie Lived In na Macu (Peer.swift)
+        NSBonjourServices: [_memorooms._tcp]      # szukanie Memorooms na Macu (Peer.swift)
         ITSAppUsesNonExemptEncryption: false      # tylko szyfrowanie systemowe: bez pytania o eksport przy każdym buildzie TestFlight

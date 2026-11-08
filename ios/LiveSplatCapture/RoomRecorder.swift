@@ -21,9 +21,9 @@ struct RecordingInfo: Codable {
 }
 
 /// Jedyny tryb aplikacji: film pokoju kamerą 0,5× (gdy jej brak - 1× z ostrzeżeniem) z zablokowaną ekspozycją, balansem bieli
-/// i ostrością, do tego głębia LiDAR (gdy telefon ją ma i pozwala łączyć ją z 0,5×), potem wysyłka do Lived In na Macu (Peer.swift):
+/// i ostrością, do tego głębia LiDAR (gdy telefon ją ma i pozwala łączyć ją z 0,5×), potem wysyłka do Memorooms na Macu (Peer.swift):
 /// recording.json, depth.bin, video.mov, done. Bez ARKit (ARKit używa tylko kamery 1×); pion z grawitacji CoreMotion -> obrót w pliku.
-/// Telefon bez 0,5×: kamera 1× (ta sama ścieżka AVFoundation). ARKit usunięty 8.11 (skala: LiDAR albo IMU w Lived In).
+/// Telefon bez 0,5×: kamera 1× (ta sama ścieżka AVFoundation). ARKit usunięty 8.11 (skala: LiDAR albo IMU w Memorooms).
 /// motion.json: zawsze, IMU 100 Hz w zegarze hosta (ten sam co klatki): t, przyspieszenie użytkownika [g], grawitacja [g], obrót [rad/s]
 /// w układzie telefonu (CoreMotion: x w prawo, y w górę ekranu, z do patrzącego).
 /// depth.bin: "LIDR", wersja UInt32 = 1, potem klatki: t Float64, w, h Int32, intrinsics 3×3 Float32 (kolumnami), wymiary
@@ -168,7 +168,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
     }
 
-    /// Wysyłka (także ponowna po błędzie): czeka na Maca z Lived In, potem opis, głębia, film, koniec. Pliki znikają po sukcesie.
+    /// Wysyłka (także ponowna po błędzie): czeka na Maca z Memorooms, potem opis, głębia, film, koniec. Pliki znikają po sukcesie.
     func send() async {
         guard let dir, let info else { return }
         var mac: MacFinder.Mac? = nil
@@ -223,7 +223,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     /// Sesja: kamera 0,5× (albo 1×) -> wideo i podgląd; LiDAR -> głębia (sesja wielu kamer), gdy telefon na to pozwala.
     private func configure() throws {
         guard let cam = Self.ultraWide ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
-            throw NSError(domain: "LivedIn", code: 1, userInfo: [NSLocalizedDescriptionKey: "no back camera"])
+            throw NSError(domain: "Memorooms", code: 1, userInfo: [NSLocalizedDescriptionKey: "no back camera"])
         }
         if let old = session { if old.isRunning { old.stopRunning() }; session = nil }
         let useLidar = Self.lidarWithUltraWide
@@ -253,13 +253,13 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         cam.unlockForConfiguration()
         let dims = CMVideoFormatDescriptionGetDimensions(cam.activeFormat.formatDescription); width = Int(dims.width); height = Int(dims.height)
         let ci = try AVCaptureDeviceInput(device: cam)
-        guard s.canAddInput(ci) else { throw NSError(domain: "LivedIn", code: 2, userInfo: [NSLocalizedDescriptionKey: "camera busy"]) }
+        guard s.canAddInput(ci) else { throw NSError(domain: "Memorooms", code: 2, userInfo: [NSLocalizedDescriptionKey: "camera busy"]) }
         s.addInputWithNoConnections(ci)
         videoOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]   // pełny zakres 0-255
         videoOut.alwaysDiscardsLateVideoFrames = false
         videoOut.setSampleBufferDelegate(self, queue: videoQ)
         if s.canAddOutput(videoOut) { s.addOutputWithNoConnections(videoOut) }
-        guard let vp = ci.ports(for: .video, sourceDeviceType: cam.deviceType, sourceDevicePosition: .back).first else { throw NSError(domain: "LivedIn", code: 3) }
+        guard let vp = ci.ports(for: .video, sourceDeviceType: cam.deviceType, sourceDevicePosition: .back).first else { throw NSError(domain: "Memorooms", code: 3) }
         let vc = AVCaptureConnection(inputPorts: [vp], output: videoOut)
         if vc.isCameraIntrinsicMatrixDeliverySupported { vc.isCameraIntrinsicMatrixDeliveryEnabled = true }
         if vc.isVideoStabilizationSupported { vc.preferredVideoStabilizationMode = .off }    // stabilizacja przesuwa kadr: złe intrinsics

@@ -1,4 +1,4 @@
-# Lived In na Maca (Swift)
+# Memorooms na Maca (Swift)
 
 Pipeline stage3 (`../../livesplat/stage3`) przepisywany krok po kroku na Swift - docelowo jeden program do pobrania i uruchomienia. Każdy krok
 ma test zgodności z wersją Python (`check/sNN_*.py`); kroki na GPU (Metal, zawsze tryb fast) porównywane z tolerancją.
@@ -9,7 +9,7 @@ swift build -c release
 .build/release/livesplat <krok> <D>              # pojedynczy krok: frames, masks, colmap, scale, session, depth, split, depth-cons, init, train
 ```
 
-Okno: `./make_app.sh` -> `Lived In.app` (dwuklik: wybór filmu, postęp kroków, podgląd splata); `livesplat gui [<D>]` z terminala.
+Okno: `./make_app.sh` -> `Memorooms.app` (dwuklik: wybór filmu, postęp kroków, podgląd splata); `livesplat gui [<D>]` z terminala.
 
 Kernele Metal z `Kernels/` (wspólne z Pythonem `../../livesplat/stage3`) wbudowane w plik wykonywalny przy budowaniu (wtyczka `Plugins/EmbedKernels`);
 `LIVESPLAT_KERNELS=<katalog>` - z plików zamiast wbudowanych. Poza programem potrzebne są tylko modele CoreML w `models/`

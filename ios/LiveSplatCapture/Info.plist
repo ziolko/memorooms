@@ -22,7 +22,7 @@
 	<false/>
 	<key>NSBonjourServices</key>
 	<array>
-		<string>_livesplat._tcp</string>
+		<string>_memorooms._tcp</string>
 	</array>
 </dict>
 </plist>

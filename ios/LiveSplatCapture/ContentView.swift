@@ -2,11 +2,11 @@ import AVFoundation
 import SwiftUI
 
 @main
-struct LivedInCaptureApp: App {
+struct MemoroomsCaptureApp: App {
     var body: some Scene { WindowGroup { ContentView().preferredColorScheme(.dark) } }
 }
 
-/// Jeden przepływ: Mac z Lived In -> nagranie pokoju -> wysyłka -> gotowe.
+/// Jeden przepływ: Mac z Memorooms -> nagranie pokoju -> wysyłka -> gotowe.
 struct ContentView: View {
     @StateObject private var rec = RoomRecorder()
     @StateObject private var finder = MacFinder()
@@ -39,10 +39,11 @@ struct ContentView: View {
     private var startScreen: some View {
         VStack(spacing: 28) {
             Spacer()
-            Image(systemName: "house.lodge").font(.system(size: 64, weight: .light)).foregroundStyle(.tint)
+            Image("Logo").resizable().frame(width: 104, height: 104)                 // ikona aplikacji (Assets: Logo = AppIcon)
+                .clipShape(RoundedRectangle(cornerRadius: 23, style: .continuous)).shadow(color: .black.opacity(0.25), radius: 12, y: 6)
             VStack(spacing: 10) {
-                Text("Lived In").font(.largeTitle.bold())
-                Text("Record a room and send it to Lived In on your Mac.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Text("Memorooms").font(.largeTitle.bold())
+                Text("Record a room and send it to Memorooms on your Mac.").foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             macRow
             VStack(spacing: 8) {                                              // brak 0,5× = ostrzeżenie; LiDAR tylko gdy jest
@@ -75,7 +76,7 @@ struct ContentView: View {
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 }
                 if mac == nil {
-                    Text("On the Mac, open Lived In and click “Receive from iPhone”. You can also record now and send later.")
+                    Text("On the Mac, open Memorooms and click “Receive from iPhone”. You can also record now and send later.")
                         .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
             }
@@ -124,7 +125,7 @@ struct ContentView: View {
             case .waitingForMac:
                 ProgressView().controlSize(.large)
                 Text("Waiting for your Mac").font(.title2.bold())
-                Text("On the Mac, open Lived In and click “Receive from iPhone”. The recording is kept on this iPhone until it is sent.")
+                Text("On the Mac, open Memorooms and click “Receive from iPhone”. The recording is kept on this iPhone until it is sent.")
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
                 Button("Discard recording", role: .destructive) { rec.discard() }
             case .sending:
@@ -149,7 +150,7 @@ struct ContentView: View {
     }
 }
 
-/// Wybór komputera z Lived In w pobliżu (lista odświeża się na bieżąco). Wybór zostaje zapamiętany.
+/// Wybór komputera z Memorooms w pobliżu (lista odświeża się na bieżąco). Wybór zostaje zapamiętany.
 struct MacPicker: View {
     @ObservedObject var finder: MacFinder
     @Binding var chosen: String
@@ -159,12 +160,12 @@ struct MacPicker: View {
             List {
                 Section {
                     row("Any Mac nearby", detail: "The first one found", selected: chosen.isEmpty) { chosen = "" }
-                    ForEach(finder.macs) { m in row(m.name, detail: "Lived In is waiting", selected: chosen == m.name) { chosen = m.name } }
+                    ForEach(finder.macs) { m in row(m.name, detail: "Memorooms is waiting", selected: chosen == m.name) { chosen = m.name } }
                     if !chosen.isEmpty && !finder.macs.contains(where: { $0.name == chosen }) {
                         row(chosen, detail: "Not visible right now", selected: true) {}
                     }
                 } footer: {
-                    Text("A computer shows up here when Lived In is open on it and “Receive from iPhone” is clicked. Wi‑Fi and Bluetooth must be on; the same Wi‑Fi network is not needed.")
+                    Text("A computer shows up here when Memorooms is open on it and “Receive from iPhone” is clicked. Wi‑Fi and Bluetooth must be on; the same Wi‑Fi network is not needed.")
                 }
                 if finder.macs.isEmpty { HStack { ProgressView(); Text("Looking…").foregroundStyle(.secondary) } }
             }

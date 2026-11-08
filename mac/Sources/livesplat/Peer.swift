@@ -1,5 +1,5 @@
 // Odbiór nagrań z iPhone'a (ios/LiveSplatCapture) wprost między urządzeniami: Network.framework z includePeerToPeer (AWDL, to samo
-// łącze co AirDrop; przez wspólną sieć Wi-Fi też) i Bonjour „_livesplat._tcp” (ten Mac ogłasza się pod swoją nazwą). Protokół v1 po TCP:
+// łącze co AirDrop; przez wspólną sieć Wi-Fi też) i Bonjour „_memorooms._tcp” (ten Mac ogłasza się pod swoją nazwą). Protokół v1 po TCP:
 // wiadomość = 4 bajty BE długości nagłówka, nagłówek JSON {v, session, name, size}, size bajtów treści; odpowiedź = 4 bajty BE + JSON
 // {ok, photos, state, stage, lines} - ten sam kształt co status serwera Python (viewer/serve.py), więc aplikacja iPhone'a nie rozróżnia
 // celu. Nazwy specjalne: "status" (pytanie o stan, size 0) i "done" (koniec sesji). Pliki lądują w Places/<sesja>/capture/, po „done”
@@ -9,7 +9,7 @@ import Foundation
 import Network
 
 @MainActor final class PeerReceiver: ObservableObject {
-    static let service = "_livesplat._tcp"
+    static let service = "_memorooms._tcp"
     @Published var on = false                                                 // nasłuch tylko na życzenie (przycisk w oknie): zgoda na sieć lokalną pyta dopiero wtedy
     @Published var status = ""
     @Published var receiving: String? = nil                                   // trwający odbiór (tekst postępu) albo nil
@@ -44,7 +44,13 @@ import Network
             let s = PeerSession(c, base: Brand.places, queue: self.q, mac: name)
             s.progress = { [weak self] t in Task { @MainActor in self?.receiving = t } }
             s.finished = { [weak self] dir, video in Task { @MainActor in self?.receiving = nil; self?.onSession?(dir, video) } }
-            s.closed = { [weak self, weak s] in Task { @MainActor in self?.receiving = nil; if let s { self?.sessions.removeValue(forKey: ObjectIdentifier(s)) } } }
+            s.closed = { [weak self, weak s] in            // także samo sprawdzenie zasięgu z iPhone'a (połączenie bez wiadomości)
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let s { self.sessions.removeValue(forKey: ObjectIdentifier(s)) }
+                    if self.sessions.isEmpty { self.receiving = nil }        // inny trwający odbiór zostaje na ekranie
+                }
+            }
             Task { @MainActor in self.sessions[ObjectIdentifier(s)] = s }
             s.run()
         }
@@ -144,8 +150,8 @@ final class PeerSession: @unchecked Sendable {
 
     private func replyDone(video: Bool) {
         let n = ((try? FileManager.default.contentsOfDirectory(atPath: dir?.path ?? "")) ?? []).filter { !$0.hasPrefix(".") }.count
-        reply(state: "done", stage: video ? "Received by Lived In on \(mac). Open the place there to start."
-                                           : "Received by Lived In on \(mac), but there is no video in this session.",
+        reply(state: "done", stage: video ? "Received by Memorooms on \(mac). Open the place there to start."
+                                           : "Received by Memorooms on \(mac), but there is no video in this session.",
               lines: ["\(n) files", "Saved in \(dir?.deletingLastPathComponent().path ?? "")"])
     }
 

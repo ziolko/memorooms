@@ -12,10 +12,19 @@ import UniformTypeIdentifiers
 import UserNotifications
 
 enum Brand {
-    static let name = "Lived In"
+    static let name = "Memorooms"
     static let tagline = "Keep the places you've lived in. Walk through them again, years from now."
-    /// Miejsca: ~/Library/Application Support/Lived In/Places/<nazwa> (dawne przebiegi z ~/LiveSplat też widoczne).
-    static var places: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("\(name)/Places") }
+    /// Miejsca: ~/Library/Application Support/Memorooms/Places/<nazwa> (dawne przebiegi z ~/LiveSplat też widoczne).
+    /// 8.11: aplikacja nazywała się „Lived In” - stary katalog przeniesiony przy pierwszym użyciu, w starym miejscu dowiązanie
+    /// (place.json i video.json miejsc trzymają pełne ścieżki do filmów).
+    static let places: URL = {
+        let fm = FileManager.default, base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let old = base.appendingPathComponent("Lived In"), new = base.appendingPathComponent(name)
+        if !fm.fileExists(atPath: new.path), (try? fm.destinationOfSymbolicLink(atPath: old.path)) == nil, fm.fileExists(atPath: old.path) {
+            if (try? fm.moveItem(at: old, to: new)) != nil { try? fm.createSymbolicLink(at: old, withDestinationURL: new) }
+        }
+        return new.appendingPathComponent("Places")
+    }()
     static var legacy: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("LiveSplat") }
 }
 
@@ -455,7 +464,7 @@ struct HomeView: View {
     var header: some View {
         HStack(spacing: 10) {
             Color.clear.frame(width: 64, height: 1)
-            Image(systemName: "house.lodge.fill").foregroundStyle(.tint)
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 26, height: 26)   // ikona aplikacji (AppIcon.icns)
             Text(Brand.name).font(.headline)
             Spacer()
             Button { showTips.toggle() } label: { Label("How to Record", systemImage: "questionmark.circle") }
@@ -506,7 +515,7 @@ struct EmptyHome: View {
         VStack(spacing: 18) {
             Image(systemName: "iphone.and.arrow.forward").font(.system(size: 54, weight: .light)).foregroundStyle(.tint)
             Text("Make your first place").font(.title.weight(.semibold))
-            Text(Brand.tagline + "\nRecord a room with the Lived In app on your iPhone and send it to this Mac.")
+            Text(Brand.tagline + "\nRecord a room with the Memorooms app on your iPhone and send it to this Mac.")
                 .font(.body).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460)
             HStack(spacing: 12) {
                 if !peer.on {
