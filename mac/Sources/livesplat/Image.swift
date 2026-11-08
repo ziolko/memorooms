@@ -1,8 +1,6 @@
 // Obrazy 8-bitowe w pamięci (BGR jak OpenCV, wiersz po wierszu) i podstawowe operacje kroków: zapis / odczyt JPEG i PNG (ImageIO),
 // skala szarości, zmniejszanie uśrednianiem bloków (INTER_AREA przy całkowitej skali), wariancja laplasjanu (ostrość).
 import CoreGraphics
-import CJpeg
-import CTurboJPEG
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -92,9 +90,9 @@ struct Image8 {
         if !CGImageDestinationFinalize(dst) { throw Fail("zapis \(path) nieudany") }
     }
 
-    /// Odczyt pliku obrazu jako BGR (c = 3) albo szarość (c = 1). JPEG przez libjpeg-turbo (jak cv2.imread / PIL), reszta przez ImageIO.
+    /// Odczyt pliku obrazu (JPEG, PNG, ...) przez ImageIO jako BGR (c = 3) albo szarość (c = 1).
+    /// (8.11: JPEG wcześniej przez libjpeg-turbo, bit w bit jak OpenCV / Pillow w stage3; ImageIO różni się o ±1-2 poziomy.)
     static func read(_ path: String, channels: Int = 3) throws -> Image8 {
-        if path.hasSuffix(".jpg") || path.hasSuffix(".jpeg") { return try readJPEG(path, channels: channels) }
         guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
               let im = CGImageSourceCreateImageAtIndex(src, 0, nil) else { throw Fail("nie da się odczytać \(path)") }
         let w = im.width, h = im.height
@@ -116,32 +114,8 @@ struct Image8 {
 }
 
 extension Image8 {
-    /// Zapis JPEG przez libjpeg z ustawieniami cv2.imwrite (jakość 95, 4:2:0) - te same piksele co OpenCV.
-    func writeJPEG(_ path: String, quality: Int = 95) throws {
-        let r = px.withUnsafeBufferPointer { lsp_write_jpeg(path, $0.baseAddress!, Int32(w), Int32(h), Int32(c), Int32(quality)) }
-        if r != 0 { throw Fail("zapis \(path) nieudany") }
-    }
-
-    static func readJPEG(_ path: String, channels: Int) throws -> Image8 {
-        guard let data = FileManager.default.contents(atPath: path) else { throw Fail("nie da się odczytać \(path)") }
-        guard let h = tjInitDecompress() else { throw Fail("libjpeg-turbo") }
-        defer { tjDestroy(h) }
-        var w: Int32 = 0, hh: Int32 = 0, sub: Int32 = 0, cs: Int32 = 0
-        let ok = data.withUnsafeBytes { b -> Bool in
-            let p = b.bindMemory(to: UInt8.self).baseAddress!
-            return tjDecompressHeader3(h, p, UInt(data.count), &w, &hh, &sub, &cs) == 0
-        }
-        if !ok { throw Fail("zły JPEG \(path)") }
-        var o = Image8(w: Int(w), h: Int(hh), c: channels)
-        let r = data.withUnsafeBytes { b -> Int32 in
-            o.px.withUnsafeMutableBufferPointer { d in
-                tjDecompress2(h, b.bindMemory(to: UInt8.self).baseAddress!, UInt(data.count), d.baseAddress!, w, 0, hh,
-                              channels == 1 ? Int32(TJPF_GRAY.rawValue) : Int32(TJPF_BGR.rawValue), 0)
-            }
-        }
-        if r != 0 { throw Fail("dekodowanie \(path): \(String(cString: tjGetErrorStr2(h)))") }
-        return o
-    }
+    /// Zapis JPEG przez ImageIO, jakość 0-100.
+    func writeJPEG(_ path: String, quality: Int = 95) throws { try write(path, quality: Double(quality) / 100) }
 }
 
 struct Fail: Error, CustomStringConvertible {

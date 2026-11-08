@@ -49,7 +49,7 @@ do {
         try Colmap.writePoints(try Colmap.load(args[2]), args[3])
     case "debug-colmap-check" where args.count == 4:                            // model COLMAP, liczba klatek kluczowych: kontrola wiarygodności
         do { try Colmap.check(try Colmap.load(args[2]), Int(args[3])!); print("model wiarygodny") } catch { print("PRZERWANIE: \(error)") }
-    case "debug-jpeg" where args.count == 4: try Image8.read(args[2]).writeJPEG(args[3])   // zapis JPEG jak cv2.imwrite (sprawdzian)
+    case "debug-jpeg" where args.count == 4: try Image8.read(args[2]).writeJPEG(args[3])   // odczyt i zapis JPEG (ImageIO)
     case "debug-shrink" where args.count == 4: try Image8.read(args[2]).shrink(3).write(args[3])
     case "debug-render" where args.count == 7:                                  // model.lsp index.json klatka szerokość wyjście.f32 (rgb, A, D)
         let m = try Gaussians(lsp: args[2])
@@ -114,8 +114,8 @@ do {
     case "tri" where args.count == 5: try Tri.runCLI(db: args[2], input: args[3], output: args[4])   // retriangulacja + BA (jak global_mapper)
     case "gp" where args.count >= 4: try GP.run(input: args[2], output: args[3], seed: args.count > 4 ? UInt64(args[4])! : 0)   // pozycje globalne na GPU: model z obrotami i śladami -> model
     case "ba" where args.count == 4: try BA.run(input: args[2], output: args[3])   // BA na GPU: model COLMAP-a -> model (jak BA global_mapper)
-    case "match-db" where args.count >= 3: try Match.matchDB(args[2], log: args[2] + ".retriever.log", gpuLoops: !(args.count > 3 && args[3] == "vt"))   // pary + dopasowanie GPU -> matches bazy
-    case "debug-pairs" where args.count >= 3: try Match.checkPairs(db: args[2], gpu: args.count > 3 && args[3] == "gpu")   // pary jak sequential_matcher vs tabela matches bazy
+    case "match-db" where args.count >= 3: try Match.matchDB(args[2])   // pary + dopasowanie GPU -> matches bazy
+    case "debug-pairs" where args.count >= 3: try Match.checkPairs(db: args[2])   // pary jak sequential_matcher vs tabela matches bazy
     case "test-match" where args.count == 2: try Match.test()                 // sprawdziany dopasowania (z testów COLMAP-a) + duże losowe
     case "debug-match" where args.count >= 3: try Match.check(db: args[2], limit: args.count > 3 ? Int(args[3])! : .max)   // dopasowanie cech na GPU vs wzorzec CPU i COLMAP (baza tylko do odczytu)
     case "debug-resize" where args.count == 4:                                  // obraz -> 640×480 dwusześciennie -> 384×384 dwuliniowo (PNG)

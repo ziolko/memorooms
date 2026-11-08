@@ -1,0 +1,15 @@
+# Wyniki budowania (swift build, make_app.sh)
+.build/
+.swiftpm/
+Lived In.app/
+*.app/
+
+# Modele CoreML (2,5 GB) - powstają z lokalnych wag skryptami convert/*.py; .mlmodelc kompilowane przy pierwszym użyciu
+models/
+
+# Xcode i macOS
+xcuserdata/
+DerivedData/
+*.xcodeproj/
+.DS_Store
+.idea

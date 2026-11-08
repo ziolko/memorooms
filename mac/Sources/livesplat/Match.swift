@@ -272,9 +272,9 @@ enum Match {
         }
     }
 
-    /// Pary zdjęć jak colmap sequential_matcher (SEQ sąsiadów kwadratowo: +1, +2, +4, … w kolejności nazw) + pętle: co LOOP-te zdjęcie
-    /// 50 najpodobniejszych z drzewa słów (colmap vocab_tree_retriever, te same ustawienia co loop_detection). Pary (mniejsze id, większe).
-    static func pairs(db path: String, seq: Int, loop: Int, log: String, gpuLoops: Bool = true) throws -> [(UInt32, UInt32)] {
+    /// Pary zdjęć jak colmap sequential_matcher (SEQ sąsiadów kwadratowo: +1, +2, +4, … w kolejności nazw) + pętle na GPU (loopsGPU) dla
+    /// co loop-tego zdjęcia. Pary (mniejsze id, większe). (8.11: wariant z drzewem słów przez zewnętrzny program colmap usunięty.)
+    static func pairs(db path: String, seq: Int, loop: Int) throws -> [(UInt32, UInt32)] {
         let d = try DB("file:\(path)?immutable=1")
         var im = [(UInt32, String)]()
         try d.rows("SELECT image_id, name FROM images") { s in im.append((UInt32(sqlite3_column_int64(s, 0)), String(cString: sqlite3_column_text(s, 1)))) }
@@ -287,30 +287,7 @@ enum Match {
         }
         for i in im.indices { for k in 0..<seq { let j = i + (1 << k); if j >= im.count { break }; add(im[i].0, im[j].0) } }
         let nseq = out.count
-        if loop > 0 && gpuLoops {
-            for (a, b) in try loopsGPU(d, im.map { $0.0 }, period: loop) { add(a, b) }
-        } else if loop > 0 {
-            let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/colmap").path
-            guard let vt = try FileManager.default.contentsOfDirectory(atPath: cache).first(where: { $0.hasSuffix("vocab_tree_faiss_flickr100K_words256K.bin") }) else {
-                throw Fail("brak drzewa słów w \(cache)")
-            }
-            let q = NSTemporaryDirectory() + "livesplat_query_\(getpid()).txt"
-            try stride(from: 0, to: im.count, by: loop).map { im[$0].1 }.joined(separator: "\n").write(toFile: q, atomically: true, encoding: .utf8)
-            defer { try? FileManager.default.removeItem(atPath: q) }
-            let p = Process(); p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/colmap")
-            p.arguments = ["vocab_tree_retriever", "--database_path", path, "--vocab_tree_path", "\(cache)/\(vt)", "--query_image_list_path", q,
-                           "--num_images", "50", "--num_neighbors", "1", "--num_checks", "64"]
-            let pipe = Pipe(); p.standardError = pipe; p.standardOutput = pipe
-            try p.run(); let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-            try? data.write(to: URL(fileURLWithPath: log))
-            guard p.terminationStatus == 0 else { throw Fail("colmap vocab_tree_retriever (zob. \(log))") }
-            let byName = Dictionary(uniqueKeysWithValues: im.map { ($0.1, $0.0) })
-            var cur: UInt32? = nil
-            for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
-                if let r = line.range(of: "Querying for image ") { cur = byName[String(line[r.upperBound...].split(separator: " [").first ?? "")] }
-                else if let cur, let r = line.range(of: "image_id="), let id = UInt32(line[r.upperBound...].prefix { $0.isNumber }) { add(cur, id) }
-            }
-        }
+        if loop > 0 { for (a, b) in try loopsGPU(d, im.map { $0.0 }, period: loop) { add(a, b) } }
         print("pary: \(nseq) kolejnych + \(out.count - nseq) z pętli = \(out.count)")
         return out
     }
@@ -494,9 +471,9 @@ enum Match {
     }
 
     /// Krok dopasowania na bazie z cechami: pary, dopasowania GPU -> tabela matches (dotychczasowe matches i two_view_geometries usunięte).
-    static func matchDB(_ path: String, log: String, gpuLoops: Bool = true, progress: ((Double) -> Void)? = nil) throws {
+    static func matchDB(_ path: String, progress: ((Double) -> Void)? = nil) throws {
         var t = Date()
-        let ps = try pairs(db: path, seq: Colmap.SEQ, loop: 5, log: log, gpuLoops: gpuLoops)
+        let ps = try pairs(db: path, seq: Colmap.SEQ, loop: 5)
         let tp = Date().timeIntervalSince(t); t = Date()
         progress?(0.3)
         let d = try DB(path), (data, at) = try d.descriptors()
@@ -508,8 +485,8 @@ enum Match {
     }
 
     /// Sprawdzian par: nasze pary vs pary w tabeli matches bazy (zapisanej przez sequential_matcher z SEQ, pętle co 5).
-    static func checkPairs(db path: String, gpu: Bool) throws {
-        let ours = try pairs(db: path, seq: Colmap.SEQ, loop: 5, log: NSTemporaryDirectory() + "livesplat_retriever.log", gpuLoops: gpu)
+    static func checkPairs(db path: String) throws {
+        let ours = try pairs(db: path, seq: Colmap.SEQ, loop: 5)
         let theirs = try DB("file:\(path)?immutable=1").matches().map { UInt64($0.0) << 32 | UInt64($0.1) }
         let a = Set(ours.map { UInt64($0.0) << 32 | UInt64($0.1) }), b = Set(theirs)
         print("pary: nasze \(a.count), COLMAP \(b.count), wspólne \(a.intersection(b).count), tylko nasze \(a.subtracting(b).count), tylko COLMAP \(b.subtracting(a).count)")

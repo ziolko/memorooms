@@ -163,7 +163,7 @@ enum Colmap {
         let imgNames = key.map { fr[$0]["file"] as! String }.sorted()
         try Match.DB.create(db, w: W, h: H, params: [f0, f0, cx0, cy0, 0, 0, 0, 0], prior: false, names: imgNames)
         try Sift.runDB(db: db, images: "\(O)/images", masks: "\(O)/masks", Sift.Opts(peak: Double(PEAK)!, maxFeatures: Int(NFEAT)!), progress: { Progress.report(0.2 * $0) }) { log($0) }
-        try Match.matchDB(db, log: "\(O)/retriever.log") { Progress.report(0.2 + 0.45 * $0) }
+        try Match.matchDB(db) { Progress.report(0.2 + 0.45 * $0) }
         // ogniskowa z danych, nie z założenia o kamerze (6.11, Meetingroom: start 95° dawał złe minimum): weryfikacja przez macierz F,
         // ogniskowa z grafu widoków (Fetzer), pozy par, uśrednianie obrotów i ślady - nasze (Mapper.swift, to samo co geometric_verifier,
         // view_graph_calibrator i global_mapper COLMAP-a, sprawdzone na IMG_0912, ultrawide i Meetingroom); geometrie i kamera z powrotem do bazy

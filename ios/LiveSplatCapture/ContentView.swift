@@ -1,0 +1,216 @@
+import AVFoundation
+import SwiftUI
+
+@main
+struct LivedInCaptureApp: App {
+    var body: some Scene { WindowGroup { ContentView().preferredColorScheme(.dark) } }
+}
+
+/// Jeden przepływ: Mac z Lived In -> nagranie pokoju -> wysyłka -> gotowe.
+struct ContentView: View {
+    @StateObject private var rec = RoomRecorder()
+    @StateObject private var finder = MacFinder()
+    @AppStorage("mac") private var chosen = ""
+    @State private var tips = false
+    @State private var picking = false
+
+    /// Cel wysyłki: wybrany komputer (tylko on, także gdy go chwilowo nie widać); bez wyboru - pierwszy znaleziony.
+    private var mac: MacFinder.Mac? { chosen.isEmpty ? finder.macs.first : finder.macs.first { $0.name == chosen } }
+
+    var body: some View {
+        ZStack {
+            switch rec.phase {
+            case .idle: startScreen
+            case .preparing, .recording: recordingScreen
+            case .waitingForMac, .sending, .sent, .failed: sendScreen
+            }
+        }
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+            rec.finder = finder; finder.start()
+        }
+        .onChange(of: chosen) { rec.preferredMac = chosen }
+        .sheet(isPresented: $tips) { TipsSheet() }
+        .sheet(isPresented: $picking) { MacPicker(finder: finder, chosen: $chosen) }
+    }
+
+    // MARK: start
+
+    private var startScreen: some View {
+        VStack(spacing: 28) {
+            Spacer()
+            Image(systemName: "house.lodge").font(.system(size: 64, weight: .light)).foregroundStyle(.tint)
+            VStack(spacing: 10) {
+                Text("Lived In").font(.largeTitle.bold())
+                Text("Record a room and send it to Lived In on your Mac.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            macRow
+            VStack(spacing: 8) {                                              // brak 0,5× = ostrzeżenie; LiDAR tylko gdy jest
+                if let w = RoomRecorder.cameraWarning {
+                    Label(w, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.yellow)
+                        .padding(12).background(Color.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                }
+                if RoomRecorder.lidarWithUltraWide {                          // brak LiDAR-u: bez wzmianki
+                    Label("LiDAR depth is recorded too.", systemImage: "dot.radiowaves.forward").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Button { rec.preferredMac = chosen; rec.start() } label: {
+                Label("Record a room", systemImage: "record.circle").font(.title3.bold()).frame(maxWidth: .infinity).padding(.vertical, 10)
+            }
+            .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+            Button("How to record") { tips = true }
+            Spacer()
+        }
+        .padding(28)
+    }
+
+    /// Komputer docelowy; stuknięcie otwiera listę komputerów w pobliżu (zmiana przed nagraniem).
+    @ViewBuilder private var macRow: some View {
+        Button { picking = true } label: {
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    if let mac { Image(systemName: "laptopcomputer"); Text("Sends to \(mac.name)") }
+                    else if !chosen.isEmpty { ProgressView(); Text("Waiting for \(chosen)…") }
+                    else { ProgressView(); Text("Looking for your Mac…") }
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                if mac == nil {
+                    Text("On the Mac, open Lived In and click “Receive from iPhone”. You can also record now and send later.")
+                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+            }
+            .font(.callout).padding(.horizontal, 14).padding(.vertical, 10)
+            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: nagrywanie
+
+    private var recordingScreen: some View {
+        ZStack {
+            CameraView(layer: rec.preview).ignoresSafeArea()
+            VStack {
+                HStack(spacing: 8) {
+                    if rec.phase == .recording { Circle().fill(.red).frame(width: 10, height: 10); Text(rec.clock).monospacedDigit() }
+                    else { ProgressView(); Text("Setting up the camera") }
+                    Text(rec.badge).foregroundStyle(.secondary)
+                }
+                .font(.headline).padding(.horizontal, 14).padding(.vertical, 8).background(.ultraThinMaterial, in: Capsule())
+                .padding(.top, 8)
+                Spacer()
+                if !rec.hint.isEmpty {
+                    Text(rec.hint).font(.title3.weight(.semibold)).multilineTextAlignment(.center)
+                        .padding(12).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+                HStack(spacing: 16) {
+                    Button("Cancel") { rec.cancel() }.buttonStyle(.bordered)
+                    Button { rec.stop() } label: {
+                        Label("Finish", systemImage: "stop.fill").font(.title3.bold()).frame(maxWidth: .infinity).padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent).tint(.red).disabled(rec.phase != .recording || !rec.canStop)
+                }
+                .padding(.horizontal, 20).padding(.vertical, 12)
+            }
+        }
+    }
+
+    // MARK: wysyłka
+
+    private var sendScreen: some View {
+        VStack(spacing: 22) {
+            Spacer()
+            switch rec.phase {
+            case .waitingForMac:
+                ProgressView().controlSize(.large)
+                Text("Waiting for your Mac").font(.title2.bold())
+                Text("On the Mac, open Lived In and click “Receive from iPhone”. The recording is kept on this iPhone until it is sent.")
+                    .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button("Discard recording", role: .destructive) { rec.discard() }
+            case .sending:
+                Text("Sending to \(rec.macName)").font(.title2.bold())
+                ProgressView(value: rec.progress).frame(maxWidth: 280)
+                Text("\(Int(rec.progress * 100)) %").monospacedDigit().foregroundStyle(.secondary)
+            case .sent:
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 64)).foregroundStyle(.green)
+                Text("Sent").font(.title2.bold())
+                Text(rec.message).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button("Record another room") { rec.phase = .idle }.buttonStyle(.borderedProminent)
+            default:
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 56)).foregroundStyle(.yellow)
+                Text("Could not send").font(.title2.bold())
+                Text(rec.message).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button("Try again") { Task { await rec.send() } }.buttonStyle(.borderedProminent)
+                Button("Discard recording", role: .destructive) { rec.discard() }
+            }
+            Spacer()
+        }
+        .padding(28)
+    }
+}
+
+/// Wybór komputera z Lived In w pobliżu (lista odświeża się na bieżąco). Wybór zostaje zapamiętany.
+struct MacPicker: View {
+    @ObservedObject var finder: MacFinder
+    @Binding var chosen: String
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    row("Any Mac nearby", detail: "The first one found", selected: chosen.isEmpty) { chosen = "" }
+                    ForEach(finder.macs) { m in row(m.name, detail: "Lived In is waiting", selected: chosen == m.name) { chosen = m.name } }
+                    if !chosen.isEmpty && !finder.macs.contains(where: { $0.name == chosen }) {
+                        row(chosen, detail: "Not visible right now", selected: true) {}
+                    }
+                } footer: {
+                    Text("A computer shows up here when Lived In is open on it and “Receive from iPhone” is clicked. Wi‑Fi and Bluetooth must be on; the same Wi‑Fi network is not needed.")
+                }
+                if finder.macs.isEmpty { HStack { ProgressView(); Text("Looking…").foregroundStyle(.secondary) } }
+            }
+            .navigationTitle("Send to")
+            .toolbar { Button("Done") { dismiss() } }
+        }
+    }
+    private func row(_ title: String, detail: String, selected: Bool, _ pick: @escaping () -> Void) -> some View {
+        Button { pick(); dismiss() } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) { Text(title).foregroundStyle(.primary); Text(detail).font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                if selected { Image(systemName: "checkmark").foregroundStyle(.tint) }
+            }
+        }
+    }
+}
+
+struct TipsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let tips = [("lightbulb", "Switch on the lights", "Bright rooms come out sharp."),
+                ("scope", "Start facing the room", "Point the phone at something about 2 m away when you start: focus is set then and kept for the whole recording."),
+                ("figure.walk", "Walk slowly", "Small steps, turn gently. The app tells you when the picture gets blurry."),
+                ("arrow.triangle.2.circlepath", "Go all the way around", "Follow the walls about 1 m away and film every corner and doorway."),
+                ("arrow.up.and.down", "Look up and down", "Tilt the phone now and then to catch the floor and the ceiling."),
+                ("clock", "1–3 minutes per room", "Longer is fine; there is no need to film the same spot twice.")]
+    var body: some View {
+        NavigationStack {
+            List(tips, id: \.1) { t in
+                Label { VStack(alignment: .leading, spacing: 4) { Text(t.1).font(.headline); Text(t.2).foregroundStyle(.secondary) } }
+                      icon: { Image(systemName: t.0).foregroundStyle(.tint) }
+                    .padding(.vertical, 4)
+            }
+            .navigationTitle("How to record")
+            .toolbar { Button("Done") { dismiss() } }
+        }
+    }
+}
+
+/// Podgląd z kamery nagrania (warstwa podglądu sesji RoomRecorder).
+struct CameraView: UIViewRepresentable {
+    let layer: AVCaptureVideoPreviewLayer
+    final class Host: UIView {
+        var preview: AVCaptureVideoPreviewLayer? { didSet { oldValue?.removeFromSuperlayer(); if let preview { layer.addSublayer(preview) } } }
+        override func layoutSubviews() { super.layoutSubviews(); preview?.frame = bounds }
+    }
+    func makeUIView(context: Context) -> Host { let v = Host(); v.backgroundColor = .black; v.preview = layer; return v }
+    func updateUIView(_ v: Host, context: Context) {}
+}

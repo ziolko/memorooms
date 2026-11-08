@@ -1,6 +1,6 @@
 // Dane klatek treningowych w locie (5.11), zamiast trzymania całego zestawu w pamięci: kolejność klatek znana z góry, wątek w tle
 // przygotowuje kolejne klatki do pierścienia SLOTS zestawów buforów Metal (pamięć współdzielona - GPU czyta wprost, bez kopii):
-// zdjęcie RGB W×H (libjpeg-turbo + zmniejszenie jak cv2.INTER_AREA), maska (bity, jak np.packbits), mapa wag straty zakresu głębi
+// zdjęcie RGB W×H (ImageIO + zmniejszenie jak cv2.INTER_AREA), maska (bity, jak np.packbits), mapa wag straty zakresu głębi
 // (gładkość zdjęcia 7×7: 1 / (1 + (σ / RANGE_SMOOTH)²), co najmniej udział pikseli z głębią interpolowaną da3c w oknie win), cel kotwicy
 // XYZ 320×240 (głębia prior i pewność bez krawędzi głębi, Float16 jak w Pythonie). Bufor zestawu wraca do pierścienia po kroku (release).
 import Foundation
