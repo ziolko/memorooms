@@ -22,7 +22,7 @@ w `models/` (konwersja: `convert/*.py`, lokalne wagi HF), libjpeg-turbo z Homebr
 | 1 klatki | `Frames.swift` (AVFoundation) | piksele ±1 (inny dekoder wideo), klatki kluczowe ±1 klatka w 1 % | 14 / 34 s |
 | 2 maski | `Masks.swift` (CoreML Mask2Former) | klatki identyczne, maski 99,9999 % | 95 / 97 s |
 | 3 COLMAP | `Colmap.swift` (program colmap, własny czytnik modelu) | jak dwa przebiegi COLMAP (0,01 % sceny) | ~20 min |
-| 4 skala | `Scale.swift` (CoreML Depth Anything V2) | 1e-5 | 28 s |
+| 4 skala | `Scale.swift` + `ScaleSources.swift` (LiDAR / IMU z iPhone'a, inaczej założona odległość filmowania) | - | < 1 s |
 | 5 sesja | `Session.swift` | identyczne (pozy, tex bit w bit) | 57 s |
 | 7 głębia | `Depth.swift` (CoreML Depth Anything 3, FP16) | mediana 0, p99 0,17 % | 305 / 553 s |
 | 8 podział | `Split.swift` | identyczny | kilka s |
