@@ -1,0 +1,12 @@
+# da3.py (Python 3.12; wersje, którymi zrobiono mac/models/DA3.mlpackage)
+# Depth Anything 3 z GitHuba w wersji użytej do konwersji (pozostałe zależności dociąga jego pyproject)
+depth_anything_3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4
+coremltools==9.0
+einops==0.8.2
+huggingface_hub==2.2.0
+numpy==2.5.4
+omegaconf==2.3.1
+pillow==13.0.0
+safetensors==0.8.0
+torch==2.14.1
+torchvision==0.29.1

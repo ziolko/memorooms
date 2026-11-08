@@ -1,7 +1,7 @@
 """
 Depth Anything V2 Metric Indoor Small (lokalna pamięć HF, bez sieci) -> CoreML do kroku 4 Swift: wejście 518×924 po normalizacji
 (kadr 1920×1080 bez pasów, jak procesor HF), wyjście głębia metryczna w górę do 1080×1920 dwuliniowo (jak stage3/steps/s04_scale.py).
-    HF_HUB_OFFLINE=1 .venv/bin/python swift/convert/depth_metric.py swift/models/DepthMetric.mlpackage
+    HF_HUB_OFFLINE=1 .venv-hf/bin/python mac/convert/depth_metric.py mac/models/DepthMetric.mlpackage
 """
 import sys
 import coremltools as ct

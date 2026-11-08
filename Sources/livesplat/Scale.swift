@@ -1,5 +1,5 @@
 // Krok 4: skala metryczna (film bez IMU). Domyślnie z typowej odległości filmowania; wariant DA2 (runDA2): głębia punktów COLMAP (colmap/points_colmap.json) kontra metryczna głębia monokularna
-// Depth Anything V2 Metric Indoor Small w CoreML (swift/convert/depth_metric.py: wejście 924×518 po normalizacji ImageNet, wyjście
+// Depth Anything V2 Metric Indoor Small w CoreML (mac/convert/depth_metric.py: wejście 924×518 po normalizacji ImageNet, wyjście
 // w górę do 1920×1080) na co EVERY-tym zdjęciu: kadr bez pasów (valid_rows) dwusześciennie do 924×518, punkt (x, y) klatki W×H ->
 // piksel wyjścia (x·1920/W, (y - r0)·1080/(r1 - r0)). Skala = mediana po zdjęciach z median d_metr / z_colmap.
 // (5.11: zamiast założonej odległości filmowania 2,5 m - ta myliła się 1,9× w ciasnym mieszkaniu ARKitScenes 43828272.)
@@ -19,10 +19,17 @@ enum Scale {
         let pts = try JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/colmap/points_colmap.json")))
         let per = pts.keys.sorted().compactMap { n -> Double? in let p = pts[n]!; return p.count >= MIN_PTS ? median(p.map { $0[2] }) : nil }
         guard !per.isEmpty else { throw Fail("skala: brak zdjęć z punktami COLMAP") }
-        let med = median(per), s = DIST / med
-        try JSONSerialization.data(withJSONObject: ["scale": s, "median_depth": med, "dist": DIST, "images": per.count], options: .prettyPrinted)
+        let med = median(per), sd = DIST / med
+        // nagranie z aplikacji iPhone'a: LiDAR albo IMU (ScaleSources.swift); inaczej założona odległość filmowania
+        if let (s, src, all) = fromRecording(D) {
+            var j: [String: Any] = ["scale": s, "source": src, "sources": all, "distance_guess": sd]; j["median_depth"] = med
+            try JSONSerialization.data(withJSONObject: j, options: .prettyPrinted).write(to: URL(fileURLWithPath: "\(D)/colmap/metric_scale.json"))
+            print(String(format: "GOTOWE: skala %.4f m/jedn. COLMAP z %@ (założona odległość filmowania dałaby %.4f, %.2f×)", s, src, sd, sd / s))
+            return
+        }
+        try JSONSerialization.data(withJSONObject: ["scale": sd, "source": "distance", "median_depth": med, "dist": DIST, "images": per.count], options: .prettyPrinted)
             .write(to: URL(fileURLWithPath: "\(D)/colmap/metric_scale.json"))
-        print(String(format: "GOTOWE: skala %.4f m/jedn. COLMAP (mediana odległości filmowania %.3f jedn. = %.1f m, %d zdjęć)", s, med, DIST, per.count))
+        print(String(format: "GOTOWE: skala %.4f m/jedn. COLMAP (mediana odległości filmowania %.3f jedn. = %.1f m, %d zdjęć)", sd, med, DIST, per.count))
     }
 
     static func runDA2(D: String) throws {

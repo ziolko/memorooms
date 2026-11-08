@@ -2,7 +2,7 @@
 Mask2Former COCO panoptic swin-tiny (lokalna pamięć HF, bez sieci) -> CoreML do kroku 2 Swift. Model razem z obróbką jak
 stage3/steps/s02_masks.py: wejście 384×384 po normalizacji, wyjście (480, 640): udział klasy „person” w wyniku piksela i 1, gdy
 osoba jest klasą o największym wyniku (wyniki klas = Σ_q softmax(klasa)·sigmoid(maska), w górę do 480×640 dwuliniowo).
-    HF_HUB_OFFLINE=1 .venv/bin/python swift/convert/mask2former.py swift/models/Mask2FormerPerson.mlpackage
+    HF_HUB_OFFLINE=1 .venv-hf/bin/python mac/convert/mask2former.py mac/models/Mask2FormerPerson.mlpackage
 """
 import sys
 import coremltools as ct

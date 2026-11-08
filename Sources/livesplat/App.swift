@@ -28,7 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
             window.title = Brand.name; window.titlebarAppearsTransparent = true; window.minSize = NSSize(width: 900, height: 640)
-            window.contentView = NSHostingView(rootView: RootView().environmentObject(app).environmentObject(app.job))
+            window.contentView = NSHostingView(rootView: RootView().environmentObject(app).environmentObject(app.job).environmentObject(app.peer))
             window.center(); window.setFrameAutosaveName("main")
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -37,7 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [app, window] in
                     guard let app, let s = window?.contentView?.bounds.size else { return }
                     let v: AnyView = app.screen == .home ? AnyView(HomeView(scroll: false)) : AnyView(RootView())
-                    let r = ImageRenderer(content: v.environmentObject(app).environmentObject(app.job).frame(width: s.width).background(Color(nsColor: .windowBackgroundColor))); r.scale = 2
+                    let r = ImageRenderer(content: v.environmentObject(app).environmentObject(app.job).environmentObject(app.peer).frame(width: s.width).background(Color(nsColor: .windowBackgroundColor))); r.scale = 2
                     if let im = r.nsImage, let t = im.tiffRepresentation, let b = NSBitmapImageRep(data: t) {
                         try? b.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: p))
                     }
@@ -98,9 +98,17 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
     @Published var places = [Place]()
     @Published var notice: String? = nil
     let job = Job()
+    let peer = PeerReceiver()                                                 // odbiór nagrań z iPhone'a (Peer.swift)
 
     init() {
         reload()
+        peer.onSession = { [weak self] dir, video in                           // sesja odebrana: miejsce na liście, bez startu
+            guard let self else { return }
+            self.reload(); let t = dir.lastPathComponent
+            self.notice = video ? "Received “\(t)” from your iPhone. Open it below to start."
+                                : "Received “\(t)” from your iPhone, but it has no video, so it cannot be turned into a place here."
+            self.notify("Received from iPhone", video ? "“\(t)” is ready to start." : "“\(t)” has no video.")
+        }                                                                     // nasłuch startuje przycisk „Receive from iPhone” (HomeView), nie aplikacja
         let a = CommandLine.arguments                                         // livesplat gui <folder>: od razu to miejsce
         if a.count > 2 && a[1] == "gui" {
             let p = place(URL(fileURLWithPath: a[2]))
@@ -137,11 +145,15 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         places = out.sorted { $0.created > $1.created }
     }
 
-    func choose(_ u: URL) { screen = .chosen(u) }
+    /// Film albo katalog zdjęć (co najmniej 10); inaczej komunikat.
+    func choose(_ u: URL) {
+        if Thumbs.isFolder(u) && Frames.photos(u.path).count < 10 { notice = "“\(u.lastPathComponent)” has no photos to use. Choose a video or a folder with at least 10 photos."; return }
+        screen = .chosen(u)
+    }
 
     /// Nowe miejsce z filmu: folder, miniatura, opis; start przetwarzania.
     func start(_ video: URL) {
-        let title = video.deletingPathExtension().lastPathComponent
+        let title = Thumbs.title(video)
         var d = Brand.places.appendingPathComponent(title), k = 2
         while FileManager.default.fileExists(atPath: d.path) { d = Brand.places.appendingPathComponent("\(title) \(k)"); k += 1 }
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
@@ -173,8 +185,32 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
 }
 
 enum Thumbs {
-    /// Kadr z 3. sekundy filmu jako JPEG (miniatura miejsca).
+    static func isFolder(_ u: URL) -> Bool { (try? u.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+    /// Nazwa miejsca: nazwa filmu albo katalogu; katalog o nazwie typu „images” - nazwa katalogu nad nim (np. alameda/images -> alameda).
+    static func title(_ u: URL) -> String {
+        if isFolder(u) {
+            let n = u.lastPathComponent
+            return n.lowercased().hasPrefix("images") || ["photos", "pictures", "jpg", "frames"].contains(n.lowercased()) ? u.deletingLastPathComponent().lastPathComponent : n
+        }
+        return u.deletingPathExtension().lastPathComponent
+    }
+    /// Środkowe zdjęcie katalogu, obrócone wg EXIF, dłuższy bok najwyżej side.
+    static func photo(_ dir: URL, side: Int) -> CGImage? {
+        let ph = Frames.photos(dir.path)
+        guard !ph.isEmpty, let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: ph[ph.count / 2]) as CFURL, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                                                            kCGImageSourceThumbnailMaxPixelSize: side] as CFDictionary)
+    }
+    static func write(_ im: CGImage, _ out: URL) {
+        guard let d = CGImageDestinationCreateWithURL(out as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(d, im, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary); CGImageDestinationFinalize(d)
+    }
+    /// Kadr z 3. sekundy filmu (albo środkowe zdjęcie katalogu) jako JPEG (miniatura miejsca).
     static func save(_ video: URL, to out: URL, done: (@Sendable () -> Void)? = nil) {
+        if isFolder(video) {
+            DispatchQueue.global().async { if let im = photo(video, side: 960) { write(im, out) }; done?() }
+            return
+        }
         let g = AVAssetImageGenerator(asset: AVURLAsset(url: video)); g.appliesPreferredTrackTransform = true; g.maximumSize = CGSize(width: 960, height: 960)
         g.generateCGImageAsynchronously(for: CMTime(seconds: 3, preferredTimescale: 600)) { im, _, _ in
             guard let im, let d = CGImageDestinationCreateWithURL(out as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
@@ -182,7 +218,11 @@ enum Thumbs {
             done?()
         }
     }
-    static func duration(_ video: URL) async -> Double { (try? await AVURLAsset(url: video).load(.duration).seconds) ?? 0 }
+    /// Długość filmu (s); katalog zdjęć: tyle, ile film o tej samej liczbie klatek kluczowych (Masks.KEY_RATE na sekundę).
+    static func duration(_ video: URL) async -> Double {
+        if isFolder(video) { return Double(Frames.photos(video.path).count) / Masks.KEY_RATE }
+        return (try? await AVURLAsset(url: video).load(.duration).seconds) ?? 0
+    }
 }
 
 // MARK: - przebieg
@@ -372,67 +412,136 @@ struct RootView: View {
     }
 }
 
-/// Wybór filmu (okno systemowe).
+/// Wybór filmu albo katalogu zdjęć (okno systemowe).
 @MainActor func pickVideo() -> URL? {
-    let p = NSOpenPanel(); p.allowedContentTypes = [.movie]; p.message = "Choose a video of the place you want to keep"; p.prompt = "Choose"
+    let p = NSOpenPanel(); p.allowedContentTypes = [.movie, .folder]; p.canChooseDirectories = true
+    p.message = "Choose a video of the place, or a folder of photos taken in order"; p.prompt = "Choose"
     return p.runModal() == .OK ? p.url : nil
 }
 
+/// Ekran główny (8.11, przeprojektowany): pasek w tytule okna (nazwa, „How to Record”, „Import…”, „Receive from iPhone”),
+/// pasek stanu odbioru, siatka miejsc na całą szerokość albo pusty ekran przy pierwszym uruchomieniu; film można upuścić na całe okno.
 struct HomeView: View {
     @EnvironmentObject var app: AppModel
+    @EnvironmentObject var peer: PeerReceiver
     @State var dropping = false
+    @State var showTips = false
     var scroll = true                                                         // false: bez przewijania (zrzut diagnostyczny)
-    var body: some View { if scroll { ScrollView { content } } else { content } }
-    var content: some View {
-            VStack(spacing: 34) {
-                VStack(spacing: 14) {
-                    Image(systemName: "house.lodge").font(.system(size: 56, weight: .light)).foregroundStyle(.tint)
-                    Text(Brand.name).font(.system(size: 40, weight: .semibold, design: .rounded))
-                    Text(Brand.tagline).font(.title3).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                }.padding(.top, 36)
-                VStack(spacing: 14) {
-                    Button { if let u = pickVideo() { app.choose(u) } } label: {
-                        Label("Choose a video", systemImage: "video.badge.plus").font(.title3.weight(.medium)).padding(.horizontal, 26).padding(.vertical, 12)
-                    }.buttonStyle(.borderedProminent).controlSize(.large).buttonBorderShape(.capsule)
-                    Text("or drop a video here").foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: 640).padding(30)
-                .background(RoundedRectangle(cornerRadius: 22).strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
-                    .foregroundStyle(dropping ? Color.accentColor : Color.secondary.opacity(0.35)))
-                .onDrop(of: [.fileURL], isTargeted: $dropping) { items in
-                    _ = items.first?.loadObject(ofClass: URL.self) { u, _ in
-                        if let u, UTType(filenameExtension: u.pathExtension)?.conforms(to: .movie) == true { Task { @MainActor in app.choose(u) } }
-                    }
-                    return true
-                }
-                TipsView()
-                if !app.places.isEmpty { PlacesGrid() }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            if peer.on { ReceiveBanner() }
+            if scroll { ScrollView { content } } else { content }
+        }
+        .overlay {
+            if dropping {
+                RoundedRectangle(cornerRadius: 14).strokeBorder(Color.accentColor, lineWidth: 3).background(Color.accentColor.opacity(0.06))
+                    .overlay { Label("Drop a video or a folder of photos to make a place", systemImage: "film").font(.title3.weight(.semibold)).foregroundStyle(.tint) }
+                    .padding(10).allowsHitTesting(false)
             }
-            .alert(app.notice ?? "", isPresented: Binding(get: { app.notice != nil }, set: { if !$0 { app.notice = nil } })) { Button("OK") {} }
-            .padding(.horizontal, 40).padding(.bottom, 40).frame(maxWidth: .infinity)
+        }
+        .onDrop(of: [.fileURL], isTargeted: $dropping) { items in
+            _ = items.first?.loadObject(ofClass: URL.self) { u, _ in
+                if let u, Thumbs.isFolder(u) || UTType(filenameExtension: u.pathExtension)?.conforms(to: .movie) == true { Task { @MainActor in app.choose(u) } }
+            }
+            return true
+        }
+        .alert(app.notice ?? "", isPresented: Binding(get: { app.notice != nil }, set: { if !$0 { app.notice = nil } })) { Button("OK") {} }
+    }
+
+    /// Pasek w obszarze tytułu okna (okno ma przezroczysty tytuł; z lewej miejsce na przyciski okna).
+    var header: some View {
+        HStack(spacing: 10) {
+            Color.clear.frame(width: 64, height: 1)
+            Image(systemName: "house.lodge.fill").foregroundStyle(.tint)
+            Text(Brand.name).font(.headline)
+            Spacer()
+            Button { showTips.toggle() } label: { Label("How to Record", systemImage: "questionmark.circle") }
+                .popover(isPresented: $showTips, arrowEdge: .bottom) { TipsView().padding(20).frame(width: 560) }
+            Button { if let u = pickVideo() { app.choose(u) } } label: { Label("Import…", systemImage: "square.and.arrow.down") }.help("A video of the place, or a folder of photos taken in order")
+            if !peer.on {
+                Button { peer.start() } label: { Label("Receive from iPhone", systemImage: "iphone.radiowaves.left.and.right") }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .labelStyle(.titleAndIcon).controlSize(.regular)
+        .padding(.horizontal, 14).frame(height: 52)
+        .background(.bar)
+    }
+
+    @ViewBuilder var content: some View {
+        if app.places.isEmpty { EmptyHome(showTips: $showTips).frame(maxWidth: .infinity).padding(.top, 80) }
+        else { PlacesGrid().padding(.horizontal, 32).padding(.vertical, 28) }
+    }
+}
+
+/// Stan odbioru z iPhone'a (pod nagłówkiem, gdy odbiór włączony).
+struct ReceiveBanner: View {
+    @EnvironmentObject var peer: PeerReceiver
+    var body: some View {
+        HStack(spacing: 12) {
+            if peer.receiving != nil { ProgressView().controlSize(.small) }
+            else { Image(systemName: "iphone.radiowaves.left.and.right").font(.title3).foregroundStyle(.tint).symbolEffect(.variableColor.iterative) }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(peer.receiving != nil ? "Receiving from iPhone" : "Waiting for your iPhone").font(.callout.weight(.semibold))
+                Text(peer.receiving ?? peer.status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+            Button("Stop Receiving") { peer.stop() }.disabled(peer.receiving != nil)
+        }
+        .padding(.horizontal, 20).padding(.vertical, 10)
+        .background(Color.accentColor.opacity(0.07))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+}
+
+/// Pierwsze uruchomienie: co zrobić, żeby powstało pierwsze miejsce.
+struct EmptyHome: View {
+    @EnvironmentObject var app: AppModel
+    @EnvironmentObject var peer: PeerReceiver
+    @Binding var showTips: Bool
+    var body: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "iphone.and.arrow.forward").font(.system(size: 54, weight: .light)).foregroundStyle(.tint)
+            Text("Make your first place").font(.title.weight(.semibold))
+            Text(Brand.tagline + "\nRecord a room with the Lived In app on your iPhone and send it to this Mac.")
+                .font(.body).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460)
+            HStack(spacing: 12) {
+                if !peer.on {
+                    Button { peer.start() } label: { Label("Receive from iPhone", systemImage: "iphone.radiowaves.left.and.right") }.buttonStyle(.borderedProminent)
+                }
+                Button { if let u = pickVideo() { app.choose(u) } } label: { Label("Import…", systemImage: "square.and.arrow.down") }.help("A video of the place, or a folder of photos taken in order")
+            }.controlSize(.large)
+            Button("How to record a good video") { showTips = true }.buttonStyle(.link)
+        }
     }
 }
 
 struct TipsView: View {
-    let tips = [("figure.walk", "Walk slowly", "Take small steps and turn gently."),
-                ("arrow.triangle.2.circlepath", "Go all the way around", "Film every wall, corner and doorway."),
-                ("lightbulb", "Switch on the lights", "Bright rooms come out best."),
+    let tips = [("lightbulb", "Switch on the lights", "Bright rooms come out sharp."),
+                ("figure.walk", "Walk slowly", "Small steps, turn gently."),
+                ("arrow.triangle.2.circlepath", "Go all the way around", "Film every wall, corner and doorway from about 1 m."),
                 ("camera.aperture", "Use the 0.5× lens", "It sees more of the room at once.")]
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("How to film a good video").font(.headline)
-            HStack(alignment: .top, spacing: 14) {
+            Text("How to record a good video").font(.headline)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                 ForEach(tips, id: \.1) { t in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Image(systemName: t.0).font(.system(size: 26)).foregroundStyle(.tint).frame(height: 32)
-                        Text(t.1).font(.subheadline.weight(.semibold))
-                        Text(t.2).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: t.0).font(.title2).foregroundStyle(.tint).frame(width: 30)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(t.1).font(.subheadline.weight(.semibold))
+                            Text(t.2).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    .padding(14).frame(maxWidth: .infinity, minHeight: 130, alignment: .topLeading)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(Color.secondary.opacity(0.08)))
+                    .padding(12).frame(maxWidth: .infinity, minHeight: 78, alignment: .topLeading)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
                 }
             }
-        }.frame(maxWidth: 900)
+        }
     }
 }
 
@@ -440,45 +549,67 @@ struct PlacesGrid: View {
     @EnvironmentObject var app: AppModel
     @EnvironmentObject var job: Job
     @State var toDelete: Place? = nil
+    @State var hovered: String? = nil                                         // kafelek pod myszą: podświetlenie i menu „…”
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Your places").font(.headline)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 200, maximum: 260), spacing: 18)], alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Places").font(.title2.weight(.semibold))
+                Text("\(app.places.count)").font(.title3).foregroundStyle(.tertiary)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 230, maximum: 320), spacing: 22)], alignment: .leading, spacing: 26) {
                 ForEach(app.places) { p in
-                    Button { app.open(p) } label: { PlaceCard(place: p, busy: job.running && job.isFor(p)) }.buttonStyle(.plain)
-                        .contextMenu {
-                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([p.dir]) }
-                            Button("Move to Trash", role: .destructive) { toDelete = p }
+                    let busy = job.running && job.isFor(p)
+                    Button { app.open(p) } label: { PlaceCard(place: p, busy: busy, hovered: hovered == p.id) }.buttonStyle(.plain)
+                        .contextMenu { menu(p) }
+                        .overlay(alignment: .topTrailing) {
+                            if hovered == p.id && !busy {
+                                Menu { menu(p) } label: { Image(systemName: "ellipsis").font(.body.weight(.bold)).frame(width: 26, height: 26) }
+                                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                                    .background(.regularMaterial, in: Circle()).padding(8)
+                            }
                         }
+                        .onHover { h in if h { hovered = p.id } else if hovered == p.id { hovered = nil } }
                 }
             }
         }
-        .frame(maxWidth: 900)
         .confirmationDialog("Move “\(toDelete?.title ?? "")” to the Trash?", isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } })) {
             Button("Move to Trash", role: .destructive) { if let p = toDelete { app.trash(p) }; toDelete = nil }
         } message: { Text("You can get it back from the Trash.") }
+    }
+
+    @ViewBuilder func menu(_ p: Place) -> some View {
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([p.dir]) }
+        Divider()
+        Button("Delete…", role: .destructive) { toDelete = p }.disabled(job.running && job.isFor(p))
     }
 }
 
 struct PlaceCard: View {
     let place: Place
     let busy: Bool
+    var hovered = false
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ZStack {
-                Color.secondary.opacity(0.15)
-                if let im = NSImage(contentsOf: place.thumb) { Image(nsImage: im).resizable().scaledToFill() }
-                else { Image(systemName: "photo").font(.largeTitle).foregroundStyle(.tertiary) }
+        VStack(alignment: .leading, spacing: 10) {
+            Color.secondary.opacity(0.12).aspectRatio(4 / 3, contentMode: .fit)            // rozmiar z kolumny siatki, obraz tylko wypełnia
+                .overlay {
+                    if let im = NSImage(contentsOf: place.thumb) { Image(nsImage: im).resizable().scaledToFill() }
+                    else { Image(systemName: "photo").font(.largeTitle).foregroundStyle(.tertiary) }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(hovered ? 0.25 : 0.08), lineWidth: 1))
+                .shadow(color: .black.opacity(hovered ? 0.18 : 0.08), radius: hovered ? 10 : 4, y: hovered ? 4 : 2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(place.title).font(.body.weight(.semibold)).lineLimit(1)
+                HStack(spacing: 6) {
+                    Circle().fill(busy ? Color.orange : place.done ? Color.green : Color.secondary).frame(width: 7, height: 7)
+                    Text(busy ? "Working…" : place.done ? "Ready" : "Not finished")
+                    Text("·")
+                    Text(place.created.formatted(date: .abbreviated, time: .omitted))
+                }.font(.caption).foregroundStyle(.secondary)
             }
-            .frame(height: 140).clipped().clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay(alignment: .topTrailing) {
-                if busy { Label("Working", systemImage: "hourglass").font(.caption.weight(.medium)).padding(6).background(.thinMaterial, in: Capsule()).padding(8) }
-                else if !place.done { Label("Not finished", systemImage: "pause.circle").font(.caption.weight(.medium)).padding(6).background(.thinMaterial, in: Capsule()).padding(8) }
-            }
-            Text(place.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-            Text(place.created.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary)
         }
         .contentShape(Rectangle())
+        .animation(.easeOut(duration: 0.15), value: hovered)
     }
 }
 
@@ -496,14 +627,15 @@ struct ChosenView: View {
             }
             .frame(maxWidth: 560, maxHeight: 360).clipShape(RoundedRectangle(cornerRadius: 18)).shadow(radius: 12, y: 6)
             VStack(spacing: 8) {
-                Text(video.deletingPathExtension().lastPathComponent).font(.title2.weight(.semibold))
+                Text(Thumbs.title(video)).font(.title2.weight(.semibold))
+                if Thumbs.isFolder(video) { Text("\(Int((seconds * Masks.KEY_RATE).rounded())) photos").foregroundStyle(.secondary) }
                 if seconds > 0 {
                     Text("This will take \(humanTime(max(600, seconds * 9))). You can keep using your Mac in the meantime.")
                         .foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
             }
             HStack(spacing: 14) {
-                Button("Choose another video") { if let u = pickVideo() { app.choose(u) } }.controlSize(.large)
+                Button("Choose another") { if let u = pickVideo() { app.choose(u) } }.controlSize(.large)
                 Button { app.start(video) } label: { Label("Start", systemImage: "play.fill").padding(.horizontal, 18).padding(.vertical, 4) }
                     .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
             }
@@ -513,6 +645,11 @@ struct ChosenView: View {
         .padding(40)
         .task(id: video) {
             seconds = await Thumbs.duration(video)
+            if Thumbs.isFolder(video) {
+                let v = video
+                if let im = await Task.detached(operation: { Thumbs.photo(v, side: 1200) }).value { thumb = NSImage(cgImage: im, size: NSSize(width: im.width, height: im.height)) }
+                return
+            }
             let g = AVAssetImageGenerator(asset: AVURLAsset(url: video)); g.appliesPreferredTrackTransform = true; g.maximumSize = CGSize(width: 1200, height: 1200)
             if let im = try? await g.image(at: CMTime(seconds: min(3, seconds / 3), preferredTimescale: 600)).image {
                 thumb = NSImage(cgImage: im, size: NSSize(width: im.width, height: im.height))
@@ -698,12 +835,13 @@ struct StageRow: View {
     }
 }
 
-/// Klatka robocza do pokazania: bez pasów (valid_rows z video.json) i obrócona z powrotem tak, by „góra” (up_cam) była u góry.
+/// Klatka robocza do pokazania: bez pasów (valid_rows z view.json / video.json) i obrócona z powrotem tak, by „góra” (up_cam) była u góry.
 enum FrameLook {
     static let ctx = CIContext()
     static func load(_ path: String, _ dir: URL) -> NSImage? {
         guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), var im = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
-        let v = (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("video.json")))) as? [String: Any]
+        // view.json (od 8.11, zapisany na starcie kroku klatek), dla starszych miejsc video.json (powstaje dopiero na końcu kroku)
+        let v = ["view.json", "video.json"].lazy.compactMap { (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent($0)))) as? [String: Any] }.first
         if let rows = v?["valid_rows"] as? [Int], rows.count == 2, rows[1] > rows[0], let c = im.cropping(to: CGRect(x: 0, y: rows[0], width: im.width, height: rows[1] - rows[0])) { im = c }
         let up = v?["up_cam"] as? [Double] ?? [0, -1, 0]
         let o: CGImagePropertyOrientation? = up[0] < -0.5 ? .right : up[0] > 0.5 ? .left : up[1] > 0.5 ? .down : nil

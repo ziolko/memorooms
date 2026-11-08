@@ -36,6 +36,10 @@ final class Trainer {
     /// 0,60 -> 0,53 w 10 klatkach przy przechodzeniu obok: cień filmującego / połysk). Próby: kara za Σ wag gaussianów przed cięciem głębi
     /// piksela (cięcie od dominującego gaussiana - na drzwiach z drobnych dysków prawie nieaktywne; od mediany krycia - erodowało samą
     /// powierzchnię: 1595 -> 438 gaussianów w płaszczyźnie drzwi). Obie usunięte 7.11 na polecenie użytkownika.
+    /// Floatery per gaussian od prioru (7.11 noc, 47331177 z LiDAR-em, usunięte): kara „środek przed priorem w pikselu środka” (per widok
+    /// i uśredniona po widokach) nie odróżnia warstw przed ścianą od ściany: prior z pewnością XC > 0 pokrywa medianowo 32 % kadru
+    /// (ściany i sufit prawie bez prioru, bo da3c nie zgadza się tam między klatkami), a gaussiany 3-50 cm od płaszczyzny ściany, które
+    /// prior widzi, w 77-86 % leżą „na” nim. Usunięcie ich nie wygładziło ściany. Nie wracać do tego bez lepszego pokrycia prioru.
     /// Mapa jasności klatki GX×GY (6.11, jak --gain-map 4x3 w Pythonie, zatwierdzone 3.11): log mnożnika na węzłach, dopasowanie bez
     /// gradientu od kroku GM_START (nowa = (1-BLEND)·stara + BLEND·SHRINK·pomiar, |log| <= GM_MAX); zjada automatyczną ekspozycję i
     /// lokalne mapowanie tonów iPhone'a (ta sama szafa: 0,53 z jadalni, 0,60 z bliska), które inaczej wychodzi jako ciemne gaussiany.

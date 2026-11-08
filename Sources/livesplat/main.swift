@@ -8,6 +8,7 @@ func usage() -> Never {
     print("""
     użycie: livesplat [gui [<D>]]         okno: wybór filmu, postęp, podgląd splata (<D>: istniejący folder wyników)
             livesplat run <film> <D>       cały pipeline (kroki ze znacznikiem <D>/.done_<krok> pomijane)
+            livesplat receive              odbiór nagrań z iPhone'a bez okna (diagnostyka; w oknie działa zawsze)
             livesplat <krok> ...
       frames <film> <D>     krok 1: klatki z filmu -> <D>/video, valid.png, video.json
       masks <D>             krok 2: klatki kluczowe i testowe, maski osób -> <D>/keyframes.json, masks/
@@ -27,6 +28,12 @@ guard args.count >= 2 else { usage() }
 do {
     let t0 = Date()
     switch args[1] {
+    case "receive":                                                            // diagnostyka: odbiór z iPhone'a bez okna (Peer.swift); Ctrl-C kończy
+        let r = MainActor.assumeIsolated { () -> PeerReceiver in                // odbiornik musi żyć (handlery trzymają go słabo)
+            let r = PeerReceiver(); r.onSession = { d, v in print("odebrano sesję: \(d.path), film: \(v ? "jest" : "brak")") }
+            r.start(); return r
+        }
+        withExtendedLifetime(r) { RunLoop.main.run() }
     case "run" where args.count == 4: try Pipeline.run(src: args[2], D: args[3])
     case "frames" where args.count == 4: try await Frames.run(src: args[2], D: args[3])
     case "masks" where args.count == 3: try Masks.run(D: args[2])

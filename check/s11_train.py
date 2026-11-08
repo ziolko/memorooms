@@ -7,7 +7,7 @@ statystyczne. Kryteria (5.11): liczba gaussianów różna o < 2 %; PSNR renderu 
 """
 import json, math, sys
 import cv2, numpy as np, torch
-sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__file__), "..", "..", "stage3", "lib"))
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__file__), "..", "..", "..", "livesplat", "stage3", "lib"))   # projekt badawczy obok (~/projects/livesplat)
 import render as RD
 from model import Gaussians
 D, A, B = sys.argv[1:4]; S = f"{D}/session"

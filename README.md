@@ -1,6 +1,6 @@
-# livesplat (Swift)
+# Lived In na Maca (Swift)
 
-Pipeline stage3 (`../stage3`) przepisywany krok po kroku na Swift - docelowo jeden program do pobrania i uruchomienia. Każdy krok
+Pipeline stage3 (`../../livesplat/stage3`) przepisywany krok po kroku na Swift - docelowo jeden program do pobrania i uruchomienia. Każdy krok
 ma test zgodności z wersją Python (`check/sNN_*.py`); kroki na GPU (Metal, zawsze tryb fast) porównywane z tolerancją.
 
 ```
@@ -9,9 +9,9 @@ swift build -c release
 .build/release/livesplat <krok> <D>              # pojedynczy krok: frames, masks, colmap, scale, session, depth, split, depth-cons, init, train
 ```
 
-Okno: `./make_app.sh` -> `LiveSplat.app` (dwuklik: wybór filmu, postęp kroków, podgląd splata); `livesplat gui [<D>]` z terminala.
+Okno: `./make_app.sh` -> `Lived In.app` (dwuklik: wybór filmu, postęp kroków, podgląd splata); `livesplat gui [<D>]` z terminala.
 
-Kernele Metal z `Kernels/` (wspólne z Pythonem `../stage3`) wbudowane w plik wykonywalny przy budowaniu (wtyczka `Plugins/EmbedKernels`);
+Kernele Metal z `Kernels/` (wspólne z Pythonem `../../livesplat/stage3`) wbudowane w plik wykonywalny przy budowaniu (wtyczka `Plugins/EmbedKernels`);
 `LIVESPLAT_KERNELS=<katalog>` - z plików zamiast wbudowanych. Wymaga (na razie poza programem): `colmap` z Homebrew, modeli CoreML
 w `models/` (konwersja: `convert/*.py`, lokalne wagi HF), libjpeg-turbo z Homebrew (statycznie).
 
@@ -31,5 +31,5 @@ w `models/` (konwersja: `convert/*.py`, lokalne wagi HF), libjpeg-turbo z Homebr
 | 11 trening | `Train.swift` (Metal: render, straty z ręcznymi gradientami, Adam; dogęszczanie CPU) | gradienty 1. kroku = autograd torch | 0,10 / 0,16 s/krok |
 
 Wspólne: `Image.swift` (JPEG przez libjpeg-turbo jak OpenCV/Pillow), `Resample.swift` (zmiana rozmiaru jak Pillow), `Rng.swift`
-(SplitMix64 jak `../stage3/lib/rng.py`), `GPU.swift`, `Render.swift` (renderer, format modelu LSP1 i .ply), `Sort.swift` (kafelki i
+(SplitMix64 jak `../../livesplat/stage3/lib/rng.py`), `GPU.swift`, `Render.swift` (renderer, format modelu LSP1 i .ply), `Sort.swift` (kafelki i
 sortowanie pozycyjne na GPU), `Grid.swift` (sąsiedzi), `Linalg.swift`.

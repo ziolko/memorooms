@@ -2,7 +2,7 @@
 Depth Anything 3 LARGE 1.1 (lokalna pamięć HF, bez sieci) -> CoreML do kroku 7 Swift. Sieć dla grupy 5 widoków 378×504 ze znanymi
 pozami (z pozami model nie wybiera widoku odniesienia - graf statyczny). Wejście jak w api.inference po _preprocess_inputs,
 _prepare_model_inputs i _normalize_extrinsics; wyjście: głębia (1, 5, 378, 504) i przewidziane pozy (1, 5, 3, 4) - do skali Umeyamy.
-    HF_HUB_OFFLINE=1 KMP_DUPLICATE_LIB_OK=TRUE .venv-da3/bin/python swift/convert/da3.py swift/models/DA3.mlpackage
+    HF_HUB_OFFLINE=1 KMP_DUPLICATE_LIB_OK=TRUE .venv-da3/bin/python mac/convert/da3.py mac/models/DA3.mlpackage
 """
 import sys
 import coremltools as ct

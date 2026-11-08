@@ -1,0 +1,9 @@
+# mask2former.py, depth_metric.py (Python 3.9; wersje, którymi zrobiono modele w mac/models)
+coremltools==9.0
+huggingface_hub==0.36.2
+numpy==2.0.2
+pillow==11.3.0
+safetensors==0.7.0
+torch==2.8.0
+torchvision==0.23.0
+transformers==4.57.6

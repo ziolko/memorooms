@@ -1,7 +1,7 @@
 // Krok 2 (stage3/steps/s02_masks.py): wybór klatek kluczowych i maski osób.
 // - klatki kluczowe: w każdym oknie STEP kolejnych klatek najostrzejsza, jeśli nie należy do najbardziej rozmytych (ostrość >= kwantyl
 //   SHARP_Q z ±1 s) - rozmyte z obrotu odpadają;
-// - maska osoby: Mask2Former COCO panoptic swin-tiny w CoreML (swift/convert/mask2former.py; obraz jak w Pythonie: 640×480 dwusześciennie,
+// - maska osoby: Mask2Former COCO panoptic swin-tiny w CoreML (mac/convert/mask2former.py; obraz jak w Pythonie: 640×480 dwusześciennie,
 //   384×384 dwuliniowo, normalizacja ImageNet), udział klasy „person” > 0.5 albo osoba = klasa o największym wyniku, poszerzone elipsą DIL px;
 //   pasy dopełnienia też wycięte. Lustra nie są wycinane (decyzja 28.10).
 // Zapis <D>/keyframes.json ({"key": [...]}), <D>/masks/f_<n>.png (640×480, 255 = piksel używany).

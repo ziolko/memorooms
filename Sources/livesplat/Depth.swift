@@ -1,4 +1,4 @@
-// Krok 7 (stage3/steps/s07_depth.py): głębia klatek = punkty COLMAP tam, gdzie są, a Depth Anything 3 (CoreML, swift/convert/da3.py;
+// Krok 7 (stage3/steps/s07_depth.py): głębia klatek = punkty COLMAP tam, gdzie są, a Depth Anything 3 (CoreML, mac/convert/da3.py;
 // wielowidokowo ze znanymi pozami i obiektywem) w lukach między nimi. Grupy po 2·VIEWS+1 klatek z łańcucha co GAP klatek; z każdej grupy
 // zapisywane KEEP środkowe. Wejście jak w api.inference: tex 640×480 -> 504×378 (jak cv2 INTER_AREA), normalizacja ImageNet, K
 // przeskalowane, pozy względem pierwszego widoku z medianą odległości 1; głębia sieci dzielona przez skalę Umeyamy (przewidziane pozy
