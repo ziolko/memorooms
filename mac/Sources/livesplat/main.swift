@@ -10,13 +10,15 @@ func usage() -> Never {
             livesplat run <film> <D>       cały pipeline (kroki ze znacznikiem <D>/.done_<krok> pomijane)
             livesplat receive              odbiór nagrań z iPhone'a bez okna (diagnostyka; w oknie działa zawsze)
             livesplat <krok> ...
+      cleanup <D>...        usunięcie danych pośrednich skończonych kroków (LIVESPLAT_KEEP=1 wyłącza sprzątanie)
+      models                krok 0: pobranie brakujących modeli CoreML (ModelStore.swift)
       frames <film> <D>     krok 1: klatki z filmu -> <D>/video, valid.png, video.json
       masks <D>             krok 2: klatki kluczowe i testowe, maski osób -> <D>/keyframes.json, masks/
       colmap <D>            krok 3: COLMAP -> <D>/colmap/model, points_colmap.json, obiektyw w video.json
       scale <D>             krok 4: skala metryczna -> <D>/colmap/metric_scale.json
       depth <D>             krok 7: głębia DA3 + punkty COLMAP -> <D>/session/depth/da3p
-      init <D>              krok 10: splat startowy + dosiew -> <D>/session/init/seed.lsp
-      train <D> [kroki]     krok 11: trening -> <D>/splat/splat_<kroki>.lsp
+      init <D>              krok 10: splat startowy + dosiew -> <D>/splat/init.ply (trening usuwa go przed zapisem wyniku)
+      train <D> [kroki]     krok 11: trening od <D>/splat/init.ply -> <D>/splat/splat.ply (kroki: 12 na klatkę, 4000..20000) albo splat_<kroki>.ply
       split <D>             krok 8: ocena póz i podział -> <D>/session/good_frames.json, split.json
       depth-cons <D>        krok 9: spójna głębia -> <D>/session/depth/da3c
       session <D>           krok 5: sesja treningowa -> <D>/session/{index.json, tex, frames, masks, points.json, world.json}
@@ -35,6 +37,9 @@ do {
         }
         withExtendedLifetime(r) { RunLoop.main.run() }
     case "run" where args.count == 4: try Pipeline.run(src: args[2], D: args[3])
+    case "cleanup" where args.count >= 3:                                     // sprzątanie miejsc (jak po krokach przebiegu; Pipeline.swift Cleanup)
+        for D in args.dropFirst(2) { print(String(format: "%@: %.2f GB", D, Double(Cleanup.run(D)) / 1e9)) }
+    case "models" where args.count == 2: try ModelStore.run()               // pobranie brakujących modeli CoreML
     case "frames" where args.count == 4: try await Frames.run(src: args[2], D: args[3])
     case "masks" where args.count == 3: try Masks.run(D: args[2])
     case "colmap" where args.count == 3: try Colmap.run(D: args[2])
@@ -43,7 +48,10 @@ do {
     case "split" where args.count == 3: try Split.run(D: args[2])
     case "depth" where args.count == 3: try Depth.run(D: args[2])
     case "init" where args.count == 3: try Init.run(D: args[2])
-    case "train" where args.count >= 3: try Trainer(D: args[2]).run(steps: args.count > 3 ? Int(args[3])! : 10000, out: args.count > 4 ? args[4] : "\(args[2])/splat")
+    case "train" where args.count >= 3:                                         // bez liczby kroków: z liczby klatek (Trainer.steps), wynik splat.ply
+        let t = try Trainer(D: args[2]), n = args.count > 3 ? Int(args[3])! : Trainer.steps(frames: t.train.count)
+        print("kroków \(n) (\(String(format: "%.1f", Double(n) / Double(t.train.count))) przejścia na klatkę)")
+        try t.run(steps: n, out: args.count > 4 ? args[4] : "\(args[2])/splat", name: args.count > 3 ? nil : "splat")
     case "depth-cons" where args.count == 3: try DepthCons.run(D: args[2])
     case "debug-colmap-points" where args.count == 4:                           // model COLMAP -> points_colmap.json (sprawdzian czytnika)
         try Colmap.writePoints(try Colmap.load(args[2]), args[3])
@@ -51,8 +59,8 @@ do {
         do { try Colmap.check(try Colmap.load(args[2]), Int(args[3])!); print("model wiarygodny") } catch { print("PRZERWANIE: \(error)") }
     case "debug-jpeg" where args.count == 4: try Image8.read(args[2]).writeJPEG(args[3])   // odczyt i zapis JPEG (ImageIO)
     case "debug-shrink" where args.count == 4: try Image8.read(args[2]).shrink(3).write(args[3])
-    case "debug-render" where args.count == 7:                                  // model.lsp index.json klatka szerokość wyjście.f32 (rgb, A, D)
-        let m = try Gaussians(lsp: args[2])
+    case "debug-render" where args.count == 7:                                  // model.ply index.json klatka szerokość wyjście.f32 (rgb, A, D)
+        let m = try Gaussians(ply: args[2])
         let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: args[3])))
         let im = idx.images.first { $0.name.hasPrefix(args[4]) }!, W = Int(args[5])!, H = W * idx.tex[1] / idx.tex[0], c = im.c2w
         let R: [Float] = [c[0], c[4], c[8], c[1], c[5], c[9], c[2], c[6], c[10]].map { Float($0) }   // Rᵀ wierszami
@@ -64,8 +72,8 @@ do {
         print(String(format: "render %d×%d: %.3f s; kernele GPU na render: ", W, H, Date().timeIntervalSince(t0) / 5)
               + GPU.shared.kernelTime.map { String(format: "%@ %.2f ms", $0.key, $0.value / 5 * 1000) }.sorted().joined(separator: ", "))
         try (o.rgb + o.A + o.D).withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: args[6])) }
-    case "walk-stats" where args.count >= 3:                                   // model.lsp [index.json]: siatka zajętości i krok z pozy pierwszej klatki (sprawdzian trybu chodzenia)
-        let m = try Gaussians(lsp: args[2]), t = Date()
+    case "walk-stats" where args.count >= 3:                                   // model.ply [index.json]: siatka zajętości i krok z pozy pierwszej klatki (sprawdzian trybu chodzenia)
+        let m = try Gaussians(ply: args[2]), t = Date()
         let w = Walker(means: m.meansHost(), opac: m.opacHost(), ls: m.lsHost())
         var C: [Double] = [0, 0, 0], yaw = 0.0
         if args.count > 3, let idx = try? JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: args[3]))), let c = idx.images.first?.c2w {
@@ -77,6 +85,7 @@ do {
             while d < 20 { x += 0.05 * sin(a); z += 0.05 * cos(a); guard let nf = w.tryStep(x: x, z: z, feet: ft) else { break }; ft = nf; d += 0.05 }
             print(String(format: "  kierunek %3.0f°: wolne %.2f m, stopy na końcu %.2f m", a * 180 / .pi, d, ft))
         }
+    case "debug-ply" where args.count == 4: try Gaussians(ply: args[2]).save(ply: args[3])   // odczyt i zapis .ply (sprawdzian czytnika: plik bez zmian)
     case "debug-photo" where args.count == 3:                                   // czas: dekodowanie klatki 1920×1440 + zmniejszenie do 1280×960
         var t = Date(); var im = try Image8.read(args[2]); let td = Date().timeIntervalSince(t); t = Date()
         for _ in 0..<5 { im = try Image8.read(args[2]) }

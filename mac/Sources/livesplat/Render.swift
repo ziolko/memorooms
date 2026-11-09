@@ -1,7 +1,7 @@
 // Renderer gaussianów (stage3/lib/render.py) na tych samych kernelach Metal (Kernels/: project.metal - odrzucanie, projekcja,
 // płaszczyzna, kolor SH; raster.metal - mieszanie w kafelkach 16×16 z zakresem głębi). Na razie przód (render bez gradientów):
 // odrzucanie -> projekcja widocznych -> przydział do kafelków i sortowanie wg odległości od kamery (CPU) -> rasteryzacja.
-// Model: format LSP1 (stage3/lib/model.py save_lsp).
+// Model: .ply jak 3DGS (zapis i odczyt).
 import Foundation
 import Metal
 
@@ -70,26 +70,41 @@ final class Gaussians {
         try d.write(to: URL(fileURLWithPath: path))
     }
 
-    /// Zapis LSP1 (jak stage3/lib/model.py save_lsp).
-    func save(lsp path: String) throws {
-        var d = Data("LSP1".utf8); var h: [UInt32] = [UInt32(n), UInt32(deg)]; d.append(Data(bytes: &h, count: 8))
-        let s3 = ls3.floats(3 * n)
-        let parts: [[Float]] = [meansHost(), (0..<n).flatMap { [s3[3 * $0], s3[3 * $0 + 1]] }, quats.floats(4 * n), opacHost(), dc.floats(3 * n)]
-            + (deg > 0 ? [rest.floats(n * restK * 3)] : []) + [(0..<n).map { s3[3 * $0 + 2] }]
-        for p in parts { p.withUnsafeBytes { d.append(contentsOf: $0) } }
-        try d.write(to: URL(fileURLWithPath: path))
-    }
-
-    init(lsp path: String) throws {
-        guard let d = FileManager.default.contents(atPath: path), d.count > 12, d.prefix(4) == Data("LSP1".utf8) else { throw Fail("zły plik modelu \(path)") }
-        let n = Int(d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }), deg = Int(d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self) })
-        let restK = deg > 0 ? (deg + 1) * (deg + 1) - 1 : 0
+    /// Odczyt .ply 3DGS (binary_little_endian, właściwości float; pola po nazwach, inne pola pominięte - także z innych programów).
+    /// Stopień SH z liczby f_rest_* (0, 3, 8 albo 15 na kanał -> 0..3).
+    init(ply path: String) throws {
+        guard let d = FileManager.default.contents(atPath: path), let he = d.range(of: Data("end_header\n".utf8)) else { throw Fail("zły plik modelu \(path)") }
+        var n = 0, props = [String]()
+        for l in String(decoding: d[..<he.lowerBound], as: UTF8.self).split(separator: "\n") {
+            let w = l.split(separator: " ")
+            if w.first == "format", w.count > 1, w[1] != "binary_little_endian" { throw Fail("nieobsługiwany format .ply (\(w[1])): \(path)") }
+            if w.count == 3, w[0] == "element", w[1] == "vertex" { n = Int(w[2]) ?? 0 }
+            if w.count == 3, w[0] == "property" {
+                guard w[1] == "float" || w[1] == "float32" else { throw Fail("nieobsługiwany typ właściwości \(w[1]) w \(path)") }
+                props.append(String(w[2]))
+            }
+        }
+        let nc = props.count, o = he.upperBound
+        guard n > 0, d.count - o >= 4 * nc * n else { throw Fail("zły plik modelu \(path)") }
+        func col(_ name: String) throws -> Int { guard let i = props.firstIndex(of: name) else { throw Fail("brak pola \(name) w \(path)") }; return i }
+        let nRest = props.filter { $0.hasPrefix("f_rest_") }.count / 3
+        let deg = [0: 0, 3: 1, 8: 2, 15: 3][nRest] ?? 0, restK = deg > 0 ? nRest : 0
+        let ci = try ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"].map(col)
+        let ri = try (0..<(3 * restK)).map { try col("f_rest_\($0)") }
+        var m = [Float](repeating: 0, count: 3 * n), s3 = m, c = m, q = [Float](repeating: 0, count: 4 * n), op = [Float](repeating: 0, count: n)
+        var r = [Float](repeating: 0, count: max(1, n * restK * 3))
+        d.withUnsafeBytes { raw in
+            let b = raw.baseAddress!.advanced(by: o)
+            for i in 0..<n {
+                let row = b.advanced(by: 4 * nc * i)
+                func f(_ k: Int) -> Float { row.loadUnaligned(fromByteOffset: 4 * k, as: Float.self) }
+                for j in 0..<3 { m[3 * i + j] = f(ci[j]); c[3 * i + j] = f(ci[3 + j]); s3[3 * i + j] = f(ci[7 + j]) }
+                op[i] = f(ci[6]); for j in 0..<4 { q[4 * i + j] = f(ci[10 + j]) }
+                for ch in 0..<3 { for j in 0..<restK { r[(i * restK + j) * 3 + ch] = f(ri[ch * restK + j]) } }   // f_rest kanałami -> (współczynnik, kanał)
+            }
+        }
         self.n = n; self.deg = deg; self.restK = restK
-        var o = 12; let g = GPU.shared
-        func take(_ k: Int) -> [Float] { let a = d.withUnsafeBytes { b in (0..<(n * k)).map { b.loadUnaligned(fromByteOffset: o + 4 * $0, as: Float.self) } }; o += 4 * n * k; return a }
-        let m = take(3), l = take(2), q = take(4), op = take(1), c = take(3), r = restK > 0 ? take(restK * 3) : [0], lt = take(1)
-        var s3 = [Float](repeating: 0, count: 3 * n)
-        for i in 0..<n { s3[3 * i] = l[2 * i]; s3[3 * i + 1] = l[2 * i + 1]; s3[3 * i + 2] = lt[i] }
+        let g = GPU.shared
         means = g.buf(m); ls3 = g.buf(s3); quats = g.buf(q); opac = g.buf(op); dc = g.buf(c); rest = g.buf(r)
     }
 }

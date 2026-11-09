@@ -17,8 +17,13 @@ import Network
     private var alive = Set<String>()
     private var browser: NWBrowser? = nil
 
+    /// Szukanie już raz uruchomione (system zapytał o sieć lokalną) - od tego czasu startuje samo przy otwarciu aplikacji.
+    static var asked: Bool { UserDefaults.standard.bool(forKey: "peerAsked") }
+    @Published private(set) var searching = false
+
     func start() {
         guard browser == nil else { return }
+        UserDefaults.standard.set(true, forKey: "peerAsked"); searching = true
         let p = NWParameters(); p.includePeerToPeer = true
         let b = NWBrowser(for: .bonjour(type: PeerUploader.service, domain: nil), using: p)
         b.browseResultsChangedHandler = { [weak self] results, _ in

@@ -9,3 +9,5 @@ ios/legacy-*.tar.gz
 # środowiska Pythona do konwersji modeli (mac/convert/README.md)
 .venv-hf/
 .venv-da3/
+# paczki modeli do wysłania na serwer (mac/package_models.sh)
+mac/dist/

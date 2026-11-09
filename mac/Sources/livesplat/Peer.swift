@@ -4,37 +4,40 @@
 // {ok, photos, state, stage, lines} - ten sam kształt co status serwera Python (viewer/serve.py), więc aplikacja iPhone'a nie rozróżnia
 // celu. Nazwy specjalne: "status" (pytanie o stan, size 0) i "done" (koniec sesji). Pliki lądują w Places/<sesja>/capture/, po „done”
 // powstaje place.json z filmem (video.mov, back.mov albo pierwszy .mov/.mp4). Bez automatycznego startu przetwarzania: użytkownik
-// uruchamia miejsce w oknie (zasada: nic nie startuje samo).
+// uruchamia miejsce w oknie (zasada: nic nie startuje samo). W oknie nasłuch włącza i wyłącza kafelek „+”; po uruchomieniu zawsze wyłączony.
 import Foundation
 import Network
 
 @MainActor final class PeerReceiver: ObservableObject {
     static let service = "_memorooms._tcp"
-    @Published var on = false                                                 // nasłuch tylko na życzenie (przycisk w oknie): zgoda na sieć lokalną pyta dopiero wtedy
-    @Published var status = ""
-    @Published var receiving: String? = nil                                   // trwający odbiór (tekst postępu) albo nil
+    /// Trwający odbiór: sesja (przyszłe miejsce), plik i jego postęp (nil: mały plik, bez procentów).
+    struct Incoming: Equatable { var session: String; var file: String; var fraction: Double? }
+    @Published var on = false                                                 // nasłuch tylko na życzenie: zgoda na sieć lokalną pyta dopiero wtedy
+    @Published var ready = false                                              // usługa ogłoszona, iPhone może wysyłać
+    @Published var problem: String? = nil                                     // nasłuch nieudany (tekst dla użytkownika)
+    @Published var incoming: Incoming? = nil                                  // trwający odbiór albo nil
     var onSession: ((URL, Bool) -> Void)? = nil                               // po „done”: folder miejsca, czy jest w nim film
     private var listener: NWListener? = nil
     private var sessions = [ObjectIdentifier: PeerSession]()                  // żywe połączenia
     private let q = DispatchQueue(label: "peer-receive")
 
-    func stop() { listener?.cancel(); listener = nil; on = false; receiving = nil; status = "" }
+    func stop() { listener?.cancel(); listener = nil; on = false; ready = false; incoming = nil; problem = nil }
 
     func start() {
         guard listener == nil else { return }
-        on = true; status = "Starting…"
+        on = true; problem = nil
         let name = Host.current().localizedName ?? "Mac"
         let p = NWParameters.tcp; p.includePeerToPeer = true
-        guard let l = try? NWListener(using: p) else { status = "Could not open a connection for your iPhone."; return }
+        guard let l = try? NWListener(using: p) else { problem = "Could not open a connection for your iPhone."; return }
         l.service = NWListener.Service(name: name, type: Self.service)
         l.stateUpdateHandler = { [weak self] st in
             Task { @MainActor in
                 switch st {
                 case .ready:
-                    self?.status = "Your iPhone can send recordings straight here (this Mac shows up as “\(name)”)."
+                    self?.ready = true; self?.problem = nil
                     print("peer: nasłuch \(Self.service) „\(name)”, port \(l.port?.rawValue ?? 0)")   // okno: do logu; `livesplat receive`: na ekran
-                case .failed(let e): self?.status = "Your iPhone cannot reach this Mac: \(e.localizedDescription)"
-                case .cancelled: self?.status = "Not receiving from iPhone."
+                case .failed(let e): self?.ready = false; self?.problem = "Your iPhone cannot reach this Mac: \(e.localizedDescription)"
+                case .cancelled: self?.ready = false
                 default: break
                 }
             }
@@ -42,13 +45,13 @@ import Network
         l.newConnectionHandler = { [weak self] c in
             guard let self else { c.cancel(); return }
             let s = PeerSession(c, base: Brand.places, queue: self.q, mac: name)
-            s.progress = { [weak self] t in Task { @MainActor in self?.receiving = t } }
-            s.finished = { [weak self] dir, video in Task { @MainActor in self?.receiving = nil; self?.onSession?(dir, video) } }
+            s.progress = { [weak self] i in Task { @MainActor in self?.incoming = i } }
+            s.finished = { [weak self] dir, video in Task { @MainActor in self?.incoming = nil; self?.onSession?(dir, video) } }
             s.closed = { [weak self, weak s] in            // także samo sprawdzenie zasięgu z iPhone'a (połączenie bez wiadomości)
                 Task { @MainActor in
                     guard let self else { return }
                     if let s { self.sessions.removeValue(forKey: ObjectIdentifier(s)) }
-                    if self.sessions.isEmpty { self.receiving = nil }        // inny trwający odbiór zostaje na ekranie
+                    if self.sessions.isEmpty { self.incoming = nil }        // inny trwający odbiór zostaje na ekranie
                 }
             }
             Task { @MainActor in self.sessions[ObjectIdentifier(s)] = s }
@@ -65,7 +68,7 @@ final class PeerSession: @unchecked Sendable {
     static let chunk = 1 << 20
     private let c: NWConnection, base: URL, q: DispatchQueue, mac: String
     private var dir: URL? = nil, session = "", files = 0
-    var progress: (String?) -> Void = { _ in }
+    var progress: (PeerReceiver.Incoming?) -> Void = { _ in }
     var finished: (URL, Bool) -> Void = { _, _ in }
     var closed: () -> Void = {}
 
@@ -121,7 +124,7 @@ final class PeerSession: @unchecked Sendable {
             let f = dir.appendingPathComponent(name)
             FileManager.default.createFile(atPath: f.path, contents: nil)
             guard let fh = try? FileHandle(forWritingTo: f) else { drop("nie mogę zapisać \(f.path)"); return }
-            progress("Receiving “\(session)” from your iPhone: \(name)…")
+            progress(.init(session: session, file: name, fraction: h.size > 4 * Self.chunk ? 0 : nil))
             readPayload(fh, name: name, total: h.size, left: h.size)
         }
     }
@@ -130,7 +133,7 @@ final class PeerSession: @unchecked Sendable {
         if left == 0 { try? fh.close(); files += 1; reply(state: "receiving", stage: "Receiving on \(mac)…"); readMessage(); return }
         c.receive(minimumIncompleteLength: 1, maximumLength: min(left, Self.chunk)) { [self] d, _, _, e in
             guard let d, !d.isEmpty, (try? fh.write(contentsOf: d)) != nil else { try? fh.close(); drop("\(name): urwane po \(total - left) z \(total) B \(e.map { "(\($0))" } ?? "")"); return }
-            if total > 4 * Self.chunk { progress("Receiving “\(session)” from your iPhone: \(name), \(100 * (total - left + d.count) / total) %") }
+            if total > 4 * Self.chunk { progress(.init(session: session, file: name, fraction: Double(total - left + d.count) / Double(total))) }
             readPayload(fh, name: name, total: total, left: left - d.count)
         }
     }

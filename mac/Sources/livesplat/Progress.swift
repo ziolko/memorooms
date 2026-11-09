@@ -17,7 +17,13 @@ enum Paths {
         let cwd = FileManager.default.currentDirectoryPath + "/" + rel
         return FileManager.default.fileExists(atPath: cwd) ? cwd : root + "/" + rel
     }
-    static var models: String { find("LIVESPLAT_MODELS", "mac/models") }
+    /// Modele: LIVESPLAT_MODELS, katalog projektu (wersja deweloperska, jeśli istnieje), inaczej ~/Library/Application Support/Memorooms/Models
+    /// (pobierane przy pierwszym przebiegu, ModelStore.swift).
+    static var models: String {
+        let p = find("LIVESPLAT_MODELS", "mac/models")
+        if ProcessInfo.processInfo.environment["LIVESPLAT_MODELS"] != nil || FileManager.default.fileExists(atPath: p) { return p }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Memorooms/Models").path
+    }
     /// Źródło kernela (project, raster, util): wbudowane w program; LIVESPLAT_KERNELS=<katalog> - z plików (próby bez przebudowy).
     static func kernel(_ name: String) throws -> String {
         if let d = ProcessInfo.processInfo.environment["LIVESPLAT_KERNELS"] { return try String(contentsOfFile: "\(d)/\(name).metal", encoding: .utf8) }

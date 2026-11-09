@@ -6,11 +6,11 @@
 // 3. Jedna powierzchnia: normalna kostki z sąsiadów (PCA), punkt przesunięty wzdłuż niej o ważoną medianę przesunięć sąsiadów w walcu
 //    (promień SURF_R, ±SURF_A), znów kostki VOX; SURF_IT razy (paczki po 400 tys. punktów kolejno, jak w Pythonie).
 // 5. Kolor: najbliższa klatka, potem średnia odporna ze wszystkich klatek, które widzą punkt (2 przejścia, drugie bez obserwacji > 12 %
-//    jasności od średniej). 6. Gaussiany kuliste, sigma = 0.7·średnia odległość do 4 sąsiadów (0,2-3 VOX), krycie INIT_OP -> init/surf.lsp.
+//    jasności od średniej). 6. Gaussiany kuliste, sigma = 0.7·średnia odległość do 4 sąsiadów (0,2-3 VOX), krycie INIT_OP.
 // 7. Dosiew (SEED_IT przejść, bez pikseli ramp krawędzi - ramps): piksele z kryciem < 0.5 w widokach z nagrania (głębia klatki, punkt
 //    potwierdzony inną klatką - confirm)
 //    i w widokach wirtualnych (kamery co VSTEP-ta obrócone o 90/180/270° i ±PITCH°): pierwszy punkt promienia potwierdzony głębią
-//    >= CONF z NCAND najbliższych klatek. 8. Wycinanie po dosiewie (carveAll) -> init/seed.lsp.
+//    >= CONF z NCAND najbliższych klatek. 8. Wycinanie po dosiewie (carveAll) -> splat/init.ply (trening usuwa go przed zapisem wyniku).
 // Rachunki projekcji na GPU (Metal), sąsiedzi w siatce kubełków (Grid.swift zamiast cKDTree).
 import Foundation
 import ImageIO
@@ -302,6 +302,7 @@ enum Init {
         return [x[0], y[0], z[0], C[0], x[1], y[1], z[1], C[1], x[2], y[2], z[2], C[2], 0, 0, 0, 1]
     }
 
+    /// Splat startowy -> <D>/splat/init.ply (trening startuje od niego i usuwa go przed zapisem wyniku).
     static func run(D: String) throws {
         let Se = "\(D)/session", t0 = Date()
         let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(Se)/index.json")))
@@ -312,14 +313,13 @@ enum Init {
         print(String(format: "kostka: %.1f px przy medianie głębi %.2f m (fx %.0f) = %.1f mm", VOX_PX, DMED, F.fx, VOX * 1000))
         var tex = [Int: Image8](), masks = [Int: [UInt8]]()
         for k in Z0.keys { tex[k] = try Image8.read("\(Se)/tex/\(F.names[k]).jpg"); masks[k] = try Image8.read("\(Se)/masks/\(F.names[k]).png", channels: 1).px }
-        var model = try surface(Se, F, Z0, SRC0, Z, tex: tex, masks: masks)
-        try FileManager.default.createDirectory(atPath: "\(Se)/init", withIntermediateDirectories: true)
-        try model.save(lsp: "\(Se)/init/surf.lsp"); Progress.report(0.5)
+        var model = try surface(Se, F, Z0, SRC0, Z, tex: tex, masks: masks); Progress.report(0.5)
         print(String(format: "punkty startowe: %d (siatka %.1f mm); %.0f s", model.n, VOX * 1000, Date().timeIntervalSince(t0)))
         model = try seed(Se, F, Z0, tex, masks, model)
         model = try carveAll(F, Z0, model)
-        try model.save(lsp: "\(Se)/init/seed.lsp")
-        print(String(format: "GOTOWE: %d punktów -> %@/init/seed.lsp; %.0f s", model.n, Se, Date().timeIntervalSince(t0)))
+        try FileManager.default.createDirectory(atPath: "\(D)/splat", withIntermediateDirectories: true)
+        try model.save(ply: "\(D)/splat/init.ply")
+        print(String(format: "GOTOWE: splat startowy %d punktów -> %@/splat/init.ply; %.0f s", model.n, D, Date().timeIntervalSince(t0)))
     }
 
     /// 8. Wycinanie po dosiewie (5.11): głosują klatki co CARVE_STEP-tą dobrą klatkę (głębia da3c): „przeciw”, gdy punkt leży przed widzianą

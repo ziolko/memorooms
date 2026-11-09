@@ -1,10 +1,10 @@
-// Krok 11 (stage3/steps/s11_train.py): trening splata (przepis rsP3) na GPU. Start z <D>/session/init/seed.lsp, STEPS kroków w 1280×960,
+// Krok 11 (stage3/steps/s11_train.py): trening splata (przepis rsP3) na GPU. Start ze splatu startowego <D>/splat/init.ply (krok init; usuwany przed zapisem wyniku), STEPS kroków w 1280×960,
 // jedna klatka na krok (permutacje SplitMix64 jak w Pythonie). Strata: zdjęcie 0.8·L1 + 0.2·(1 - SSIM) poza maską, kotwica XYZ do głębi
 // prior, zakres głębi piksela, wolna przestrzeń (FREE), igły - z gradientami policzonymi ręcznie w kernelach (te same co autograd torch). Przejście wsteczne:
 // raster bwd4 -> krycie (sigmoida), cechy (kolor do projekcji, położenie wprost do średnich), projekcja pbwd. Adam (eps 1e-15), lr położeń
 // malejące wykładniczo, normowanie kwaternionów, grubość w [1e-4, najdłuższa oś]. Dogęszczanie na CPU (pamięć współdzielona):
 // klony małych / podział dużych o średnim gradiencie > GRAD_THR, usuwanie przezroczystych i za dużych; szum SplitMix64 jak w Pythonie.
-// Zapis <D>/splat/splat_<krok>.ply i state (model) .lsp. Winietowanie obiektywu G(r) = 1 + a r² + b r⁴ (2 parametry wspólne dla nagrania, Adam na
+// Zapis <D>/splat/splat.ply (kroki z liczby klatek) albo splat_<krok>.ply (kroki podane). Winietowanie obiektywu G(r) = 1 + a r² + b r⁴ (2 parametry wspólne dla nagrania, Adam na
 // CPU) i mapa jasności klatki GX×GY (dopasowanie bez gradientu, jak w Pythonie) mnożą render przed stratą - model trzyma kolory bez winiety
 // i bez ekspozycji klatek; a, b w <out>/train.json, mapy w gainmap.f32. Płaskość (PLANE_*) wyrównuje gładkie powierzchnie, gdzie prior DA3 faluje.
 import Foundation
@@ -20,7 +20,11 @@ final class Trainer {
     /// Wolna przestrzeń (6.11): najbliższy gaussian piksela nie bliżej niż FREE × głębia da3c - floatery tam, gdzie kotwica XYZ ma wagę 0
     /// (np. tło przez drzwi, ultrawide 8y: brązowa plama 1,5 m przed kamerą na tle podłogi 6 m dalej).
     static let FREE: Float = 0.5
-    static let DENSIFY_FROM = 500, DENSIFY_EVERY = 200, DENSIFY_UNTIL = 20000, DENSIFY_MAX_FRAC = 0.03
+    /// Liczba kroków (bez podanej): 12 przejść przez każdą klatkę treningową, 4000..20000 (66 klatek -> 4000, 727 -> 8724, 1700 -> 20000).
+    static let PASSES = 12, MIN_STEPS = 4000, MAX_STEPS = 20000
+    static func steps(frames n: Int) -> Int { min(MAX_STEPS, max(MIN_STEPS, PASSES * n)) }
+    static let DENSIFY_FROM = 500, DENSIFY_EVERY = 200, DENSIFY_MAX_FRAC = 0.03
+    static let DENSIFY_UNTIL_FRAC = 0.6                                         // dogęszczanie do 60 % kroków (9.11; wcześniej do 20000 = do końca), reszta: dopracowanie
     static let GRAD_THR: Float = 2e-4, PRUNE_OPAC: Float = 0.005, MAX_SIZE: Float = 0.1, MAX_GAUSS = 6_000_000
     static let LOG_THIN: Float = log(1e-4)
     /// Płaskość (6.11): drugie różnice położeń P = F/A wzdłuż x i y w skalach PLANE_S px (przy 1280), kara PLANE_W·wsm·max(|e|/D - TOL, 0),
@@ -423,6 +427,7 @@ final class Trainer {
         let b = gpu.zeros(max(bytes, 4)); pool[name] = b; return b
     }
 
+    let seedPath: String
     init(D: String) throws {
         S = "\(D)/session"
         let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(S)/index.json")))
@@ -432,7 +437,7 @@ final class Trainer {
             Trainer.W = min(1280, w); Trainer.H = Trainer.W * 3 / 4
         }
         K = idx.K.map { Float($0 * Double(Trainer.W) / Double(idx.tex[0])) }
-        model = try Gaussians(lsp: "\(S)/init/seed.lsp")
+        seedPath = "\(D)/splat/init.ply"; model = try Gaussians(ply: seedPath)   // splat startowy z kroku init
         try gpu.load(Trainer.src); try gpu.load(Trainer.densSrc); try Render.kernels()
         // projekcja wstecz z gradientami zwartymi (wiersz i = i-ty widoczny zamiast g): łatka kernela pbwd z Kernels/project.metal
         var ps = try Paths.kernel("project")
@@ -582,7 +587,8 @@ final class Trainer {
         return (a[2] / max(nM, 1) / 3, a[3] / Float(3 * nm), a[11] * pw)
     }
 
-    func run(steps: Int, out: String) throws {
+    /// Trening; wynik <out>/<name>.ply (name nil: splat_<kroki>).
+    func run(steps: Int, out: String, name: String? = nil) throws {
         let t0 = Date()
         if model.deg < Trainer.SH_DEG {                                         // SH stopnia 3 (nowe współczynniki 0)
             let kr = (Trainer.SH_DEG + 1) * (Trainer.SH_DEG + 1) - 1, old = model.restK, nb = gpu.zeros(4 * model.n * kr * 3)
@@ -598,7 +604,7 @@ final class Trainer {
         var dist = [Double](repeating: 0, count: n0)
         for i in 0..<n0 { var s2 = 0.0; for c in 0..<3 { let d = Double(mh[3 * i + c]) - mu[c]; s2 += d * d }; dist[i] = s2.squareRoot() }
         let ext = Float(median(dist) * 2)
-        print("start: \(model.n) gaussianów z \(S)/init/seed.lsp")
+        print("start: \(model.n) gaussianów (splat startowy)")
         ensureAdam()
         var densT = 0.0, densN = 0
         var rng = SplitMix(0), srng = SplitMix(1), order = [Int](), schedule = [Int]()     // kolejność klatek z góry (strumień zdjęć czyta ją w tle)
@@ -611,7 +617,7 @@ final class Trainer {
         for it in 1...steps {
             let k = schedule[it - 1]
             let (l1, ss, pl) = try autoreleasepool { try step(k, it, steps, ext) }; l1s += l1; sss += ss; pls += pl
-            if Trainer.DENSIFY_FROM <= it && it <= Trainer.DENSIFY_UNTIL && it % Trainer.DENSIFY_EVERY == 0 {
+            if Trainer.DENSIFY_FROM <= it && Double(it) <= Trainer.DENSIFY_UNTIL_FRAC * Double(steps) && it % Trainer.DENSIFY_EVERY == 0 {
                 let td = Date()
                 let (pr, cl, sp) = autoreleasepool { densifyGPU(ext, &srng) }             // stare bufory zwalniane od razu (inaczej wyciek GB co 200 kroków)
                 densT += Date().timeIntervalSince(td); densN += 1
@@ -629,8 +635,9 @@ final class Trainer {
             }
         }
         try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
-        try model.save(lsp: "\(out)/splat_\(String(format: "%05d", steps)).lsp")
-        try model.save(ply: "\(out)/splat_\(String(format: "%05d", steps)).ply")
+        let file = name ?? "splat_\(String(format: "%05d", steps))"
+        if name != nil { try? FileManager.default.removeItem(atPath: seedPath) }   // przebieg (wynik splat.ply): splat startowy niepotrzebny - miejsce na dysku
+        try model.save(ply: "\(out)/\(file).ply")
         try "{\"vignette\": [\(vig[0]), \(vig[1])], \"gainmap\": [\(Trainer.GX), \(Trainer.GY), \(Trainer.GC)]}\n".write(toFile: "\(out)/train.json", atomically: true, encoding: .utf8)
         try gmap.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(out)/gainmap.f32")) }   // klatka × GY·GX × kanał log mnożnika (diagnostyka)
         print(String(format: "dogęszczanie: %d razy, średnio %.3f s; winietowanie a %.4f b %.4f (róg kadru %.3f)", densN, densT / Double(max(densN, 1)), vig[0], vig[1], 1 + vig[0] + vig[1]))

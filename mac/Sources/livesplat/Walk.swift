@@ -1,14 +1,15 @@
 // Tryb chodzenia w podglądzie (7.11): siatka zajętości z gaussianów splata (komórki VOX m; komórka zajęta, gdy suma krycia gaussianów
 // o środku w niej >= OCC - pojedyncze „floatery” nie liczą się jako przeszkoda), kamera na wysokości oczu nad podłożem, chodzenie po
-// przeszkodach (stopień do STEP w górę, zejście do FALL), ściany nie do przejścia: walec ciała o promieniu R od kolan (KNEE) do czubka
-// głowy (HEIGHT) musi mieć mniej niż BLOCK zajętych komórek; zablokowany krok próbuje ślizgu wzdłuż jednej osi. Świat sesji: y w górę,
+// przeszkodach (stopień do STEP w górę, zejście do FALL), blokuje tylko przeszkoda na wysokości oczu (9.11: meble poniżej się przechodzi):
+// walec głowy o promieniu R od HEAD do czubka głowy (HEIGHT) musi mieć mniej niż BLOCK zajętych komórek; zablokowany krok próbuje ślizgu
+// wzdłuż jednej osi. Stopień STEP niski (schody tak, krzesła i kanapy nie), żeby przejście przez meble nie podnosiło kamery. Świat sesji: y w górę,
 // metry - ale skala metryczna z heurystyki bywa 0,4-1,5× za duża/mała, więc wymiary ciała są w jednostkach wysokości nagrania
 // (calibrate: mediana wysokości kamery nad podłogą = oczy na EYE), nie w sztywnych metrach.
 import Foundation
 
 final class Walker {
     static let VOX = 0.05, OCC: Float = 1.0, MAXS = 0.5                        // komórka, próg zajętości, największy brany gaussian (m)
-    static let EYE = 1.6, HEIGHT = 1.75, KNEE = 0.35, STEP = 0.6, FALL = 3.0, R = 0.3, FOOT = 0.15, BLOCK = 6   // wymiary przy oczach na 1,6 m
+    static let EYE = 1.6, HEIGHT = 1.75, HEAD = 1.3, KNEE = 0.35, STEP = 0.25, FALL = 3.0, R = 0.3, FOOT = 0.15, BLOCK = 6   // wymiary przy oczach na 1,6 m
     let vox: Double, o: [Double], nx: Int, ny: Int, nz: Int
     let occ: [Bool]
     let floor: Double                                                            // globalna podłoga: 5. percentyl y zajętych komórek
@@ -17,6 +18,7 @@ final class Walker {
     var eye: Double { Walker.EYE * unit }
     var height: Double { Walker.HEIGHT * unit }
     var knee: Double { Walker.KNEE * unit }
+    var head: Double { Walker.HEAD * unit }
     var step: Double { Walker.STEP * unit }
     var fall: Double { Walker.FALL * unit }
     var r: Double { Walker.R * unit }
@@ -74,20 +76,34 @@ final class Walker {
         }
         return nil
     }
-    /// Podłoże pod (x, z) przy stopach feet: w zasięgu stopnia w górę i zejścia w dół.
-    func ground(x: Double, z: Double, feet: Double) -> Double? { support(x: x, z: z, yLo: feet - fall, yHi: feet + step) }
+    /// Podłoże pod (x, z) przy stopach feet w chodzeniu: w zasięgu stopnia w górę (STEP) i w dół (FALL), pełna powierzchnia pod stopą
+    /// i wolne miejsce nad nią (do kolan) - wnętrze ściany czy szafy i rozproszone gaussiany nie są podłożem, więc przejście przez nie
+    /// nie wspina kamery w górę (9.11).
+    func ground(x: Double, z: Double, feet: Double) -> Double? {
+        let cx = ix(x, 0), cz = ix(z, 2), rf = Int((foot / vox).rounded(.up)), clear = max(1, Int((knee / vox).rounded()))
+        let yTop = min(ix(feet + step, 1), ny - 1), yBot = max(0, ix(feet - fall, 1))   // w dół do FALL: po zejściu z łóżka z powrotem na podłogę
+        guard yTop >= yBot else { return nil }
+        var disk = [(Int, Int)]()
+        for dz in -rf...rf { for dx in -rf...rf where dx * dx + dz * dz <= rf * rf { disk.append((dx, dz)) } }
+        for y in stride(from: yTop, through: yBot, by: -1) {                      // pełna powierzchnia (połowa stopy w warstwie y lub tuż pod),
+            let n = disk.filter { at(cx + $0.0, y, cz + $0.1) || at(cx + $0.0, y - 1, cz + $0.1) }.count   // nie pojedyncze „floatery”
+            guard 2 * n >= disk.count else { continue }
+            if (1...clear).filter({ at(cx, y + $0, cz) }).count <= 1 { return o[1] + (Double(y) + 1) * vox }
+        }
+        return nil
+    }
 
-    /// Zajęte komórki w walcu ciała (promień R, od feet + KNEE do feet + HEIGHT); liczenie kończy się przy BLOCK.
+    /// Zajęte komórki w walcu głowy (promień R, od feet + HEAD do feet + HEIGHT); liczenie kończy się przy BLOCK.
     func body(x: Double, z: Double, feet: Double) -> Int {
         let cx = ix(x, 0), cz = ix(z, 2), rb = Int((r / vox).rounded(.up))
-        let y0 = max(0, ix(feet + knee, 1)), y1 = min(ny - 1, ix(feet + height, 1))
+        let y0 = max(0, ix(feet + head, 1)), y1 = min(ny - 1, ix(feet + height, 1))
         var n = 0
         guard y1 >= y0 else { return 0 }
         for y in y0...y1 { for dz in -rb...rb { for dx in -rb...rb where dx * dx + dz * dz <= rb * rb && at(cx + dx, y, cz + dz) { n += 1; if n >= Walker.BLOCK { return n } } } }
         return n
     }
 
-    /// Krok do (x, z) ze stopami na feet: nowe stopy (podłoże, albo bez zmiany nad dziurą), nil gdy ciało wchodzi w przeszkodę.
+    /// Krok do (x, z) ze stopami na feet: nowe stopy (podłoże, albo bez zmiany nad dziurą), nil gdy głowa wchodzi w przeszkodę.
     func tryStep(x: Double, z: Double, feet: Double) -> Double? {
         let f = ground(x: x, z: z, feet: feet) ?? feet
         return body(x: x, z: z, feet: f) < Walker.BLOCK ? f : nil

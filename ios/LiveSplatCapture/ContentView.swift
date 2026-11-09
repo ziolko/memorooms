@@ -11,8 +11,10 @@ struct ContentView: View {
     @StateObject private var rec = RoomRecorder()
     @StateObject private var finder = MacFinder()
     @AppStorage("mac") private var chosen = ""
+    @AppStorage("welcomed") private var welcomed = false                     // ekran powitalny przeszedł (połączenie albo „Not now”)
     @State private var tips = false
     @State private var picking = false
+    @State private var confirmCancel = false                       // „Cancel” w trakcie nagrywania: potwierdzenie (nagranie przepada)
 
     /// Cel wysyłki: wybrany komputer (tylko on, także gdy go chwilowo nie widać); bez wyboru - pierwszy znaleziony.
     private var mac: MacFinder.Mac? { chosen.isEmpty ? finder.macs.first : finder.macs.first { $0.name == chosen } }
@@ -20,6 +22,7 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             switch rec.phase {
+            case .idle where !welcomed: WelcomeView(finder: finder, chosen: $chosen, done: $welcomed)
             case .idle: startScreen
             case .preparing, .recording: recordingScreen
             case .waitingForMac, .sending, .sent, .failed: sendScreen
@@ -27,7 +30,8 @@ struct ContentView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            rec.finder = finder; finder.start()
+            rec.finder = finder
+            if MacFinder.asked { finder.start() }                                  // zgoda na sieć lokalną: dopiero po „Connect” albo przy wysyłce
         }
         .onChange(of: chosen) { rec.preferredMac = chosen }
         .sheet(isPresented: $tips) { TipsSheet() }
@@ -67,10 +71,11 @@ struct ContentView: View {
 
     /// Komputer docelowy; stuknięcie otwiera listę komputerów w pobliżu (zmiana przed nagraniem).
     @ViewBuilder private var macRow: some View {
-        Button { picking = true } label: {
+        Button { finder.start(); picking = true } label: {
             VStack(spacing: 6) {
                 HStack(spacing: 8) {
-                    if let mac { Image(systemName: "laptopcomputer"); Text("Sends to \(mac.name)") }
+                    if !finder.searching { Image(systemName: "laptopcomputer"); Text("Connect to your Mac") }
+                    else if let mac { Image(systemName: "laptopcomputer"); Text("Sends to \(mac.name)") }
                     else if !chosen.isEmpty { ProgressView(); Text("Waiting for \(chosen)…") }
                     else { ProgressView(); Text("Looking for your Mac…") }
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -105,7 +110,11 @@ struct ContentView: View {
                         .padding(12).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
                 HStack(spacing: 16) {
-                    Button("Cancel") { rec.cancel() }.buttonStyle(.bordered)
+                    Button("Cancel") { if rec.phase == .recording { confirmCancel = true } else { rec.cancel() } }.buttonStyle(.bordered)
+                        .confirmationDialog("Discard this recording?", isPresented: $confirmCancel, titleVisibility: .visible) {
+                            Button("Discard Recording", role: .destructive) { rec.cancel() }
+                            Button("Keep Recording", role: .cancel) {}
+                        } message: { Text("What you've filmed so far will be deleted.") }
                     Button { rec.stop() } label: {
                         Label("Finish", systemImage: "stop.fill").font(.title3.bold()).frame(maxWidth: .infinity).padding(.vertical, 8)
                     }
@@ -147,6 +156,73 @@ struct ContentView: View {
             Spacer()
         }
         .padding(28)
+    }
+}
+
+/// Pierwsze uruchomienie: co jest potrzebne i połączenie z Makiem. Prośba systemu o dostęp do sieci lokalnej pojawia się dopiero po
+/// „Connect to my Mac” (szukanie Maca); „Not now” - od razu do nagrywania (prośba przy pierwszej wysyłce).
+struct WelcomeView: View {
+    @ObservedObject var finder: MacFinder
+    @Binding var chosen: String
+    @Binding var done: Bool
+    var body: some View {
+        VStack(spacing: 26) {
+            Spacer()
+            Image("Logo").resizable().frame(width: 104, height: 104)
+                .clipShape(RoundedRectangle(cornerRadius: 23, style: .continuous)).shadow(color: .black.opacity(0.25), radius: 12, y: 6)
+            VStack(spacing: 10) {
+                Text("Welcome to Memorooms").font(.largeTitle.bold()).multilineTextAlignment(.center)
+                Text("Record the rooms you love with this iPhone. Your Mac turns them into places you can walk through again.")
+                    .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            if !finder.searching {
+                VStack(alignment: .leading, spacing: 14) {
+                    step(1, "Open Memorooms on your Mac.")
+                    step(2, "Click “Receive from iPhone” there.")
+                    step(3, "Connect below. Your iPhone will ask to find devices nearby – allow it.")
+                }
+                .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                Button { finder.start() } label: {
+                    Label("Connect to my Mac", systemImage: "laptopcomputer").font(.title3.bold()).frame(maxWidth: .infinity).padding(.vertical, 10)
+                }
+                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+            } else if finder.macs.isEmpty {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("Looking for your Mac…").font(.headline)
+                    Text("Make sure Memorooms is open on the Mac and “Receive from iPhone” is clicked. Wi‑Fi and Bluetooth must be on.")
+                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+                .padding(16).frame(maxWidth: .infinity)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(finder.macs) { m in
+                        Button { chosen = m.name; done = true } label: {
+                            HStack {
+                                Image(systemName: "laptopcomputer").foregroundStyle(.tint)
+                                Text(m.name).foregroundStyle(.primary)
+                                Spacer()
+                                Text("Connect").bold()
+                            }
+                            .padding(.horizontal, 16).padding(.vertical, 14)
+                        }
+                        if m != finder.macs.last { Divider().padding(.leading, 16) }
+                    }
+                }
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+            }
+            Button("Not now – I'll record first") { done = true }.font(.callout)
+            Spacer()
+        }
+        .padding(28)
+    }
+    private func step(_ n: Int, _ t: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text("\(n)").font(.callout.bold()).frame(width: 26, height: 26).background(Circle().fill(Color.accentColor.opacity(0.25)))
+            Text(t)
+        }
     }
 }
 

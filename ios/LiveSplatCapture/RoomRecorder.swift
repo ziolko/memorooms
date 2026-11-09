@@ -171,6 +171,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     /// Wysyłka (także ponowna po błędzie): czeka na Maca z Memorooms, potem opis, głębia, film, koniec. Pliki znikają po sukcesie.
     func send() async {
         guard let dir, let info else { return }
+        await MainActor.run { self.finder?.start() }                         // „Not now” na powitaniu: szukanie (i prośba o sieć) dopiero teraz
         var mac: MacFinder.Mac? = nil
         while mac == nil {
             mac = await MainActor.run { () -> MacFinder.Mac? in
@@ -225,7 +226,17 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         guard let cam = Self.ultraWide ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
             throw NSError(domain: "Memorooms", code: 1, userInfo: [NSLocalizedDescriptionKey: "no back camera"])
         }
-        if let old = session { if old.isRunning { old.stopRunning() }; session = nil }
+        if let old = session {
+            // wyjścia (videoOut, depthOut) są wspólne dla kolejnych nagrań: przypięte do starej sesji nie dają się dodać do nowej
+            // (canAddOutput false) - drugie nagranie bez klatek, zegar stał na 0:00 (9.11). Stara sesja rozbierana do końca.
+            if old.isRunning { old.stopRunning() }
+            old.beginConfiguration()
+            for c in old.connections { old.removeConnection(c) }
+            for i in old.inputs { old.removeInput(i) }
+            for o in old.outputs { old.removeOutput(o) }
+            old.commitConfiguration()
+            session = nil
+        }
         let useLidar = Self.lidarWithUltraWide
         let s: AVCaptureSession = useLidar ? AVCaptureMultiCamSession() : AVCaptureSession()
         s.automaticallyConfiguresCaptureDeviceForWideColor = false                       // przestrzeń barw ustawiamy sami (niżej)
@@ -258,12 +269,14 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         videoOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]   // pełny zakres 0-255
         videoOut.alwaysDiscardsLateVideoFrames = false
         videoOut.setSampleBufferDelegate(self, queue: videoQ)
-        if s.canAddOutput(videoOut) { s.addOutputWithNoConnections(videoOut) }
+        guard s.canAddOutput(videoOut) else { throw NSError(domain: "Memorooms", code: 4, userInfo: [NSLocalizedDescriptionKey: "video output busy"]) }
+        s.addOutputWithNoConnections(videoOut)
         guard let vp = ci.ports(for: .video, sourceDeviceType: cam.deviceType, sourceDevicePosition: .back).first else { throw NSError(domain: "Memorooms", code: 3) }
         let vc = AVCaptureConnection(inputPorts: [vp], output: videoOut)
         if vc.isCameraIntrinsicMatrixDeliverySupported { vc.isCameraIntrinsicMatrixDeliveryEnabled = true }
         if vc.isVideoStabilizationSupported { vc.preferredVideoStabilizationMode = .off }    // stabilizacja przesuwa kadr: złe intrinsics
-        if s.canAddConnection(vc) { s.addConnection(vc) }
+        guard s.canAddConnection(vc) else { throw NSError(domain: "Memorooms", code: 5, userInfo: [NSLocalizedDescriptionKey: "video connection refused"]) }
+        s.addConnection(vc)
         preview.setSessionWithNoConnection(s); preview.videoGravity = .resizeAspectFill
         let pc = AVCaptureConnection(inputPort: vp, videoPreviewLayer: preview)
         if pc.isVideoRotationAngleSupported(90) { pc.videoRotationAngle = 90 }               // podgląd pionowo (aplikacja tylko pionowo)
