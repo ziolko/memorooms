@@ -14,6 +14,7 @@ struct ContentView: View {
     @AppStorage("welcomed") private var welcomed = false                     // ekran powitalny przeszedł (połączenie albo „Not now”)
     @State private var tips = false
     @State private var picking = false
+    @Environment(\.scenePhase) private var phase
     @State private var confirmCancel = false                       // „Cancel” w trakcie nagrywania: potwierdzenie (nagranie przepada)
 
     /// Cel wysyłki: wybrany komputer (tylko on, także gdy go chwilowo nie widać); bez wyboru - pierwszy znaleziony.
@@ -34,6 +35,7 @@ struct ContentView: View {
             if MacFinder.asked { finder.start() }                                  // zgoda na sieć lokalną: dopiero po „Connect” albo przy wysyłce
         }
         .onChange(of: chosen) { rec.preferredMac = chosen }
+        .onChange(of: phase) { if phase == .active { finder.refresh() } }       // po powrocie z tła: stan Maca od nowa
         .sheet(isPresented: $tips) { TipsSheet() }
         .sheet(isPresented: $picking) { MacPicker(finder: finder, chosen: $chosen) }
     }
@@ -172,7 +174,7 @@ struct WelcomeView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 23, style: .continuous)).shadow(color: .black.opacity(0.25), radius: 12, y: 6)
             VStack(spacing: 10) {
                 Text("Welcome to Memorooms").font(.largeTitle.bold()).multilineTextAlignment(.center)
-                Text("Record the rooms you love with this iPhone. Your Mac turns them into places you can walk through again.")
+                Text("Record the rooms you love with this iPhone. Your Mac turns them into memories you can walk through again.")
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             if !finder.searching {

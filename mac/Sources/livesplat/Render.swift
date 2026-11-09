@@ -51,11 +51,11 @@ final class Gaussians {
     }
 
     /// Zapis .ply jak 3DGS (podgląd, Brush): x y z, f_dc, f_rest (kanałami), opacity, scale_0..2, rot_0..3.
-    func save(ply path: String) throws {
+    func save(ply path: String, comments: [String] = []) throws {
         let m = meansHost(), s3 = ls3.floats(3 * n), q = quats.floats(4 * n), o = opacHost(), c = dc.floats(3 * n), r = restK > 0 ? rest.floats(n * restK * 3) : []
         var names = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2"] + (0..<(3 * restK)).map { "f_rest_\($0)" } + ["opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
         if restK == 0 { names = names.filter { !$0.hasPrefix("f_rest") } }
-        var d = Data(("ply\nformat binary_little_endian 1.0\nelement vertex \(n)\n" + names.map { "property float \($0)\n" }.joined() + "end_header\n").utf8)
+        var d = Data(("ply\nformat binary_little_endian 1.0\n" + comments.map { "comment \($0)\n" }.joined() + "element vertex \(n)\n" + names.map { "property float \($0)\n" }.joined() + "end_header\n").utf8)
         let nc = names.count; var row = [Float](repeating: 0, count: nc * n)
         for i in 0..<n {
             var k = i * nc

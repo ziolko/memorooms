@@ -26,6 +26,8 @@ enum Brand {
         return new.appendingPathComponent("Places")
     }()
     static var legacy: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("LiveSplat") }
+    /// Stan podglądu wspomnień bez folderu roboczego na tym Macu (plik od kogoś innego; ustawienia, miniatura): Application Support/Memorooms/Imported/<plik>.
+    static var imported: URL { places.deletingLastPathComponent().appendingPathComponent("Imported") }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -74,18 +76,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // MARK: - miejsca
 
-/// Zapisane miejsce: folder z wynikami przebiegu.
+/// Wspomnienie: gotowy splat w bibliotece (file, ~/Memorooms; nazwa pliku = nazwa) i folder roboczy dir (nagranie, przebieg,
+/// miniatura, ustawienia podglądu: Places/<folder>; splat spoza aplikacji: Imported/<plik>). W trakcie przetwarzania tylko folder.
 struct Place: Identifiable, Equatable {
     let dir: URL
-    var id: String { dir.path }
+    var id: String { file?.path ?? dir.path }                                 // plik: kopie jednego wspomnienia mają wspólny folder roboczy
     var title: String
     var created: Date
-    var done: Bool { FileManager.default.fileExists(atPath: splat) }
-    /// Wynik: splat/splat.ply (od 9.11, kroki z liczby klatek); starsze miejsca: splat_10000.ply.
-    var splat: String {
-        let new = dir.path + "/splat/splat.ply", old = dir.path + "/splat/splat_10000.ply"
-        return FileManager.default.fileExists(atPath: new) || !FileManager.default.fileExists(atPath: old) ? new : old
-    }
+    var file: URL? = nil
+    var generated: Date? = nil                                                // wygenerowanie splata (memorooms.created; kafelek: data nagrania)
+    var supported = true                                                      // plik biblioteki z metadanymi Memorooms (splaty z innych programów: nie)
+    var done: Bool { file != nil || Result.find(dir.path) != nil }
+    /// Splat: plik biblioteki; dawne miejsca jeszcze nieprzeniesione - splat/<nazwa>.ply w folderze (Result).
+    var splat: String { file?.path ?? Result.find(dir.path) ?? Result.path(dir.path) }
     var thumb: URL { dir.appendingPathComponent("thumb.jpg") }
     /// Poziomy kąt widzenia filmu (°) z obiektywu zmierzonego przez COLMAP (video.json po kroku 3); wcześniej nil (jest tylko założone 95°).
     var fieldOfView: Double? {
@@ -96,7 +99,7 @@ struct Place: Identifiable, Equatable {
     }
     /// Film nie z obiektywu 0,5× (kąt < 80°; ultraszeroki iPhone'a ~95-100°, główny 1× ~65°): działa, ale pokrycie pokoju zwykle słabsze.
     var narrowLens: Bool { (fieldOfView ?? 95) < 80 }
-    static let narrowNote = "This video was filmed with the 1× camera. It will still work, but the 0.5× camera usually gives a more complete place."
+    static let narrowNote = "This video was filmed with the 1× camera. It will still work, but the 0.5× camera usually captures more of the room."
 
     var video: String? {
         if let i = (try? Data(contentsOf: dir.appendingPathComponent("place.json"))).flatMap({ try? JSONDecoder().decode(PlaceInfo.self, from: $0) }) { return i.video }
@@ -136,8 +139,25 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         job.onFinish = { [weak self] ok in
             guard let self, case .working(let p) = self.screen else { self?.reload(); return }
             self.reload()
-            if ok { self.screen = .viewing(p); self.notify("Your place is ready", "\(p.title) is ready to walk through.") }
+            let np = self.places.first { $0.dir.standardizedFileURL == p.dir.standardizedFileURL } ?? p   // już z plikiem w bibliotece
+            if ok { self.screen = .viewing(np); self.notify("Your memory is ready", "\(np.title) is ready to walk through.") }
         }
+        watchLibrary()
+    }
+
+    /// Biblioteka obserwowana: pliki dodane, usunięte albo przemianowane w Finderze - lista od nowa (po 0,5 s ciszy: kopiowanie dużych plików).
+    private var watcher: DispatchSourceFileSystemObject? = nil, reloadTask: Task<Void, Never>? = nil
+    private func watchLibrary() {
+        let fd = Darwin.open(Library.dir.path, O_EVTONLY); guard fd >= 0 else { return }
+        let s = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .extend], queue: .main)
+        s.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.reloadTask?.cancel()
+                self?.reloadTask = Task { [weak self] in try? await Task.sleep(for: .milliseconds(500)); if !Task.isCancelled { self?.reload() } }
+            }
+        }
+        s.setCancelHandler { close(fd) }
+        s.resume(); watcher = s
     }
 
     func place(_ d: URL) -> Place {
@@ -146,12 +166,41 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         return Place(dir: d, title: info?.title ?? d.lastPathComponent, created: info?.created ?? made)
     }
 
+    /// Lista: pliki biblioteki (nasze - z folderem roboczym po id w nagłówku; obce - stan w Imported/), potem foldery robocze bez pliku
+    /// w bibliotece (w trakcie, nieskończone, dawne nieprzeniesione). Folder z ukończonym treningiem bez wyniku = plik usunięty przez
+    /// użytkownika - pominięty.
     func reload() {
         let fm = FileManager.default
-        var out = [Place]()
+        var out = [Place](), claimed = Set<String>()
+        // folder roboczy należy do jednego pliku z jego id: nazwa = tytuł z place.json, inaczej najstarszy; kopie (np. „Kwiaty copy”) -
+        // osobne wspomnienia ze stanem w Imported/ (jak plik od kogoś innego) i kopią miniatury
+        let files = Library.plys().map { f -> (URL, Library.Meta, Date) in
+            let m = Library.meta(f.path)
+            return (f, m, (try? fm.attributesOfItem(atPath: f.path)[.creationDate] as? Date) ?? Date())
+        }.sorted { $0.2 < $1.2 }
+        var owner = [String: URL]()
+        for (f, m, _) in files {
+            guard let id = m.id, fm.fileExists(atPath: Brand.places.appendingPathComponent(id).path) else { continue }
+            let t = (try? Data(contentsOf: Brand.places.appendingPathComponent(id).appendingPathComponent("place.json"))).flatMap { try? JSONDecoder().decode(PlaceInfo.self, from: $0) }?.title
+            if owner[id] == nil || f.deletingPathExtension().lastPathComponent == t { owner[id] = f }
+        }
+        for (f, m, fileMade) in files {
+            let title = f.deletingPathExtension().lastPathComponent, made = m.recorded ?? m.created ?? fileMade   // na kafelku: data nagrania
+            if let id = m.id, owner[id] == f {
+                claimed.insert(id); out.append(Place(dir: Brand.places.appendingPathComponent(id), title: title, created: made, file: f, generated: m.created))
+            } else {                                                           // kopia, od kogoś innego (bez folderu roboczego) albo z innego programu
+                let d = Brand.imported.appendingPathComponent(f.lastPathComponent)
+                if let id = m.id, owner[id] != nil, !fm.fileExists(atPath: d.appendingPathComponent("thumb.jpg").path) {
+                    try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+                    try? fm.copyItem(at: Brand.places.appendingPathComponent(id).appendingPathComponent("thumb.jpg"), to: d.appendingPathComponent("thumb.jpg"))
+                }
+                out.append(Place(dir: d, title: title, created: made, file: f, generated: m.created, supported: m.start != nil))
+            }
+        }
         for base in [Brand.places, Brand.legacy] {
-            for n in (try? fm.contentsOfDirectory(atPath: base.path)) ?? [] {
+            for n in (try? fm.contentsOfDirectory(atPath: base.path)) ?? [] where !(base == Brand.places && claimed.contains(n)) {
                 let d = base.appendingPathComponent(n)
+                if fm.fileExists(atPath: d.path + "/.done_train") && Result.find(d.path) == nil { continue }
                 if fm.fileExists(atPath: d.path + "/place.json") || fm.fileExists(atPath: d.path + "/run.log") {
                     let p = place(d); out.append(p)
                     if !fm.fileExists(atPath: p.thumb.path), let v = p.video, fm.fileExists(atPath: v) {   // brak miniatury: z filmu, potem odświeżenie
@@ -188,12 +237,37 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
     }
 
     func open(_ p: Place) {
+        if !p.supported { notice = "“\(p.title)” wasn't made with Memorooms, so it can't be opened here."; return }
         if p.done { screen = .viewing(p) }
-        else if job.running { if job.isFor(p) { screen = .working(p) } else { notice = "Another place is being created right now. You can continue “\(p.title)” when it's done." } }
+        else if job.running { if job.isFor(p) { screen = .working(p) } else { notice = "Another memory is being created right now. You can continue “\(p.title)” when it's done." } }
         else { job.show(p.dir); screen = .working(p) }                       // bez startu: „Continue” / „Try again” na ekranie miejsca
     }
 
-    func trash(_ p: Place) { try? FileManager.default.trashItem(at: p.dir, resultingItemURL: nil); reload() }
+    /// Zmiana nazwy: plik w bibliotece (nazwa pliku = nazwa wspomnienia; splat obcy - także jego folder stanu) i title w place.json
+    /// folderu roboczego (nazwa wyniku przy publikacji, gdy wspomnienie jeszcze w przetwarzaniu). Folder roboczy bez zmian.
+    func rename(_ p: Place, to name: String) {
+        let t = name.trimmingCharacters(in: .whitespacesAndNewlines), fm = FileManager.default
+        guard !t.isEmpty, t != p.title else { return }
+        if let f = p.file {
+            let nu = Library.freeURL(t, except: f)
+            guard (try? fm.moveItem(at: f, to: nu)) != nil else { notice = "Could not rename “\(p.title)”."; return }
+            if p.dir.deletingLastPathComponent().standardizedFileURL == Brand.imported.standardizedFileURL, fm.fileExists(atPath: p.dir.path) {
+                try? fm.moveItem(at: p.dir, to: Brand.imported.appendingPathComponent(nu.lastPathComponent))
+            }
+        }
+        if fm.fileExists(atPath: p.dir.appendingPathComponent("place.json").path) {
+            try? JSONEncoder().encode(PlaceInfo(title: t, video: p.video ?? "", created: p.created)).write(to: p.dir.appendingPathComponent("place.json"))
+        }
+        reload()
+    }
+
+    /// Do Kosza: plik biblioteki i folder roboczy (albo folder stanu splatu obcego).
+    func trash(_ p: Place) {
+        let fm = FileManager.default
+        if let f = p.file { try? fm.trashItem(at: f, resultingItemURL: nil) }
+        if fm.fileExists(atPath: p.dir.path) { try? fm.trashItem(at: p.dir, resultingItemURL: nil) }
+        reload()
+    }
 
     func notify(_ title: String, _ body: String) {
         guard Bundle.main.bundleIdentifier != nil, !NSApp.isActive else { return }
@@ -287,7 +361,7 @@ enum Thumbs {
         Stage(title: "Watching your video", detail: "Picking the sharpest moments and leaving out people.", symbol: "film", steps: ["frames", "masks"]),
         Stage(title: "Retracing your steps", detail: "Working out where you stood and where you looked.", symbol: "figure.walk", steps: ["colmap", "scale", "session"]),
         Stage(title: "Measuring the room", detail: "Finding how far away every wall and object is.", symbol: "ruler", steps: ["depth", "split", "depth_cons"]),
-        Stage(title: "Rebuilding your place", detail: "Shaping the room in 3D until it looks just like your video.", symbol: "cube.transparent", steps: ["init", "train"]),
+        Stage(title: "Rebuilding the room", detail: "Shaping the room in 3D until it looks just like your video.", symbol: "cube.transparent", steps: ["init", "train"]),
     ]
 
     @Published var steps = Job.plan.map { Step(id: $0.0, weight: $0.1) }
@@ -330,7 +404,7 @@ enum Thumbs {
     var problem: (String, String)? {
         guard let f = failedStep else { return nil }
         switch f {
-        case "models": return ("We couldn't download what's needed.", "Memorooms downloads its machine vision models the first time it makes a place. Check your internet connection and try again.")
+        case "models": return ("We couldn't download what's needed.", "Memorooms downloads its machine vision models the first time it makes a memory. Check your internet connection and try again.")
         case "frames": return ("We couldn't open this video.", "Try another video file, or record a new one with your phone's camera app.")
         case "colmap", "scale", "session":
             return ("We couldn't retrace how you moved.", "This usually means the video moves too fast or the room is too dark. Try recording again: walk slowly, turn gently, and switch on the lights.")
@@ -471,7 +545,7 @@ struct RootView: View {
 /// Wybór filmu albo katalogu zdjęć (okno systemowe).
 @MainActor func pickVideo() -> URL? {
     let p = NSOpenPanel(); p.allowedContentTypes = [.movie, .folder]; p.canChooseDirectories = true
-    p.message = "Choose a video of the place, or a folder of photos taken in order"; p.prompt = "Choose"
+    p.message = "Choose a video of a room, or a folder of photos taken in order"; p.prompt = "Choose"
     return p.runModal() == .OK ? p.url : nil
 }
 
@@ -491,7 +565,7 @@ struct HomeView: View {
         .overlay {
             if dropping {
                 RoundedRectangle(cornerRadius: 14).strokeBorder(Color.accentColor, lineWidth: 3).background(Color.accentColor.opacity(0.06))
-                    .overlay { Label("Drop a video or a folder of photos to make a place", systemImage: "film").font(.title3.weight(.semibold)).foregroundStyle(.tint) }
+                    .overlay { Label("Drop a video or a folder of photos to make a memory", systemImage: "film").font(.title3.weight(.semibold)).foregroundStyle(.tint) }
                     .padding(10).allowsHitTesting(false)
             }
         }
@@ -523,14 +597,14 @@ struct EmptyHome: View {
     var body: some View {
         VStack(spacing: 18) {
             Image(systemName: "iphone.and.arrow.forward").font(.system(size: 54, weight: .light)).foregroundStyle(.tint)
-            Text("Make your first place").font(.title.weight(.semibold))
+            Text("Make your first memory").font(.title.weight(.semibold))
             Text(Brand.tagline + "\nRecord a room with the Memorooms app on your iPhone and send it to this Mac.")
                 .font(.body).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460)
             HStack(spacing: 12) {
                 if !peer.on {
                     Button { app.receive(true) } label: { Label("Receive from iPhone", systemImage: "iphone.radiowaves.left.and.right") }.buttonStyle(.borderedProminent)
                 }
-                Button { if let u = pickVideo() { app.choose(u) } } label: { Label("Import…", systemImage: "square.and.arrow.down") }.help("A video of the place, or a folder of photos taken in order")
+                Button { if let u = pickVideo() { app.choose(u) } } label: { Label("Import…", systemImage: "square.and.arrow.down") }.help("A video of a room, or a folder of photos taken in order")
             }.controlSize(.large)
             if peer.on { ReadyForiPhone() }
             Button("How to record a good video") { showTips = true }.buttonStyle(.link)
@@ -569,6 +643,8 @@ struct PlacesGrid: View {
     @EnvironmentObject var app: AppModel
     @EnvironmentObject var job: Job
     @State var toDelete: Place? = nil
+    @State var renaming: Place? = nil
+    @State var newName = ""
     @EnvironmentObject var peer: PeerReceiver
     @State var hovered: String? = nil                                         // kafelek pod myszą: podświetlenie i menu „…”
     @State var adding = false                                                 // wybór źródła po kliknięciu kafelka „+”
@@ -604,6 +680,11 @@ struct PlacesGrid: View {
                 }
             }
         }
+        .alert("Rename Memory", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $newName)
+            Button("Rename") { if let p = renaming { app.rename(p, to: newName) }; renaming = nil }
+            Button("Cancel", role: .cancel) { renaming = nil }
+        }
         .confirmationDialog("Move “\(toDelete?.title ?? "")” to the Trash?", isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } })) {
             Button("Move to Trash", role: .destructive) { if let p = toDelete { app.trash(p) }; toDelete = nil }
         } message: { Text("You can get it back from the Trash.") }
@@ -613,7 +694,7 @@ struct PlacesGrid: View {
     var sources: some View {
         VStack(alignment: .leading, spacing: 4) {
             source("From your iPhone", "Record a room with the Memorooms app and send it here", "iphone.radiowaves.left.and.right") { app.receive(true) }
-            source("From a video or photos…", "A video of the place, or a folder of photos taken in order", "film") { if let u = pickVideo() { app.choose(u) } }
+            source("From a video or photos…", "A video of a room, or a folder of photos taken in order", "film") { if let u = pickVideo() { app.choose(u) } }
         }
         .padding(8).frame(width: 340)
     }
@@ -634,7 +715,8 @@ struct PlacesGrid: View {
     }
 
     @ViewBuilder func menu(_ p: Place) -> some View {
-        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([p.dir]) }
+        Button("Rename…") { newName = p.title; renaming = p }
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([p.file ?? p.dir]) }
         Divider()
         Button("Delete…", role: .destructive) { toDelete = p }.disabled(job.running && job.isFor(p))
     }
@@ -718,7 +800,7 @@ struct PlaceCard: View {
             Color.secondary.opacity(0.12).aspectRatio(4 / 3, contentMode: .fit)            // rozmiar z kolumny siatki, obraz tylko wypełnia
                 .overlay {
                     if let im = NSImage(contentsOf: place.thumb) { Image(nsImage: im).resizable().scaledToFill() }
-                    else { Image(systemName: "photo").font(.largeTitle).foregroundStyle(.tertiary) }
+                    else { Image(systemName: place.supported ? "photo" : "questionmark.square.dashed").font(.largeTitle).foregroundStyle(.tertiary) }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(hovered ? 0.25 : 0.08), lineWidth: 1))
@@ -727,10 +809,11 @@ struct PlaceCard: View {
                 Text(place.title).font(.body.weight(.semibold)).lineLimit(1)
                 HStack(spacing: 6) {
                     let started = FileManager.default.fileExists(atPath: place.dir.path + "/run.log")
-                    Circle().fill(busy ? Color.orange : place.done ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                    Text(busy ? "Working…" : place.done ? "Ready" : started ? "Not finished" : "Not started")
+                    Circle().fill(busy ? Color.orange : !place.supported ? Color.red : place.done ? Color.green : Color.secondary).frame(width: 7, height: 7)
+                    Text(busy ? "Working…" : !place.supported ? "Not supported" : place.done ? "Ready" : started ? "Not finished" : "Not started")
                     Text("·")
                     Text(place.created.formatted(date: .abbreviated, time: .omitted))
+                        .help(place.generated.map { "Recorded \(place.created.formatted(date: .long, time: .shortened)) · Created \($0.formatted(date: .long, time: .shortened))" } ?? "")
                 }.font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -801,7 +884,7 @@ struct WorkingView: View {
             GeometryReader { g in ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(job.problem?.0 ?? "Creating your place").font(.title.weight(.semibold))
+                    Text(job.problem?.0 ?? "Creating your memory").font(.title.weight(.semibold))
                     Text(place.title).foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 18) {
@@ -821,7 +904,7 @@ struct WorkingView: View {
                         Text(job.eta.map { t in let s = humanTime(t); return s.prefix(1).uppercased() + s.dropFirst() + " left" } ?? "Working out how long this will take…")
                             .foregroundStyle(.secondary).monospacedDigit()
                     }
-                    Text("You can keep using your Mac. We'll let you know when your place is ready.").font(.callout).foregroundStyle(.secondary)
+                    Text("You can keep using your Mac. We'll let you know when your memory is ready.").font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
                         Button("Pause") { job.stop() }
@@ -900,7 +983,7 @@ struct DetailsView: View {
 struct RunReport {
     static let names = ["models": "Downloading tools", "frames": "Reading the video", "masks": "Leaving out people", "colmap": "Retracing camera movement", "scale": "Working out the size",
                         "session": "Preparing frames", "depth": "Measuring distances", "split": "Checking frame quality", "depth_cons": "Making distances agree",
-                        "init": "Building a first draft", "train": "Refining the place"]
+                        "init": "Building a first draft", "train": "Refining the room"]
     var steps = [(String, String, String)]()                                  // (krok, nazwa, czas / stan)
     var problem: String? = nil
     var lines = [String]()
@@ -942,7 +1025,7 @@ struct RunReport {
         if let msg, problem != nil { problem! += " Message: " + msg.dropFirst(6) }
         let os = ProcessInfo.processInfo.operatingSystemVersionString
         let fov = place.fieldOfView.map { String(format: "%.0f° (%@)", $0, $0 < 80 ? "not 0.5× camera" : "0.5× camera") } ?? "not measured yet"
-        text = "\(Brand.name) report\nPlace: \(place.title)\nVideo: \(place.video ?? "-")\nField of view: \(fov)\nmacOS: \(os)\n\nSteps:\n"
+        text = "\(Brand.name) report\nMemory: \(place.title)\nVideo: \(place.video ?? "-")\nField of view: \(fov)\nmacOS: \(os)\n\nSteps:\n"
             + steps.map { "  \($0.1): \($0.2)" }.joined(separator: "\n") + "\n" + (problem.map { "\nProblem: \($0)\n" } ?? "")
             + "\nLog (last \(min(lines.count, 200)) lines):\n" + lines.suffix(200).joined(separator: "\n") + "\n"
     }

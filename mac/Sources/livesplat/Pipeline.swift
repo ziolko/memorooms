@@ -60,7 +60,7 @@ enum Pipeline {
             let freed = Cleanup.run(D)
             if freed > 0 { log(String(format: "sprzątanie: %.2f GB", Double(freed) / 1e9)) }
         }
-        log("KONIEC: \(D)/splat/splat.ply")
+        log("KONIEC: \(Library.file(for: D)?.path ?? Result.path(D))")
     }
 }
 
@@ -74,13 +74,16 @@ enum Cleanup {
         ("colmap", ["colmap/database.db", "colmap/database.db-shm", "colmap/database.db-wal", "colmap/sparse", "colmap/images", "colmap/masks", "colmap/log.txt"]),
         ("session", ["colmap/model", "colmap/points_colmap.json", "masks"]),
         ("depth_cons", ["session/depth/da3p", "session/points.json"]),
-        ("train", ["video", "session/frames", "session/tex", "session/masks", "session/depth", "session/init"]),
+        ("train", ["video", "session/frames", "session/tex", "session/masks", "session/depth", "session/init", "splat/train.json", "splat/gainmap.f32"]),
     ]
 
-    /// Usuwa zbędne dane; zwraca liczbę zwolnionych bajtów.
+    /// Usuwa zbędne dane; zwraca liczbę zwolnionych bajtów. Także: wynik treningu (i dawne splat.ply, splat_10000.ply) do biblioteki.
     @discardableResult static func run(_ D: String) -> Int64 {
-        if ProcessInfo.processInfo.environment["LIVESPLAT_KEEP"] == "1" { return 0 }
         let fm = FileManager.default
+        if fm.fileExists(atPath: "\(D)/.done_train"), Result.find(D) != nil {   // gotowy wynik -> biblioteka ~/Memorooms (Library.publish)
+            do { if let u = try Library.publish(D: D) { print("w bibliotece: \(u.path)") } } catch { print("BŁĄD: przeniesienie do biblioteki: \(error)") }
+        }
+        if ProcessInfo.processInfo.environment["LIVESPLAT_KEEP"] == "1" { return 0 }
         var freed: Int64 = 0
         for (step, paths) in rules where fm.fileExists(atPath: "\(D)/.done_\(step)") {
             for p in paths where fm.fileExists(atPath: "\(D)/\(p)") {
@@ -101,5 +104,23 @@ enum Cleanup {
             if let a = try? fm.attributesOfItem(atPath: "\(path)/\(f)"), a[.type] as? FileAttributeType == .typeRegular { t += (a[.size] as? Int64) ?? 0 }
         }
         return t
+    }
+}
+
+/// Plik wyniku (9.11): <D>/splat/<nazwa miejsca>.ply - nazwa jak w oknie (title z place.json, inaczej nazwa folderu), "/" i ":" -> "-".
+enum Result {
+    static func name(_ D: String) -> String {
+        let t = ((try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/place.json")))) as? [String: Any])?["title"] as? String
+        let n = (t.map { $0.trimmingCharacters(in: .whitespaces) }.flatMap { $0.isEmpty ? nil : $0 } ?? URL(fileURLWithPath: D).lastPathComponent)
+            .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        return n == "init" ? "init place" : n                                  // init.ply = splat startowy
+    }
+    static func path(_ D: String) -> String { "\(D)/splat/\(name(D)).ply" }
+    /// Istniejący wynik: <nazwa>.ply, inaczej jedyny inny .ply w splat/ poza init.ply (dawne nazwy: splat.ply, splat_10000.ply; wynik
+    /// zapisany pod nazwą sprzed zmiany nazwy w trakcie przebiegu) - Cleanup.run przemianowuje go na <nazwa>.ply.
+    static func find(_ D: String) -> String? {
+        if FileManager.default.fileExists(atPath: path(D)) { return path(D) }
+        let fs = ((try? FileManager.default.contentsOfDirectory(atPath: "\(D)/splat")) ?? []).filter { $0.hasSuffix(".ply") && $0 != "init.ply" }.sorted()
+        return fs.first.map { "\(D)/splat/\($0)" }
     }
 }

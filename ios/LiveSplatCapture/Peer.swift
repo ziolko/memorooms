@@ -5,17 +5,22 @@ import Network
 /// działa bez wspólnej sieci Wi‑Fi, wystarczy Wi‑Fi i Bluetooth włączone po obu stronach; przez wspólną sieć też.
 /// Lista Bonjour potrafi trzymać Maca długo po jego zniknięciu (zamknięta aplikacja, uśpienie, poza zasięgiem - bez pożegnania wpis
 /// żyje do końca TTL), więc pokazywane są tylko Macy, które co PROBE_EVERY s przyjmują połączenie w PROBE_TIMEOUT s.
+/// 9.11 (stan połączenia bywał błędny): Mac znika dopiero po PROBE_FAILS nieudanych sprawdzeniach z rzędu (AWDL zestawia łącze różnie
+/// długo), .waiting nie jest porażką (chwilowy przy zestawianiu; odmowa - przez limit czasu), sprawdzenia nie nakładają się (starszy
+/// wynik nie nadpisuje nowszego), wyszukiwanie wznawiane po błędzie i po powrocie aplikacji z tła (refresh).
 @MainActor final class MacFinder: ObservableObject {
     struct Mac: Identifiable, Equatable {
         let name: String, endpoint: NWEndpoint
         var id: String { name }
         static func == (a: Mac, b: Mac) -> Bool { a.name == b.name }
     }
-    static let PROBE_EVERY = 5.0, PROBE_TIMEOUT = 4.0
+    static let PROBE_EVERY = 5.0, PROBE_TIMEOUT = 6.0, PROBE_FAILS = 2
     @Published var macs: [Mac] = []                                           // znalezione i odpowiadające
     private var found: [Mac] = []                                             // z Bonjour (mogą być nieaktualne)
     private var alive = Set<String>()
+    private var fails = [String: Int]()                                       // nieudane sprawdzenia z rzędu
     private var browser: NWBrowser? = nil
+    private var probing = false, probeAgain = false, loop: Task<Void, Never>? = nil
 
     /// Szukanie już raz uruchomione (system zapytał o sieć lokalną) - od tego czasu startuje samo przy otwarciu aplikacji.
     static var asked: Bool { UserDefaults.standard.bool(forKey: "peerAsked") }
@@ -24,6 +29,23 @@ import Network
     func start() {
         guard browser == nil else { return }
         UserDefaults.standard.set(true, forKey: "peerAsked"); searching = true
+        browse()
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Self.PROBE_EVERY))
+                await self?.probe()
+            }
+        }
+    }
+
+    /// Powrót aplikacji na ekran: wyszukiwanie od nowa (system mógł je zatrzymać w tle) i sprawdzenie od razu.
+    func refresh() {
+        guard searching else { return }
+        browser?.cancel(); browser = nil; browse()
+        Task { await probe() }
+    }
+
+    private func browse() {
         let p = NWParameters(); p.includePeerToPeer = true
         let b = NWBrowser(for: .bonjour(type: PeerUploader.service, domain: nil), using: p)
         b.browseResultsChangedHandler = { [weak self] results, _ in
@@ -33,13 +55,15 @@ import Network
             }.sorted { $0.name < $1.name }
             Task { @MainActor in guard let self else { return }; self.found = list; self.publish(); await self.probe() }
         }
-        b.start(queue: .global(qos: .utility)); browser = b
-        Task { [weak self] in
-            while let self {
-                try? await Task.sleep(for: .seconds(Self.PROBE_EVERY))
-                await self.probe()
+        b.stateUpdateHandler = { [weak self, weak b] st in                    // wyszukiwanie przerwane przez system: od nowa po chwili
+            guard case .failed = st else { return }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.browser === b else { return }
+                self.browser?.cancel(); self.browser = nil; self.browse()
             }
         }
+        b.start(queue: .global(qos: .utility)); browser = b
     }
 
     private func publish() {
@@ -47,16 +71,26 @@ import Network
         if now != macs { macs = now }
     }
 
-    /// Sprawdzenie wszystkich znalezionych naraz; wynik od razu na liście.
+    /// Sprawdzenie wszystkich znalezionych naraz; wynik od razu na liście. Jedno naraz (prośba w trakcie: jeszcze raz po nim).
+    /// Odpowiedział - widoczny od razu; nie odpowiedział PROBE_FAILS razy z rzędu - ukryty.
     private func probe() async {
-        let list = found
-        let ok = await withTaskGroup(of: (String, Bool).self) { g in
-            for m in list { g.addTask { (m.name, await Self.reachable(m.endpoint)) } }
-            var r = [String: Bool](); for await (n, v) in g { r[n] = v }; return r
-        }
-        for (n, v) in ok { if v { alive.insert(n) } else { alive.remove(n) } }
-        alive.formIntersection(found.map(\.name))
-        publish()
+        if probing { probeAgain = true; return }
+        probing = true; defer { probing = false }
+        repeat {
+            probeAgain = false
+            let list = found
+            let ok = await withTaskGroup(of: (String, Bool).self) { g in
+                for m in list { g.addTask { (m.name, await Self.reachable(m.endpoint)) } }
+                var r = [String: Bool](); for await (n, v) in g { r[n] = v }; return r
+            }
+            for (n, v) in ok {
+                if v { alive.insert(n); fails[n] = 0 }
+                else { fails[n, default: 0] += 1; if fails[n]! >= Self.PROBE_FAILS { alive.remove(n) } }
+            }
+            let names = Set(found.map(\.name))
+            alive.formIntersection(names); fails = fails.filter { names.contains($0.key) }
+            publish()
+        } while probeAgain
     }
 
     /// Czy Mac przyjmuje połączenie (samo połączenie TCP, bez wiadomości - Mac zamyka je po cichu).
@@ -69,7 +103,9 @@ import Network
             c.stateUpdateHandler = { st in
                 switch st {
                 case .ready: finish(true)
-                case .failed, .waiting, .cancelled: finish(false)                   // .waiting: np. odmowa połączenia
+                case .failed, .cancelled: finish(false)
+                case .waiting(let e):                                                // odmowa połączenia - od razu; inne (zestawianie łącza) - czekamy
+                    if case .posix(let c) = e, c == .ECONNREFUSED { finish(false) }
                 default: break
                 }
             }

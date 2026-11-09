@@ -1,7 +1,8 @@
 // Podgląd splata w oknie: render ścieżką treningu (LiveRender) wprost do tekstury MTKView, gdy zmieni się kamera (co najwyżej 60 razy/s).
-// Start z pozy pierwszej klatki nagrania (session/index.json); świat y w górę, kamera jak OpenCV (x w prawo, y w dół, z do przodu).
+// Start z pozy pierwszej klatki nagrania (metadane w nagłówku PLY, Library.swift; dawne miejsca: session/index.json); świat y w górę, kamera
+// jak OpenCV (x w prawo, y w dół, z do przodu). Splaty z innych programów (bez metadanych) nie są otwierane (AppModel.open).
 // Sterowanie: przeciąganie - rozglądanie, W S / kółko - przód i tył poziomo (kierunek patrzenia bez pochylenia), A D - w bok, Q E - w dół
-// i w górę w świecie (zawsze pionowo; płynnie, dopóki wciśnięte; Shift szybciej), ← → - poprzednia / następna klatka nagrania, spacja - chodzenie /
+// i w górę w świecie (zawsze pionowo; płynnie, dopóki wciśnięte; Shift szybciej), spacja - chodzenie /
 // lot (9.11: zamiast skoku; G nic nie robi). Prędkość z suwaka w pasku, zapisywana w <miejsce>/viewer.json. Chodzenie (domyślne, Walk.swift): ruch poziomo, kamera na
 // wysokości oczu nad podłożem, po stopniach do 0,25 m, blokuje tylko przeszkoda na wysokości oczu (po 0,6 s dymek, że przez nią
 // przechodzi się lotem - spacja; kto w niej stoi, np. po locie przez ścianę, wychodzi bez kolizji); lot: jak dotąd, bez kolizji.
@@ -16,8 +17,9 @@ import SwiftUI
     var model: Gaussians? = nil
     @Published var live: LiveRender? = nil
     var path: String? = nil
+    var settingsDir: URL? = nil
     var poses = [[Double]]()
-    var poseIdx = 0
+    private var means = [Float](), opacH = [Float](), lsH = [Float]()
     var fx0 = 0.0, w0 = 1.0                                                   // ogniskowa nagrania (piksele tekstury o szerokości w0)
     var C: [Double] = [0, 0, 0], yaw = 0.0, pitch = 0.0
     @Published var walking = true                                             // chodzenie (siatka zajętości) / lot
@@ -29,34 +31,53 @@ import SwiftUI
     private let q = DispatchQueue(label: "podgląd")
     private var dirty = false, infoT = Date.distantPast, snapped = false
 
-    func load(_ p: String) {
+    func load(_ place: Place) {
+        let p = place.splat
         guard p != path, !loading else { return }
-        loading = true; live = nil
+        loading = true; live = nil; settingsDir = place.dir
+        if !FileManager.default.fileExists(atPath: place.thumb.path) {        // brak miniatury (splat obcy): pierwszy widok podglądu
+            try? FileManager.default.createDirectory(at: place.dir, withIntermediateDirectories: true); thumbOut = place.thumb.path
+        }
+        let dir = place.dir.path
         q.async {
+            var oldCams = [[Double]]()                                         // dawne miejsca bez metadanych: kamery do wysokości oczu
             let m = try? Gaussians(ply: p)
             var lr: LiveRender? = nil
             if let m { lr = try? LiveRender(m) }
-            let wk = m.map { Walker(means: $0.meansHost(), opac: $0.opacHost(), ls: $0.lsHost()) }
-            let se = URL(fileURLWithPath: p).deletingLastPathComponent().deletingLastPathComponent().path + "/session/index.json"
-            let idx = (try? Data(contentsOf: URL(fileURLWithPath: se))).flatMap { try? JSONDecoder().decode(Session.Index.self, from: $0) }
+            // poza startowa, ogniskowa, kamery nagrania: z nagłówka PLY, dawne miejsca - z session/index.json folderu
+            var meta = Library.meta(p)
+            if meta.start == nil, let d = try? Data(contentsOf: URL(fileURLWithPath: dir + "/session/index.json")),
+               let idx = try? JSONDecoder().decode(Session.Index.self, from: d), let f = idx.images.first {
+                meta.start = Array(f.c2w.prefix(12)); meta.fov = idx.K[0] / Double(idx.tex[0]); oldCams = idx.images.map { $0.c2w }
+            }
+            let mh = m?.meansHost() ?? []
+            let eye = meta.eye, oh = m?.opacHost() ?? [], lh = m?.lsHost() ?? []
             DispatchQueue.main.async {
                 self.loading = false
                 guard let m, let lr else { self.failed = true; return }
-                self.model = m; self.live = lr; self.path = p; self.walker = wk
-                self.poses = idx?.images.map { $0.c2w } ?? []
-                if let idx { self.fx0 = idx.K[0]; self.w0 = Double(idx.tex[0]) } else { self.fx0 = 0.6; self.w0 = 1 }
-                self.eyeH = wk?.calibrate(poses: self.poses) ?? Walker.EYE     // wymiary ciała z wysokości nagrania (skala metryczna bywa błędna)
+                self.model = m; self.live = lr; self.path = p
+                self.means = mh; self.opacH = oh; self.lsH = lh
+                self.poses = meta.start.map { s in [s + [0, 0, 0, 1]] } ?? []
+                self.cams = oldCams; self.savedEye = eye
+                self.fx0 = meta.fov ?? 0.6; self.w0 = 1
                 self.loadSettings()
-                self.poseIdx = 0; self.jump(0)
+                self.buildWalker()
+                self.toStart()
             }
         }
     }
+    var cams = [[Double]](), savedEye: Double? = nil, thumbOut: String? = nil
 
-    /// Kamera w pozie klatki nagrania i.
-    func jump(_ i: Int) {
-        guard !poses.isEmpty else { C = [0, 0, 0]; yaw = 0; pitch = 0; render(); return }
-        poseIdx = (i % poses.count + poses.count) % poses.count
-        let c = poses[poseIdx]
+    /// Siatka chodzenia z gaussianów; wysokość oczu z metadanych (eye), dawne miejsca - z kamer nagrania.
+    func buildWalker() {
+        let w = Walker(means: means, opac: opacH, ls: lsH)
+        if let e = savedEye { w.unit = min(2.5, max(0.25, e / Walker.EYE)); eyeH = w.eye } else { eyeH = w.calibrate(poses: cams) }
+        walker = w
+    }
+
+    /// Kamera w pozie pierwszej klatki nagrania (start podglądu).
+    func toStart() {
+        guard let c = poses.first else { C = [0, 0, 0]; yaw = 0; pitch = 0; render(); return }
         C = [c[3], c[7], c[11]]
         let f = [c[2], c[6], c[10]]
         yaw = atan2(f[0], f[2]); pitch = asin(max(-1, min(1, f[1])))
@@ -74,13 +95,17 @@ import SwiftUI
         if fromWall { showFlyHint("Press Space again to walk") } else { flyHintTask?.cancel(); flyHint = nil }
     }
 
-    /// Ustawienia podglądu miejsca (<miejsce>/viewer.json): prędkość.
-    var settingsURL: URL? { path.map { URL(fileURLWithPath: $0).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("viewer.json") } }
+    /// Ustawienia podglądu wspomnienia (<folder>/viewer.json): prędkość.
+    var settingsURL: URL? { settingsDir?.appendingPathComponent("viewer.json") }
     func loadSettings() {
         guard let u = settingsURL, let d = try? Data(contentsOf: u), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
         if let s = j["speed"] as? Double { speed = min(5, max(0.2, s)) }
     }
-    func saveSettings() { if let u = settingsURL { try? JSONSerialization.data(withJSONObject: ["speed": speed]).write(to: u) } }
+    func saveSettings() {
+        guard let u = settingsURL else { return }
+        try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONSerialization.data(withJSONObject: ["speed": speed]).write(to: u)
+    }
 
     func look(_ dx: Double, _ dy: Double) { yaw -= dx * 0.005; pitch = max(-1.5, min(1.5, pitch - dy * 0.005)); render() }
 
@@ -174,7 +199,7 @@ import SwiftUI
         let Rr = r + d + f, C = self.C, tex = dr.texture, W = tex.width, H = tex.height
         let R = Rr.map { Float($0) }, t = (0..<3).map { i in Float(-(Rr[3 * i] * C[0] + Rr[3 * i + 1] * C[1] + Rr[3 * i + 2] * C[2])) }
         let fx = Float(fx0 * Double(W) / w0), K: [Float] = [fx, fx, Float(W) / 2, Float(H) / 2]
-        let t0 = Date(), snap = snapped ? nil : ProcessInfo.processInfo.environment["LIVESPLAT_SNAPSHOT"]
+        let t0 = Date(), snap = snapped ? nil : ProcessInfo.processInfo.environment["LIVESPLAT_SNAPSHOT"] ?? thumbOut
         let ns = (try? lr.render(R: R, t: t, K: K, into: tex) { cb in
             if let snap { snapped = true; snapshotTexture(tex, cb, snap) }
             cb.present(dr)
@@ -182,7 +207,7 @@ import SwiftUI
         let ms = Date().timeIntervalSince(t0) * 1000
         if Date().timeIntervalSince(infoT) > 0.25 || !dirty {
             infoT = Date()
-            info = String(format: "%d gaussianów (widocznych %d) · %d×%d · %.1f ms", m.n, ns, W, H, ms) + (poses.isEmpty ? "" : " · klatka nagrania \(poseIdx + 1)/\(poses.count)")
+            info = String(format: "%d gaussianów (widocznych %d) · %d×%d · %.1f ms", m.n, ns, W, H, ms)
         }
     }
 }
@@ -237,8 +262,8 @@ struct PlaceViewer: View {
         ZStack {
             Color.black
             if pm.live != nil { MetalView(pm: pm) }
-            else if pm.failed { Text("This place couldn't be opened.").foregroundStyle(.white.opacity(0.7)) }
-            else { ProgressView("Opening your place…").tint(.white).foregroundStyle(.white.opacity(0.8)) }
+            else if pm.failed { Text("This memory couldn't be opened.").foregroundStyle(.white.opacity(0.7)) }
+            else { ProgressView("Opening your memory…").tint(.white).foregroundStyle(.white.opacity(0.8)) }
         }
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0)
@@ -286,7 +311,6 @@ struct PlaceViewer: View {
                     HintItem(symbol: "hand.draw", text: "Drag to look around")
                     HintItem(symbol: "keyboard", text: "W A S D to walk")
                     HintItem(symbol: "shift", text: "Hold Shift to go faster")
-                    HintItem(symbol: "arrow.left.arrow.right", text: "← → jump along your video")
                     HintItem(symbol: "space", text: "Space to walk or fly")
                 }
                 .padding(.horizontal, 22).padding(.vertical, 14).background(.ultraThinMaterial, in: Capsule()).padding(24)
@@ -299,7 +323,7 @@ struct PlaceViewer: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: pm.flyHint)
-        .onAppear { pm.load(place.splat); DispatchQueue.main.asyncAfter(deadline: .now() + 8) { hideHint() } }
+        .onAppear { pm.load(place); DispatchQueue.main.asyncAfter(deadline: .now() + 8) { hideHint() } }
         .environment(\.colorScheme, .dark)
     }
     func hideHint() { if hint { withAnimation(.easeOut(duration: 0.6)) { hint = false } } }
@@ -312,7 +336,7 @@ struct HintItem: View {
 
 /// Klawiatura, Shift i kółko myszy z monitora zdarzeń okna (nie przez fokus SwiftUI: Shift nie daje zdarzenia klawisza, a kliknięcie
 /// myszą zabierało fokus i zatrzymywało chodzenie). W S A D Q E - ruch (z powtórzeniami), Shift - flagsChanged, spacja - chodzenie / lot,
-/// ← → - klatki nagrania; przy dezaktywacji aplikacji wszystkie klawisze puszczone.
+/// przy dezaktywacji aplikacji wszystkie klawisze puszczone.
 struct InputCatcher: NSViewRepresentable {
     let pm: PreviewModel
     let onInput: () -> Void
@@ -340,8 +364,6 @@ struct InputCatcher: NSViewRepresentable {
                 guard down, !e.isARepeat else { return e }
                 switch e.keyCode {
                 case 49: MainActor.assumeIsolated { pm.toggleWalk() }                               // spacja: chodzenie / lot
-                case 123: MainActor.assumeIsolated { pm.jump(pm.poseIdx - 1) }                      // ←
-                case 124: MainActor.assumeIsolated { pm.jump(pm.poseIdx + 1) }                      // →
                 default: return e
                 }
                 s.onInput?(); return nil

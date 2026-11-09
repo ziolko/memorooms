@@ -412,6 +412,9 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         i.expectsMediaDataInRealTime = true
         i.transform = CGAffineTransform(rotationAngle: CGFloat(lock.withLock { rotationDeg }) * .pi / 180)
         w.add(i)
+        let date = AVMutableMetadataItem()                                     // data nagrania w pliku (Mac: data wspomnienia na kafelku)
+        date.identifier = .commonIdentifierCreationDate; date.value = ISO8601DateFormatter().string(from: Date()) as NSString
+        w.metadata = [date]
         guard w.startWriting() else { return false }
         w.startSession(atSourceTime: pts)
         lock.withLock { writer = w; input = i }

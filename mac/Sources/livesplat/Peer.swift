@@ -153,7 +153,7 @@ final class PeerSession: @unchecked Sendable {
 
     private func replyDone(video: Bool) {
         let n = ((try? FileManager.default.contentsOfDirectory(atPath: dir?.path ?? "")) ?? []).filter { !$0.hasPrefix(".") }.count
-        reply(state: "done", stage: video ? "Received by Memorooms on \(mac). Open the place there to start."
+        reply(state: "done", stage: video ? "Received by Memorooms on \(mac). Open the memory there to start."
                                            : "Received by Memorooms on \(mac), but there is no video in this session.",
               lines: ["\(n) files", "Saved in \(dir?.deletingLastPathComponent().path ?? "")"])
     }

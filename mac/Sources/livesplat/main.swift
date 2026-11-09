@@ -18,7 +18,7 @@ func usage() -> Never {
       scale <D>             krok 4: skala metryczna -> <D>/colmap/metric_scale.json
       depth <D>             krok 7: głębia DA3 + punkty COLMAP -> <D>/session/depth/da3p
       init <D>              krok 10: splat startowy + dosiew -> <D>/splat/init.ply (trening usuwa go przed zapisem wyniku)
-      train <D> [kroki]     krok 11: trening od <D>/splat/init.ply -> <D>/splat/splat.ply (kroki: 12 na klatkę, 4000..20000) albo splat_<kroki>.ply
+      train <D> [kroki]     krok 11: trening od <D>/splat/init.ply -> <D>/splat/<nazwa miejsca>.ply (kroki: 12 na klatkę, 4000..20000) albo splat_<kroki>.ply
       split <D>             krok 8: ocena póz i podział -> <D>/session/good_frames.json, split.json
       depth-cons <D>        krok 9: spójna głębia -> <D>/session/depth/da3c
       session <D>           krok 5: sesja treningowa -> <D>/session/{index.json, tex, frames, masks, points.json, world.json}
@@ -37,6 +37,16 @@ do {
         }
         withExtendedLifetime(r) { RunLoop.main.run() }
     case "run" where args.count == 4: try Pipeline.run(src: args[2], D: args[3])
+    case "library-recorded" where args.count == 2:                             // jednorazowo: data nagrania w nagłówkach plików biblioteki
+        let iso = ISO8601DateFormatter()
+        for f in Library.plys() {
+            let m = Library.meta(f.path)
+            guard m.recorded == nil, let id = m.id else { continue }
+            let D = Brand.places.appendingPathComponent(id).path
+            guard FileManager.default.fileExists(atPath: D), let r = Library.recorded(D: D) else { print("pominięty: \(f.lastPathComponent)"); continue }
+            try Library.setComments(f.path, ["recorded": iso.string(from: r)])
+            print("\(f.lastPathComponent): nagrane \(r)")
+        }
     case "cleanup" where args.count >= 3:                                     // sprzątanie miejsc (jak po krokach przebiegu; Pipeline.swift Cleanup)
         for D in args.dropFirst(2) { print(String(format: "%@: %.2f GB", D, Double(Cleanup.run(D)) / 1e9)) }
     case "models" where args.count == 2: try ModelStore.run()               // pobranie brakujących modeli CoreML
@@ -48,10 +58,10 @@ do {
     case "split" where args.count == 3: try Split.run(D: args[2])
     case "depth" where args.count == 3: try Depth.run(D: args[2])
     case "init" where args.count == 3: try Init.run(D: args[2])
-    case "train" where args.count >= 3:                                         // bez liczby kroków: z liczby klatek (Trainer.steps), wynik splat.ply
+    case "train" where args.count >= 3:                                         // bez liczby kroków: z liczby klatek (Trainer.steps), wynik <nazwa miejsca>.ply
         let t = try Trainer(D: args[2]), n = args.count > 3 ? Int(args[3])! : Trainer.steps(frames: t.train.count)
         print("kroków \(n) (\(String(format: "%.1f", Double(n) / Double(t.train.count))) przejścia na klatkę)")
-        try t.run(steps: n, out: args.count > 4 ? args[4] : "\(args[2])/splat", name: args.count > 3 ? nil : "splat")
+        try t.run(steps: n, out: args.count > 4 ? args[4] : "\(args[2])/splat", name: args.count > 3 ? nil : Result.name(args[2]), comments: Library.comments(D: args[2]))
     case "depth-cons" where args.count == 3: try DepthCons.run(D: args[2])
     case "debug-colmap-points" where args.count == 4:                           // model COLMAP -> points_colmap.json (sprawdzian czytnika)
         try Colmap.writePoints(try Colmap.load(args[2]), args[3])

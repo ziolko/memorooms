@@ -1,6 +1,8 @@
 // Krok 5 (stage3/steps/s05_session.py): sesja treningowa z modelu COLMAP.
-// - świat: oś y w górę, metry, początek = pierwsze zdjęcie. Pion = średni kierunek „w górę” obrazu (up_cam) po zdjęciach, doprecyzowany
-//   normalną największej płaszczyzny punktów odchylonej od niego o < PLANE_DEG (podłoga albo sufit; RANSAC); skala z kroku 4;
+// - świat: oś y w górę, metry, początek = pierwsze zdjęcie. Pion: nagranie z iPhone'a - grawitacja IMU (motion.json) przeniesiona do świata
+//   pozami kamer, średnia po zdjęciach (imuUp; 9.11: pion zgadywany niżej mylił się o 7-55° przy zbliżeniach z kamerą pochyloną w dół);
+//   bez IMU - średni kierunek „w górę” obrazu (up_cam) po zdjęciach, doprecyzowany normalną największej płaszczyzny punktów odchylonej od
+//   niego o < PLANE_DEG (podłoga albo sufit; RANSAC); skala z kroku 4;
 // - klatka sesji img_<n> = zdjęcie COLMAP (kolejność czasu), c2w w osiach OpenCV;
 // - tex/ 640×480 (głębia, init), frames/ = dowiązania do klatek 1920×1440 (trening), masks/ 640×480 (255 = piksel używany),
 //   points.json: punkty COLMAP zdjęcia w pikselach tex z głębią w metrach (bliżej 10 cm = błędny punkt);
@@ -40,6 +42,38 @@ enum Session {
         return (dot(n, up) > 0 ? n : scale(n, -1), inl.count)
     }
 
+    /// Pion z grawitacji IMU nagrania z iPhone'a: dla zdjęcia (czas w filmie t, obrót świat -> kamera R) grawitacja telefonu z motion.json
+    /// w chwili t0 + t (t0 = pierwsza klatka nagrania), obrócona telefon -> kamera (M) i kamera -> świat; pion = minus średnia.
+    /// M: obrót osi telefonu o ±90°/180° (24 możliwe) - ten, przy którym pion najmniej różni się między zdjęciami (aplikacja: pionowo, kamera
+    /// tylna). Wynik tylko przy medianie rozrzutu < IMU_MAX_SPREAD; zwraca (pion, rozrzut [°]).
+    static let IMU_MAX_SPREAD = 3.0
+    static func imuUp(D: String, times: [Double], Rs: [M3]) -> (V3, Double)? {
+        guard let cap = Scale.capture(D), let t0 = cap.frames.first?.t,
+              let d = FileManager.default.contents(atPath: "\(cap.dir)/motion.json"),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let sm = j["samples"] as? [[Double]], sm.count > 100 else { return nil }
+        let ts = sm.map { $0[0] }
+        func grav(_ t: Double) -> V3 {
+            var lo = 0, hi = ts.count - 1
+            while lo < hi { let m = (lo + hi) / 2; if ts[m] < t { lo = m + 1 } else { hi = m } }
+            if lo > 0 && abs(ts[lo - 1] - t) < abs(ts[lo] - t) { lo -= 1 }
+            return [sm[lo][4], sm[lo][5], sm[lo][6]]
+        }
+        let gs = times.map { grav(t0 + $0) }
+        var best: (V3, Double)? = nil
+        for p in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            for sx in [1.0, -1.0] { for sy in [1.0, -1.0] { for sz in [1.0, -1.0] {
+                var M: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; M[0][p[0]] = sx; M[1][p[1]] = sy; M[2][p[2]] = sz
+                guard abs(Geom.det(M.flatMap { $0 }) - 1) < 1e-9 else { continue }                    // tylko obroty (bez odbić)
+                let ups = zip(Rs, gs).map { R, g -> V3 in let u = scale(mv(tr(R), mv(M, g)), -1); return scale(u, 1 / max(norm(u), 1e-12)) }
+                var m: V3 = [0, 0, 0]; for u in ups { m = add(m, u) }; m = scale(m, 1 / max(norm(m), 1e-12))
+                let spread = median(ups.map { acos(max(-1, min(1, dot($0, m)))) * 180 / .pi })
+                if best == nil || spread < best!.1 { best = (m, spread) }
+            } } }
+        }
+        guard let b = best, b.1 < IMU_MAX_SPREAD else { return nil }
+        return b
+    }
+
     static func run(D: String) throws {
         let fm = FileManager.default, O = "\(D)/session"
         let video = try JSONDecoder().decode(Frames.Video.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json")))
@@ -55,7 +89,11 @@ enum Session {
         let X = m.points.keys.sorted().map { let p = m.points[$0]!; return [p.0, p.1, p.2] }
         let cmed: V3 = (0..<3).map { j in median(Cs.map { $0[j] }) }
         let (n, ninl) = planeUp(X, up0, 0.01 * median(X.map { norm(sub($0, cmed)) }))
-        let up = n ?? up0
+        let imu = imuUp(D: D, times: ims.map { fr[$0.0].time }, Rs: Rs)
+        let up = imu?.0 ?? n ?? up0
+        if let (u, sp) = imu {
+            print(String(format: "pion z grawitacji IMU (rozrzut między zdjęciami %.2f°); zgadywany byłby odchylony o %.1f°", sp, acos(max(-1, min(1, dot(u, n ?? up0)))) * 180 / .pi))
+        }
         let A = alignRot(from: up, to: [0, 1, 0])                               // świat COLMAP -> świat y w górę
         let s = (try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/colmap/metric_scale.json"))) as! [String: Any])["scale"] as! Double
         let C0 = Cs[0]

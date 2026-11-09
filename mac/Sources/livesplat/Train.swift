@@ -4,7 +4,7 @@
 // raster bwd4 -> krycie (sigmoida), cechy (kolor do projekcji, położenie wprost do średnich), projekcja pbwd. Adam (eps 1e-15), lr położeń
 // malejące wykładniczo, normowanie kwaternionów, grubość w [1e-4, najdłuższa oś]. Dogęszczanie na CPU (pamięć współdzielona):
 // klony małych / podział dużych o średnim gradiencie > GRAD_THR, usuwanie przezroczystych i za dużych; szum SplitMix64 jak w Pythonie.
-// Zapis <D>/splat/splat.ply (kroki z liczby klatek) albo splat_<krok>.ply (kroki podane). Winietowanie obiektywu G(r) = 1 + a r² + b r⁴ (2 parametry wspólne dla nagrania, Adam na
+// Zapis <D>/splat/<nazwa miejsca>.ply (kroki z liczby klatek) albo splat_<krok>.ply (kroki podane). Winietowanie obiektywu G(r) = 1 + a r² + b r⁴ (2 parametry wspólne dla nagrania, Adam na
 // CPU) i mapa jasności klatki GX×GY (dopasowanie bez gradientu, jak w Pythonie) mnożą render przed stratą - model trzyma kolory bez winiety
 // i bez ekspozycji klatek; a, b w <out>/train.json, mapy w gainmap.f32. Płaskość (PLANE_*) wyrównuje gładkie powierzchnie, gdzie prior DA3 faluje.
 import Foundation
@@ -588,7 +588,7 @@ final class Trainer {
     }
 
     /// Trening; wynik <out>/<name>.ply (name nil: splat_<kroki>).
-    func run(steps: Int, out: String, name: String? = nil) throws {
+    func run(steps: Int, out: String, name: String? = nil, comments: [String] = []) throws {
         let t0 = Date()
         if model.deg < Trainer.SH_DEG {                                         // SH stopnia 3 (nowe współczynniki 0)
             let kr = (Trainer.SH_DEG + 1) * (Trainer.SH_DEG + 1) - 1, old = model.restK, nb = gpu.zeros(4 * model.n * kr * 3)
@@ -636,10 +636,12 @@ final class Trainer {
         }
         try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
         let file = name ?? "splat_\(String(format: "%05d", steps))"
-        if name != nil { try? FileManager.default.removeItem(atPath: seedPath) }   // przebieg (wynik splat.ply): splat startowy niepotrzebny - miejsce na dysku
-        try model.save(ply: "\(out)/\(file).ply")
-        try "{\"vignette\": [\(vig[0]), \(vig[1])], \"gainmap\": [\(Trainer.GX), \(Trainer.GY), \(Trainer.GC)]}\n".write(toFile: "\(out)/train.json", atomically: true, encoding: .utf8)
-        try gmap.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(out)/gainmap.f32")) }   // klatka × GY·GX × kanał log mnożnika (diagnostyka)
+        if name != nil { try? FileManager.default.removeItem(atPath: seedPath) }   // przebieg (wynik <nazwa miejsca>.ply): splat startowy niepotrzebny - miejsce na dysku
+        try model.save(ply: "\(out)/\(file).ply", comments: comments.isEmpty ? [] : comments + Library.eyeComment(Library.eye(model, D: String(S.dropLast("/session".count)))))
+        if name == nil {                                                        // diagnostyka (train <D> <kroki>); w przebiegu niepotrzebne - nikt ich nie czyta
+            try "{\"vignette\": [\(vig[0]), \(vig[1])], \"gainmap\": [\(Trainer.GX), \(Trainer.GY), \(Trainer.GC)]}\n".write(toFile: "\(out)/train.json", atomically: true, encoding: .utf8)
+            try gmap.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(out)/gainmap.f32")) }   // klatka × GY·GX × kanał log mnożnika (diagnostyka)
+        }
         print(String(format: "dogęszczanie: %d razy, średnio %.3f s; winietowanie a %.4f b %.4f (róg kadru %.3f)", densN, densT / Double(max(densN, 1)), vig[0], vig[1], 1 + vig[0] + vig[1]))
         print(String(format: "GOTOWE: %d gaussianów -> %@; %.0f s", model.n, out, Date().timeIntervalSince(t0)))
     }
