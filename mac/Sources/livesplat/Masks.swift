@@ -67,13 +67,10 @@ enum Masks {
         return out
     }
 
+    /// Skompilowany model <modele>/<name>.mlmodelc (aplikacja nie kompiluje modeli: kompilacja to etap przygotowania, mac/convert/README.md).
     static func loadModel(_ name: String, units: MLComputeUnits = .cpuAndGPU) throws -> MLModel {
-        let dir = Paths.models
-        let pkg = URL(fileURLWithPath: "\(dir)/\(name).mlpackage"), compiled = URL(fileURLWithPath: "\(dir)/\(name).mlmodelc")
-        if !FileManager.default.fileExists(atPath: compiled.path) {
-            let tmp = try MLModel.compileModel(at: pkg)
-            try FileManager.default.moveItem(at: tmp, to: compiled)
-        }
+        let compiled = URL(fileURLWithPath: "\(Paths.models)/\(name).mlmodelc")
+        guard FileManager.default.fileExists(atPath: compiled.path) else { throw Fail("brak modelu \(compiled.path)") }
         let cfg = MLModelConfiguration(); cfg.computeUnits = units
         return try MLModel(contentsOf: compiled, configuration: cfg)
     }

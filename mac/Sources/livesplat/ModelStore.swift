@@ -8,10 +8,10 @@ import Foundation
 enum ModelStore {
     static var base: String { ProcessInfo.processInfo.environment["LIVESPLAT_MODELS_URL"] ?? ModelManifest.base }
 
-    /// Model jest, jeśli w katalogu modeli leży .mlmodelc albo (wersja deweloperska) .mlpackage do skompilowania.
+    /// Model jest, jeśli w katalogu modeli leży skompilowany .mlmodelc.
     static func present(_ name: String, in dir: String = Paths.models) -> Bool {
         let fm = FileManager.default
-        return fm.fileExists(atPath: "\(dir)/\(name).mlmodelc") || fm.fileExists(atPath: "\(dir)/\(name).mlpackage")
+        return fm.fileExists(atPath: "\(dir)/\(name).mlmodelc")
     }
     static var missing: [ModelManifest.File] { ModelManifest.files.filter { !present($0.name) } }
     static var ready: Bool { missing.isEmpty }

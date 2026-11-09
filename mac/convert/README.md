@@ -12,19 +12,25 @@ Pliki źródłowe modeli (`*.mlpackage`) nie są w repozytorium ani na serwerze 
 
 ## 1. Środowiska (raz)
 
-Dwa osobne, bo Depth Anything 3 potrzebuje nowszego torcha niż konwersja modeli transformers. Z głównego katalogu repozytorium:
+Dwa osobne, bo Depth Anything 3 potrzebuje nowszego torcha niż konwersja modeli transformers. Oba na Pythonie 3.12 z Homebrew
+(`brew install python@3.12`; 9.11 sprawdzone: Mask2Former na 3.12 - wagi identyczne jak na 3.9, wynik zgodny z torchem; Python 3.9
+jest w Homebrew wyłączony). Z głównego katalogu repozytorium:
 
 ```
-python3.9  -m venv .venv-hf  && .venv-hf/bin/pip  install -r mac/convert/requirements-hf.txt
+python3.12 -m venv .venv-hf  && .venv-hf/bin/pip  install -r mac/convert/requirements-hf.txt
 python3.12 -m venv .venv-da3 && .venv-da3/bin/pip install -r mac/convert/requirements-da3.txt
+.venv-da3/bin/pip install --no-deps "depth_anything_3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4"
 ```
+
+Depth Anything 3 bez zależności: jego pyproject wymaga `numpy<2` (sprzeczne z resztą) i kilkunastu pakietów zbędnych do konwersji
+(xformers, open3d, ...); to, czego naprawdę potrzebuje import, jest w `requirements-da3.txt`.
 
 ## 2. Wagi (raz, wymaga sieci)
 
 Pobierane do pamięci podręcznej Hugging Face (domyślnie `~/.cache/huggingface/hub`, inny katalog: `HF_HOME`); krok 3 bierze je stamtąd.
 
 ```
-.venv-hf/bin/huggingface-cli download facebook/mask2former-swin-tiny-coco-panoptic
+.venv-hf/bin/hf download facebook/mask2former-swin-tiny-coco-panoptic
 .venv-da3/bin/hf download depth-anything/DA3-LARGE-1.1
 ```
 
@@ -39,15 +45,14 @@ HF_HUB_OFFLINE=1 KMP_DUPLICATE_LIB_OK=TRUE .venv-da3/bin/python mac/convert/da3.
 ## 4. Kompilacja do `.mlmodelc`
 
 ```
-rm -rf mac/models/*.mlmodelc
+rm -rf mac/models/Mask2FormerPerson.mlmodelc mac/models/DA3.mlmodelc
 for m in Mask2FormerPerson DA3; do
   DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun coremlcompiler compile mac/models/$m.mlpackage mac/models/
 done
 ```
 
-(Bez tego kroku aplikacja w wersji deweloperskiej skompiluje je sama przy pierwszym użyciu - `Masks.loadModel` - ale do paczek na
-serwer potrzebne są gotowe `.mlmodelc`.) Uwaga: istniejący `mac/models` ma pierwszeństwo przed pobranymi modelami (`Paths.models`),
-więc wersja deweloperska od razu używa nowych.
+Kompilacja jest wymaganym etapem: aplikacja używa tylko gotowych `.mlmodelc` i sama niczego nie kompiluje. Uwaga: istniejący
+`mac/models` ma pierwszeństwo przed pobranymi modelami (`Paths.models`), więc wersja deweloperska od razu używa nowych.
 
 ## 5. Sprawdzenie
 
