@@ -11,3 +11,7 @@ ios/legacy-*.tar.gz
 .venv-da3/
 # paczki modeli do wysłania na serwer (mac/package_models.sh)
 mac/dist/
+# paczka do rozesłania (mac/make_app.sh --notarize)
+mac/Memorooms.dmg
+mac/notary.log
+app.zip
