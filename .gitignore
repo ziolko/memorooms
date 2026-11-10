@@ -12,7 +12,5 @@ ios/legacy-*.tar.gz
 .venv-da3/
 # model packages to upload to the server (mac/package_models.sh)
 mac/dist/
-# package for distribution (mac/make_app.sh --notarize)
-mac/Memorooms.dmg
-mac/notary.log
-app.zip__pycache__/
+# Python bytecode (model converters)
+__pycache__/

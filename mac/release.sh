@@ -1,7 +1,7 @@
 #!/bin/zsh
 # Uploads Memorooms for Mac to App Store Connect (TestFlight on the Mac, then the Mac App Store) - like ios/release.sh.
-#   ./store_app.sh               app (make_app.sh, sandbox) -> archive -> App Store signing and upload
-#   ./store_app.sh --no-upload   only the archive and the signed app in build/store/export (no upload)
+#   ./release.sh               app (make_app.sh, sandbox) -> archive -> App Store signing and upload
+#   ./release.sh --no-upload   only the archive and the signed app in build/store/export (no upload)
 # Requires: the Memorooms app in App Store Connect with the macOS platform (the same identifier com.memorooms.ios as on the iPhone), Xcode signed in to team account 6J97B56MD7.
 # The App Store certificate and profile are chosen by Xcode (-allowProvisioningUpdates, automatic signing). Build number = date and time.
 set -euo pipefail

@@ -13,7 +13,8 @@ Models on the first run (`models` step, `ModelStore.swift`): compiled `.mlmodelc
 `./package_models.sh <url>` -> `dist/models/*.partNN` + `Sources/livesplat/Pipeline/ModelManifest.swift` (URL, sizes, checksums); upload all parts
 to `<url>/` (Cloudflare R2, the dashboard accepts up to 300 MB), then `./make_app.sh`. `LIVESPLAT_MODELS_URL` changes the URL without rebuilding.
 
-Window: `./make_app.sh` -> `Memorooms.app` (double-click: video selection, step progress, splat preview); `livesplat gui [<D>]` from the terminal.
+Window: `./make_app.sh` -> `Memorooms.app` (development build; double-click: video selection, step progress, splat preview); `livesplat gui [<D>]` from the terminal.
+Release: `./release.sh` builds the sandboxed app, signs it for the App Store and uploads it to App Store Connect (TestFlight); `--no-upload` only exports.
 
 Metal kernels: one `.metal` file per library in `Kernels/` (`project`, `raster`, `util`, `gather`, `sort`, `densify`, `live` - rendering;
 `train`, `init`, `depthcons` - steps; `sift`, `match`, `ransac`, `ba`, `gp` - camera tracking), all embedded in the executable at build time

@@ -1,20 +1,11 @@
 #!/bin/zsh
 # “Memorooms.app” bundle (a window on double-click, no Terminal): release build, executable + Info.plist, signature.
-# Signature: with --notarize the “Developer ID Application” certificate from the keychain (hardened runtime, timestamp), without - ad hoc (this Mac only);
-# always sandboxed (Memorooms.entitlements; the same app as in the Mac App Store - store_app.sh).
-#   ./make_app.sh              app
-#   ./make_app.sh --notarize   also Memorooms.dmg for distribution (app + Applications shortcut), signed and notarized by Apple
-#                              (keychain profile “memorooms”: xcrun notarytool store-credentials memorooms --apple-id <Apple ID>
-#                              --team-id 6J97B56MD7); notarization ticket stapled to the disk image and the app - opens without warnings
+# Always sandboxed (Memorooms.entitlements; the same app as in the Mac App Store, uploaded by release.sh).
+#   ./make_app.sh   development build, ad hoc signature (this Mac only; a keychain certificate would ask for the password every time)
+# SIGN_ID=<identity> signs with a certificate instead (hardened runtime, timestamp); release.sh uses it.
 set -e
 cd "$(dirname "$0")"
-# development build (without --notarize): ad hoc signature - the keychain certificate asks for the password every time
-ID=${SIGN_ID:-}                                                          # SIGN_ID: a different signature (store_app.sh)
-if [[ ${1:-} == --notarize ]]; then
-  # first "Developer ID Application: ..." identity in the keychain (unless SIGN_ID is set)
-  [[ -z $ID ]] && ID=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
-  if [[ -z $ID ]]; then echo "no Developer ID Application certificate in the keychain"; exit 1; fi
-fi
+ID=${SIGN_ID:-}
 swift build -c release
 APP="Memorooms.app"
 rm -rf "$PWD/$APP"
@@ -49,26 +40,5 @@ if [[ -n $ID ]]; then
   codesign --verify --strict "$APP"
 else
   codesign --force --entitlements Memorooms.entitlements -s - "$APP"
-fi
-if [[ ${1:-} == --notarize ]]; then
-  # app: notarization and ticket (also for when someone copies just the app, e.g. via AirDrop)
-  rm -f app.zip; ditto -c -k --keepParent "$APP" app.zip
-  xcrun notarytool submit app.zip --keychain-profile memorooms --wait | tee notary.log
-  rm -f app.zip
-  grep -q "status: Accepted" notary.log || { echo "app notarization failed (notary.log; details: xcrun notarytool log <id> --keychain-profile memorooms)"; exit 1; }
-  xcrun stapler staple "$APP"
-  # disk image: app + Applications shortcut, signature, notarization, ticket
-  STAGE=$(mktemp -d); ditto "$APP" "$STAGE/$APP"; ln -s /Applications "$STAGE/Applications"
-  rm -f Memorooms.dmg
-  hdiutil create -volname Memorooms -srcfolder "$STAGE" -fs APFS -format ULFO -ov Memorooms.dmg >/dev/null
-  rm -rf "$STAGE"
-  codesign --force --timestamp --sign "$ID" Memorooms.dmg
-  xcrun notarytool submit Memorooms.dmg --keychain-profile memorooms --wait | tee notary.log
-  grep -q "status: Accepted" notary.log || { echo "disk image notarization failed (notary.log)"; exit 1; }
-  rm -f notary.log
-  xcrun stapler staple Memorooms.dmg
-  spctl --assess --type execute --verbose "$APP"
-  spctl --assess --type open --context context:primary-signature --verbose Memorooms.dmg
-  echo "for distribution: $PWD/Memorooms.dmg"
 fi
 echo "done: $PWD/$APP (signature: ${ID:-ad hoc})"
