@@ -270,28 +270,38 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     /// Session: 0.5× camera (or 1×) -> video and preview; LiDAR -> depth (multi-camera session), when the phone allows it.
+    /// Built once and reused by every recording; each recording only resets the camera settings (prepareCamera). Replacing the session
+    /// would mean attaching the preview layer to a new session while the old one, being torn down, still attaches it to itself - an
+    /// assertion inside AVFoundation (AVCaptureVideoPreviewLayer attachToFigCaptureSession) that crashed the app on later recordings.
     private func configure() throws {
         guard let cam = Self.ultraWide ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
             throw NSError(domain: "Memorooms", code: 1, userInfo: [NSLocalizedDescriptionKey: "no back camera"])
         }
-        if let old = session {
-            // the outputs (videoOut, depthOut) are shared across recordings: while attached to the old session they can't be added to a new one
-            // (canAddOutput false, so the new recording gets no frames). The old session is fully torn down - on the session queue, after any
-            // pending startRunning/stopRunning (tearing down concurrently with them crashes)
-            sessionQ.sync {
-                if old.isRunning { old.stopRunning() }
-                old.beginConfiguration()
-                for connection in old.connections { old.removeConnection(connection) }
-                for input in old.inputs { old.removeInput(input) }
-                for output in old.outputs { old.removeOutput(output) }
-                old.commitConfiguration()
-            }
-            session = nil
+        if session != nil, camera === cam {
+            sessionQ.sync {}                                               // wait for a pending stopRunning from the previous recording
+            try prepareCamera(cam)
+            return
         }
         let useLidar = Self.lidarWithUltraWide
         let newSession: AVCaptureSession = useLidar ? AVCaptureMultiCamSession() : AVCaptureSession()
         newSession.automaticallyConfiguresCaptureDeviceForWideColor = false              // we set the color space ourselves (below)
         newSession.beginConfiguration(); defer { newSession.commitConfiguration() }
+        do { try build(newSession, cam, useLidar: useLidar) } catch {
+            // a half-built session keeps the shared outputs attached (canAddOutput would fail next time): detach everything
+            for connection in newSession.connections { newSession.removeConnection(connection) }
+            for input in newSession.inputs { newSession.removeInput(input) }
+            for output in newSession.outputs { newSession.removeOutput(output) }
+            throw error
+        }
+        camera = cam; session = newSession
+        badge = (Self.ultraWide != nil ? "0.5×" : "1×") + (lidar != nil ? " · LiDAR" : "")
+    }
+
+    /// Camera settings for a new recording: the widest 4:3 format up to 1920 px at 30 fps, continuous autofocus on the frame center,
+    /// automatic exposure and white balance (lockCamera locks them once the picture settles; without this reset a later recording would
+    /// start from the previous recording's locked values), no video HDR, sRGB, no low-light boost, distortion correction.
+    private func prepareCamera(_ cam: AVCaptureDevice) throws {
+        let useLidar = Self.lidarWithUltraWide
         // 4:3 format with width <= 1920 (the largest), 30 fps; in a multi-camera session only formats that support it
         let videoFormats = cam.formats.filter { format in
             let size = Self.dimensions(format)
@@ -306,6 +316,8 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         // focus: continuous autofocus on the frame center until locking (lockCamera waits until it stops adjusting)
         if cam.isFocusPointOfInterestSupported { cam.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
         if cam.isFocusModeSupported(.continuousAutoFocus) { cam.focusMode = .continuousAutoFocus }
+        if cam.isExposureModeSupported(.continuousAutoExposure) { cam.exposureMode = .continuousAutoExposure }
+        if cam.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { cam.whiteBalanceMode = .continuousAutoWhiteBalance }
         if cam.isSmoothAutoFocusSupported { cam.isSmoothAutoFocusEnabled = false }
         // no video HDR (tone mapping varying over time and across the frame = blotches on walls) and a fixed sRGB color space
         if cam.activeFormat.isVideoHDRSupported { cam.automaticallyAdjustsVideoHDREnabled = false; cam.isVideoHDREnabled = false }
@@ -314,6 +326,11 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         if cam.isGeometricDistortionCorrectionSupported { cam.isGeometricDistortionCorrectionEnabled = true }   // 0.5×: image close to the pinhole model
         cam.unlockForConfiguration()
         let activeSize = Self.dimensions(cam.activeFormat); width = Int(activeSize.width); height = Int(activeSize.height)
+    }
+
+    /// Inputs, outputs and connections of a new session (inside its configuration block); sets `lidar` when depth is connected.
+    private func build(_ newSession: AVCaptureSession, _ cam: AVCaptureDevice, useLidar: Bool) throws {
+        try prepareCamera(cam)
         let cameraInput = try AVCaptureDeviceInput(device: cam)
         guard newSession.canAddInput(cameraInput) else { throw Self.setupError(code: 2, "camera busy") }
         newSession.addInputWithNoConnections(cameraInput)
@@ -376,8 +393,6 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 }
             }
         }
-        camera = cam; session = newSession
-        badge = (Self.ultraWide != nil ? "0.5×" : "1×") + (lidar != nil ? " · LiDAR" : "")
     }
 
     private static func dimensions(_ format: AVCaptureDevice.Format) -> CMVideoDimensions {
