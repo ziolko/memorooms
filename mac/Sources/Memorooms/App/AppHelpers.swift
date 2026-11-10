@@ -75,7 +75,7 @@ func formatDuration(_ seconds: Double) -> String {
     return p.runModal() == .OK ? p.url : nil
 }
 
-/// Back to the memories grid: always the same button in the top left corner (preview, creating, chosen video).
+/// Back to the memories grid: always the same button in the top left corner (preview, creating).
 struct BackToMemories: View {
     let action: () -> Void
     var body: some View { Button(action: action) { Label("My memories", systemImage: "chevron.left") }.buttonStyle(.borderless) }

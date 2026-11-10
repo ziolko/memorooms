@@ -1,5 +1,5 @@
 // Program window (Memorooms without arguments) for non-technical people, in English, without jargon: start screen (choosing a video, recording
-// tips, saved places), video chosen (thumbnail, estimated time), working (4 stages instead of 10 steps, video frames on screen,
+// tips, saved places), working (4 stages instead of 10 steps, video frames on screen,
 // time remaining, details hidden), done (walking through the place, Preview.swift). Processing: `Memorooms run` as a child process
 // (the same executable; state and progress from <place>/status.json - RunStatus, Progress.swift; process output only for the log view). The window is created by AppKit (a SwiftUI WindowGroup
 // in a program outside a .app bundle sometimes doesn't open a window).
@@ -11,12 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
     var app: AppModel!
     private var openedBeforeLaunch = [URL]()                                  // files opened from Finder before the window exists
-    /// Double-click / Open With in Finder: a .memorooms recording is imported (a video or photo folder is chosen as from the dialog).
+    /// Double-click / Open With in Finder: the files are added like those chosen in the dialog (AppModel.add).
     func application(_ sender: NSApplication, open urls: [URL]) {
         MainActor.assumeIsolated {
             guard let app else { openedBeforeLaunch += urls; return }
-            let packages = urls.filter(RecordingImport.isPackage)
-            if !packages.isEmpty { app.importRecordings(packages) } else if let first = urls.first { app.add(first) }
+            app.add(urls)
         }
     }
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -88,13 +87,20 @@ struct RootView: View {
         Group {
             switch app.screen {
             case .home: HomeView()
-            case .chosen(let u): ChosenView(video: u)
             case .working(let p): WorkingView(place: p)
             case .viewing(let p): PlaceViewer(place: p) { app.reload(); app.screen = .home }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .bottom) {                                         // on every screen: a file opened from Finder is imported behind any of them
+            if let name = app.importing {
+                HStack(spacing: 10) { ProgressView().controlSize(.small); Text("Adding “\(name)”…") }
+                    .padding(.horizontal, 16).padding(.vertical, 10).background(.regularMaterial, in: Capsule()).padding(20)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
         .animation(.easeInOut(duration: 0.25), value: app.screen)
+        .animation(.easeOut(duration: 0.2), value: app.importing)
     }
 }

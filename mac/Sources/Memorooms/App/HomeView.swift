@@ -13,19 +13,18 @@ struct HomeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if scroll { ScrollView { content } } else { content }
+            if scroll {
+                ScrollViewReader { proxy in
+                    ScrollView { content }
+                        .onChange(of: app.latest) { _, id in if let id { withAnimation { proxy.scrollTo(id, anchor: .center) } } }
+                }
+            } else { content }
         }
         .overlay {
             if dropping {
                 RoundedRectangle(cornerRadius: 14).strokeBorder(Color.accentColor, lineWidth: 3).background(Color.accentColor.opacity(0.06))
                     .overlay { Label("Drop a video, a folder of photos or a Memorooms recording", systemImage: "film").font(.title3.weight(.semibold)).foregroundStyle(.tint) }
                     .padding(10).allowsHitTesting(false)
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if let name = app.importing {
-                HStack(spacing: 10) { ProgressView().controlSize(.small); Text("Adding “\(name)”…") }
-                    .padding(.horizontal, 16).padding(.vertical, 10).background(.regularMaterial, in: Capsule()).padding(20)
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $dropping) { items in
@@ -182,11 +181,21 @@ struct PlacesGrid: View {
                         if peer.denied { Button("Cancel") { app.receive(false) }.controlSize(.small).padding(8) }
                     }
                     .popover(isPresented: $adding, arrowEdge: .bottom) { sources }
-                if let i = peer.incoming, !app.places.contains(where: { $0.dir.lastPathComponent == i.session }) { IncomingCard(incoming: i) }
+                if let i = peer.incoming, !app.places.contains(where: { $0.dir.lastPathComponent == i.session }) { IncomingCard(incoming: i).transition(.opacity) }
                 ForEach(app.places) { p in
                     let busy = job.running && job.isFor(p)
-                    Button { app.open(p) } label: { PlaceCard(place: p, busy: busy, hovered: hovered == p.id) }.buttonStyle(.plain)
+                    let fresh = p.file == nil && app.fresh.contains(p.dir.lastPathComponent)
+                    Button { app.open(p) } label: { PlaceCard(place: p, busy: busy, hovered: hovered == p.id, fresh: fresh) }.buttonStyle(.plain)
                         .contextMenu { menu(p) }
+                        .overlay(alignment: .top) {                                    // “Start” in the thumbnail's corner: the next step for a memory never run
+                            if !job.running && p.notStarted {
+                                Color.clear.aspectRatio(4 / 3, contentMode: .fit).overlay(alignment: .bottomTrailing) {
+                                    Button { app.resume(p) } label: { Label("Start", systemImage: "play.fill") }
+                                        .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.small).padding(8)
+                                        .help("Turn this recording into a 3D memory")
+                                }
+                            }
+                        }
                         .overlay(alignment: .topTrailing) {
                             if hovered == p.id && !busy {
                                 Menu { menu(p) } label: { Image(systemName: "ellipsis").font(.body.weight(.bold)).frame(width: 26, height: 26) }
@@ -195,12 +204,16 @@ struct PlacesGrid: View {
                             }
                         }
                         .onHover { h in if h { hovered = p.id } else if hovered == p.id { hovered = nil } }
+                        .modifier(Arrival(animate: fresh && !app.announced.contains(p.dir.lastPathComponent)) { app.announced.insert(p.dir.lastPathComponent) })
+                        .transition(.asymmetric(insertion: .identity, removal: .scale(scale: 0.9).combined(with: .opacity)))
                 }
                 // at the end: downloadable Zip-NeRF samples - always (also next to the user's own memories), except those already added or deleted by the user
                 // (“Delete…” on the sample tile)
                 let added = Set(app.places.compactMap { $0.sample?.id })
                 ForEach(Samples.all.filter { !added.contains($0.id) && !app.hiddenSamples.contains($0.id) }) { SampleCard(sample: $0) }
             }
+            // tiles added, received or removed: the new one fades in and the others slide to their places
+            .animation(.spring(duration: 0.4), value: app.places.map(\.id) + [peer.incoming?.session ?? ""])
         }
         .alert("Rename Memory", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $newName)
@@ -241,6 +254,21 @@ struct PlacesGrid: View {
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([p.file ?? p.dir]) }
         Divider()
         Button("Delete…", role: .destructive) { toDelete = p }.disabled(job.running && job.isFor(p))
+    }
+}
+
+/// Arrival of a new tile: it grows into its slot with a bounce, once (`done` records that it played; a tile scrolled back in appears as is).
+struct Arrival: ViewModifier {
+    let done: () -> Void
+    @State var hidden: Bool
+    init(animate: Bool, done: @escaping () -> Void) { self.done = done; _hidden = State(initialValue: animate) }
+    func body(content: Content) -> some View {
+        content.scaleEffect(hidden ? 0.6 : 1).opacity(hidden ? 0 : 1)
+            .onAppear {
+                guard hidden else { return }
+                done()
+                withAnimation(.spring(duration: 0.6, bounce: 0.35).delay(0.2)) { hidden = false }   // after the other tiles have moved aside
+            }
     }
 }
 
@@ -307,6 +335,7 @@ struct PlaceCard: View {
     let place: Place
     let busy: Bool
     var hovered = false
+    var fresh = false                                                         // just added and not opened yet: accent border and “New”
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Color.secondary.opacity(0.12).aspectRatio(4 / 3, contentMode: .fit)            // size from the grid column, the image only fills it
@@ -316,7 +345,7 @@ struct PlaceCard: View {
                 }
                 .overlay(alignment: .topLeading) { if place.isSample { SampleBadge().padding(8).help(Samples.notOurs) } }
                 .clipShape(RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(hovered ? 0.25 : 0.08), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(fresh ? Color.accentColor : Color.primary.opacity(hovered ? 0.25 : 0.08), lineWidth: fresh ? 2 : 1))
                 .shadow(color: .black.opacity(hovered ? 0.18 : 0.08), radius: hovered ? 10 : 4, y: hovered ? 4 : 2)
             VStack(alignment: .leading, spacing: 4) {
                 Text(place.title).font(.body.weight(.semibold)).lineLimit(1)
@@ -339,7 +368,7 @@ struct PlaceCard: View {
         if busy { return (.orange, "Working…") }
         if !place.supported { return (.red, "Not supported") }
         if place.done { return (.green, "Ready") }
-        let started = FileManager.default.fileExists(atPath: place.files.runLog)
-        return (.secondary, started ? "Not finished" : "Not started")
+        if !place.notStarted { return (.secondary, "Not finished") }
+        return fresh ? (.accentColor, "New") : (.secondary, "Not started")
     }
 }

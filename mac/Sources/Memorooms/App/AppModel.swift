@@ -3,7 +3,7 @@ import AppKit
 import SwiftUI
 import UserNotifications
 
-enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) }
+enum Screen: Equatable { case home, working(Place), viewing(Place) }
 
 @MainActor final class AppModel: ObservableObject {
     @Published var screen = Screen.home
@@ -13,9 +13,12 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
     @Published var hiddenSamples = Set(UserDefaults.standard.stringArray(forKey: "hiddenSamples") ?? []) {
         didSet { UserDefaults.standard.set(Array(hiddenSamples).sorted(), forKey: "hiddenSamples") }
     }
-    @Published var copying = false                                         // copying the chosen video into the place folder (start)
-    @Published var importing: String? = nil                                // .memorooms file being unpacked (its name)
+    @Published var importing: String? = nil                                // file being added: copied or unpacked (its name)
     private var importQueue = [URL]()
+    /// Folder names of places just added (from the iPhone or a file): their tiles are marked “New” until opened or started.
+    @Published var fresh = Set<String>()
+    var announced = Set<String>()                                          // those of them whose tile has already played its arrival animation
+    @Published var latest: String? = nil                                   // id of the newest such place: the grid scrolls to its tile
     let job = Job()
     let peer = PeerReceiver()                                                 // receiving recordings from the iPhone (Peer.swift)
 
@@ -26,7 +29,8 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         reload()
         peer.onSession = { [weak self] dir, video in                           // session received: place in the list, not started
             guard let self else { return }
-            self.reload(); let name = dir.lastPathComponent                    // the received place shows as a tile; a dialog only on error
+            let name = dir.lastPathComponent                                   // the received place shows as a tile; a dialog only on error
+            if video { self.arrived(dir) } else { self.reload() }
             if !video { self.notice = "Received “\(name)” from your iPhone, but it has no video, so it cannot be turned into a memory here." }
             self.notify("Received from iPhone", video ? "Open “\(name)” and click Start to create the 3D memory." : "“\(name)” has no video.")
         }
@@ -122,79 +126,76 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         places = out.sorted { $0.created > $1.created }
     }
 
-    /// A file chosen, dropped or opened from Finder: a .memorooms recording is imported, anything else goes to choose().
-    func add(_ u: URL) {
-        if RecordingImport.isPackage(u) { importRecordings([u]) } else { choose(u) }
+    /// The unfinished place in working folder `dir`, if it is in the list.
+    private func unfinished(_ dir: URL) -> Place? { places.first { $0.file == nil && $0.dir.lastPathComponent == dir.lastPathComponent } }
+
+    /// A place just added (from the iPhone or a file): in the list, marked “New”, scrolled into view.
+    private func arrived(_ dir: URL) {
+        fresh.insert(dir.lastPathComponent); reload()
+        latest = unfinished(dir)?.id
     }
 
-    /// .memorooms files (shared from the iPhone) become places like recordings received over the network: a tile, not started.
-    /// One after another, off the main thread; a failure shows a notice.
-    func importRecordings(_ urls: [URL]) {
-        importQueue += urls
+    /// A file chosen, dropped or opened from Finder: a video, a photo directory or a .memorooms recording.
+    func add(_ u: URL) { add([u]) }
+
+    /// Each file becomes a place that is not started, like a recording received over the network: a “New” tile in the grid; the screen
+    /// never changes. One after another, off the main thread (copying or unpacking a large file); a failure shows a notice.
+    func add(_ urls: [URL]) {
+        for u in urls {
+            if !RecordingImport.isPackage(u) && Thumbs.isFolder(u) && Frames.photos(u.path).count < 10 {
+                notice = "“\(u.lastPathComponent)” has no photos to use. Choose a video or a folder with at least 10 photos."; continue
+            }
+            importQueue.append(u)
+        }
         guard importing == nil, let next = importQueue.first else { return }
         importQueue.removeFirst()
         importing = next.lastPathComponent
         Task.detached {
-            let result = Swift.Result { try RecordingImport.run(next) }
+            let result = Swift.Result { try RecordingImport.isPackage(next) ? RecordingImport.run(next) : AppModel.makePlace(next) }
             await MainActor.run {
-                self.importing = nil; self.reload()
+                self.importing = nil
                 switch result {
-                case .success(let dir): print("imported \(next.path) -> \(dir.path)")
+                case .success(let dir): print("added \(next.path) -> \(dir.path)"); self.arrived(dir)
                 case .failure(let error):
-                    logError("could not import \(next.path): \(error)")
-                    self.notice = error.localizedDescription
+                    logError("could not add \(next.path): \(error)")
+                    self.reload(); self.notice = error.localizedDescription
                 }
-                self.importRecordings([])                                     // the next file, if any
+                self.add([])                                                  // the next file, if any
             }
         }
     }
 
-    /// A video or a photo directory (at least 10); otherwise a message.
-    func choose(_ u: URL) {
-        if Thumbs.isFolder(u) && Frames.photos(u.path).count < 10 { notice = "“\(u.lastPathComponent)” has no photos to use. Choose a video or a folder with at least 10 photos."; return }
-        screen = .chosen(u)
-    }
-
-    /// New place from a video: folder, thumbnail, description; processing starts. The video (or photo folder) is copied to <place>/capture
-    /// (sandbox: access to the chosen file expires when the app quits, and pipeline steps are separate processes; on the same
-    /// APFS volume the copy is a clone - takes no space). It stays, like iPhone recordings (for reprocessing).
-    func start(_ video: URL) {
-        if busy("start this one") { return }
+    /// New place from a video or a photo directory: folder, description and a copy of the source in <place>/capture (sandbox: access to
+    /// the chosen file expires when the app quits, and pipeline steps are separate processes; on the same APFS volume the copy is a
+    /// clone - takes no space). The copy stays, like iPhone recordings (for reprocessing). place.json is written last, so the place
+    /// shows up only when complete. Blocking: call off the main thread.
+    nonisolated static func makePlace(_ video: URL) throws -> URL {
         let title = Thumbs.title(video), fileManager = FileManager.default
         var placeDir = Brand.places.appendingPathComponent(title), number = 2         // first free name: “title”, “title 2”, …
         while fileManager.fileExists(atPath: placeDir.path) { placeDir = Brand.places.appendingPathComponent("\(title) \(number)"); number += 1 }
         let files = PlaceFiles(placeDir.path)
         let captureDir = URL(fileURLWithPath: files.capture, isDirectory: true), local = captureDir.appendingPathComponent(video.lastPathComponent)
         let info = PlaceInfo(title: title, video: local.path, created: Date(), allFrames: Thumbs.isFolder(video) ? true : nil)
+        let scoped = video.startAccessingSecurityScopedResource()
+        defer { if scoped { video.stopAccessingSecurityScopedResource() } }
         do {
             try fileManager.createDirectory(at: captureDir, withIntermediateDirectories: true)
+            try fileManager.copyItem(at: video, to: local)
             try JSONEncoder().encode(info).write(to: URL(fileURLWithPath: files.placeJSON))
         } catch {
-            logError("could not create the place folder \(placeDir.path): \(error)")
-            notice = "Could not create a folder for “\(title)”: \(error.localizedDescription)"; return
+            try? fileManager.removeItem(at: placeDir)
+            throw RecordingImport.Failure(message: "Could not add “\(video.lastPathComponent)”: \(error.localizedDescription)")
         }
-        Thumbs.save(video, to: URL(fileURLWithPath: files.thumb))
-        let p = place(placeDir); reload()
-        screen = .working(p); copying = true
-        Task.detached {
-            let ok: Bool
-            do { try FileManager.default.copyItem(at: video, to: local); ok = true } catch {
-                ok = false; logError("could not copy \(video.path) to \(local.path): \(error)")
-            }
-            await MainActor.run {
-                self.copying = false
-                if ok { self.job.start(video: local, dir: placeDir) } else { self.job.failedStep = .step(.frames) }
-            }
-        }
+        return placeDir
     }
 
-    /// New place from a Zip-NeRF sample: folder with place.json ("sample") and a thumbnail; the first pipeline step downloads the video (Samples.run).
     /// Processing in progress (here or in another copy of the app): a message instead of a second one at once.
     func busy(_ what: String) -> Bool {
         guard job.running || Pipeline.busy() else { return false }
         notice = "Another memory is being created right now. You can \(what) when it's done."; return true
     }
 
+    /// New place from a Zip-NeRF sample: folder with place.json ("sample") and a thumbnail; the first pipeline step downloads the video (Samples.run).
     func startSample(_ sample: Samples.Item) {
         if busy("try the sample") { return }
         let fileManager = FileManager.default, title = "\(sample.title) (sample)"
@@ -217,6 +218,7 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
     /// Finishing an interrupted place (completed steps are skipped).
     func resume(_ p: Place) {
         if busy("continue “\(p.title)”") { return }
+        fresh.remove(p.dir.lastPathComponent)
         // sample: the video may be missing - the "sample" step downloads it
         guard let video = p.video, FileManager.default.fileExists(atPath: video) || p.sample != nil else {
             job.failedStep = .step(.frames); screen = .working(p); return
@@ -226,6 +228,7 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
 
     func open(_ p: Place) {
         if !p.supported { notice = "“\(p.title)” wasn't made with Memorooms, so it can't be opened here."; return }
+        fresh.remove(p.dir.lastPathComponent)
         if p.done {
             screen = .viewing(p)
         } else if job.running {

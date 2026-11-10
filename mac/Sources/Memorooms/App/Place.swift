@@ -24,6 +24,8 @@ struct Place: Identifiable, Equatable {
     var credit: String? = nil                                                 // memorooms.credit from the header (sample, also a copy from someone else)
     var thumbDate: Date? = nil                                                // thumbnail's modification time: a new thumbnail changes the place, so its tile redraws
     var done: Bool { file != nil || Result.find(dir.path) != nil }
+    /// Never run: no result and no run log (just added from the iPhone or a file).
+    var notStarted: Bool { supported && !done && !FileManager.default.fileExists(atPath: files.runLog) }
     /// Splat: the library file; places from older versions not yet moved - splat/<name>.ply in the folder (Result).
     var splat: String { file?.path ?? Result.find(dir.path) ?? Result.path(dir.path) }
     /// Paths inside the working folder.

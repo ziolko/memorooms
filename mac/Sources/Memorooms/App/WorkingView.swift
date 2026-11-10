@@ -1,61 +1,7 @@
-// Chosen video and working screens: stages, notes and the frame slideshow.
+// Working screen: stages, notes and the frame slideshow.
 import AVFoundation
 import AppKit
 import SwiftUI
-
-struct ChosenView: View {
-    @EnvironmentObject var app: AppModel
-    let video: URL
-    @State var thumb: NSImage? = nil
-    @State var seconds = 0.0
-    let needsModels = !ModelStore.ready
-    var body: some View {
-        VStack(spacing: 26) {
-            Spacer()
-            ZStack {
-                Color.secondary.opacity(0.15)
-                if let thumb { Image(nsImage: thumb).resizable().scaledToFit() } else { ProgressView() }
-            }
-            .frame(maxWidth: 560, maxHeight: 360).clipShape(RoundedRectangle(cornerRadius: 18)).shadow(radius: 12, y: 6)
-            VStack(spacing: 8) {
-                Text(Thumbs.title(video)).font(.title2.weight(.semibold))
-                if Thumbs.isFolder(video) { Text("\(Int((seconds * Masks.KEYFRAME_RATE).rounded())) photos").foregroundStyle(.secondary) }
-                if seconds > 0 {
-                    Text("This will take \(humanTime(max(300, Job.estimate(seconds: seconds, frames: Thumbs.frames(video, seconds: seconds))))). You can keep using your Mac in the meantime.")
-                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
-                }
-                if needsModels {                                              // first place: models to download (step "models", ModelStore.swift)
-                    Label(ModelsNote.text, systemImage: "lock.shield")
-                        .foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 4)
-                }
-            }
-            HStack(spacing: 14) {
-                Button("Choose another") { if let u = pickVideo() { app.choose(u) } }.controlSize(.large)
-                Button { app.start(video) } label: { Label("Start", systemImage: "play.fill").padding(.horizontal, 18).padding(.vertical, 4) }
-                    .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
-            }
-            Spacer()
-        }
-        .padding(40)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .overlay(alignment: .topLeading) { BackToMemories { app.screen = .home }.keyboardShortcut(.cancelAction).padding(.leading, 16).padding(.top, 34) }
-        .task(id: video) {
-            seconds = await Thumbs.duration(video)
-            if Thumbs.isFolder(video) {
-                let folder = video
-                if let image = await Task.detached(operation: { Thumbs.photo(folder, side: 1200) }).value {
-                    thumb = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-                }
-                return
-            }
-            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: video))
-            generator.appliesPreferredTrackTransform = true; generator.maximumSize = CGSize(width: 1200, height: 1200)
-            if let image = try? await generator.image(at: CMTime(seconds: min(3, seconds / 3), preferredTimescale: 600)).image {
-                thumb = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-            }
-        }
-    }
-}
 
 struct WorkingView: View {
     @EnvironmentObject var app: AppModel
@@ -82,7 +28,7 @@ struct WorkingView: View {
                     ForEach(visibleStages, id: \.title) { stage in StageRow(stage: stage) }
                 }
                 if place.narrowLens { LensNote() }
-                if !job.running && !ModelStore.ready { ModelsNote() }               // before the first run (an iPhone recording doesn't go through ChosenView)
+                if !job.running && !ModelStore.ready { ModelsNote() }               // before the first run
                 if let problem = job.problem {
                     Text(problem.advice).fixedSize(horizontal: false, vertical: true)
                     HStack {
