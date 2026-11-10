@@ -27,7 +27,7 @@ enum KernelTest {
     }
 
     /// Kernels defined but deliberately not dispatched (library -> names).
-    static let notDispatched: [String: Set<String>] = ["project": ["pbwd"]]   // plain pbwd: training uses the PBWD_COMPACT variant pbwd_c
+    static let notDispatched: [String: Set<String>] = [:]
 
     static func test() throws {
         let gpu = GPU.shared
@@ -60,12 +60,12 @@ enum KernelTest {
             guard unusedKernels.isEmpty else { throw Fail("FAILED: kernels: \(library): kernels never dispatched \(unusedKernels.sorted())") }
         }
         print("  ok: kernels: every defined kernel is dispatched")
-        // the pbwd variants: plain pbwd only without PBWD_COMPACT, pbwd_c only with it
+        // pbwd_c exists only in the PBWD_COMPACT build of project.metal
         let plain = try gpu.compile(Paths.kernel("project")).functionNames, compact = try gpu.compile(Trainer.compactProjectSource()).functionNames
-        guard plain.contains("pbwd"), !plain.contains("pbwd_c"), compact.contains("pbwd_c"), !compact.contains("pbwd") else {
-            throw Fail("FAILED: kernels: pbwd variants: \(plain) / \(compact)")
+        guard !plain.contains("pbwd"), !plain.contains("pbwd_c"), compact.contains("pbwd_c"), !compact.contains("pbwd") else {
+            throw Fail("FAILED: kernels: pbwd_c only in the PBWD_COMPACT build: \(plain) / \(compact)")
         }
-        print("  ok: kernels: pbwd / pbwd_c variants")
+        print("  ok: kernels: pbwd_c only in the PBWD_COMPACT build")
         // GPU.load refuses a name already loaded from another library
         let probe = "kernel void qnorm(device float* q [[buffer(0)]], uint i [[thread_position_in_grid]]) { q[i] = 0; }"
         try Render.kernels()

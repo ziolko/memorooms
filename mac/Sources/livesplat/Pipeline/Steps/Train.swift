@@ -53,7 +53,7 @@ final class Trainer {
 
     /// Kernels/train.metal with the gain map size as #defines.
     static func kernelSource() throws -> String { try "#define TRAIN_GX \(GX)\n#define TRAIN_GY \(GY)\n#define TRAIN_GN \(GX * GY)\n" + Paths.kernel("train") }
-    /// Kernels/project.metal with pbwd compiled as pbwd_c: gradients at compact rows (row i = i-th visible instead of g).
+    /// Kernels/project.metal with PBWD_COMPACT defined, which adds the training-only kernel pbwd_c (gradients at compact rows).
     static func compactProjectSource() throws -> String { try "#define PBWD_COMPACT\n" + Paths.kernel("project") }
 
     struct LP {                                                                 // like struct LP in the kernels (field order = memory layout)

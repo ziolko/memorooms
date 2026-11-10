@@ -10,7 +10,7 @@ let package = Package(
         .executableTarget(name: "embed-kernels", path: "Sources/embed-kernels"),
         .plugin(name: "EmbedKernels", capability: .buildTool(), dependencies: ["embed-kernels"]),
         .executableTarget(name: "livesplat", dependencies: [.product(name: "MemoroomsShared", package: "shared")], path: "Sources/livesplat",
-                          swiftSettings: [.unsafeFlags(["-Ounchecked"])],
+                          swiftSettings: [.unsafeFlags(["-Ounchecked", "-Xcc", "-DACCELERATE_NEW_LAPACK"])],   // current Accelerate BLAS/LAPACK headers
                           plugins: ["EmbedKernels"]),
     ],
     swiftLanguageModes: [.v5]

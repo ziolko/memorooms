@@ -24,7 +24,7 @@ Metal kernels: one `.metal` file per library in `Kernels/` (`project`, `raster`,
 
 Shared with the iPhone app: `../shared` (Swift package `MemoroomsShared`, a dependency in `Package.swift`) - the peer protocol (`PeerProtocol`,
 used by `App/Peer.swift`) and the recording file formats (`RecordingInfo`, `DepthFile`, `MotionFile`, read by `Pipeline/Steps/ScaleSources.swift`
-and `Session.swift`). Change those formats only there; its tests (`cd ../shared && swift test`) pin the old bytes so old iPhone apps and recordings keep working.
+and `Session.swift`). Change those formats only there; its tests (`../shared/test.sh`) pin the old bytes so old iPhone apps and recordings keep working.
 
 ## Source layout (`Sources/livesplat/`)
 
