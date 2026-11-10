@@ -124,7 +124,7 @@ enum Init {
 
     struct Frames {
         let W: Int, H: Int, fx: Double, fy: Double, cx: Double, cy: Double, M: [[Double]], names: [String]
-        func inv(_ k: Int) -> [Double] { Depth.inv44(M[k]) }
+        func inv(_ k: Int) -> [Double] { Depth.invertRigid4x4(M[k]) }
         /// Pixel (x, y) at depth z -> camera-space point (xc, yc, z).
         @inline(__always) func unproject(_ x: Double, _ y: Double, _ z: Double) -> (Double, Double) { ((x + 0.5 - cx) / fx * z, (y + 0.5 - cy) / fy * z) }
     }
@@ -320,7 +320,7 @@ enum Init {
     static func run(D: String) throws {
         let Se = "\(D)/session", t0 = Date()
         let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(Se)/index.json")))
-        let good = Set(try JSONDecoder().decode(Split.Good.self, from: Data(contentsOf: URL(fileURLWithPath: "\(Se)/good_frames.json"))).good)
+        let good = Set(try JSONDecoder().decode(Split.GoodFrames.self, from: Data(contentsOf: URL(fileURLWithPath: "\(Se)/good_frames.json"))).good)
         let F = Frames(W: idx.tex[0], H: idx.tex[1], fx: idx.K[0], fy: idx.K[1], cx: idx.K[2], cy: idx.K[3], M: idx.images.map { $0.c2w }, names: idx.images.map { String($0.name.dropLast(4)) })
         let (Z0, SRC0, Z) = try prior(Se, F, good); Progress.report(0.15)
         VOX = VOX_PX * PX                                                       // cube from the pixel size at the median depth

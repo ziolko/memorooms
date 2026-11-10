@@ -1,6 +1,6 @@
 // Step 3: sparse reconstruction on keyframes - our own implementation, without the COLMAP program, following
 // the same algorithm as its global pipeline (feature_extractor, sequential_matcher, geometric_verifier, view_graph_calibrator,
-// global_mapper): SIFT features on the GPU (Sift.swift), pairs from the sequence (±SEQ, quadratic) + loops and matching on the GPU (Match.swift),
+// global_mapper): SIFT features on the GPU (Sift.swift), pairs from the sequence (±SEQ_NEIGHBORS, quadratic) + loops and matching on the GPU (Match.swift),
 // geometric verification, focal length from the view graph, rotation averaging and tracks (Geom.swift, Mapper.swift), global positioning,
 // bundle adjustment and retriangulation (GP.swift, BA.swift, Tri.swift). SQLite database and model in the COLMAP layout (COLMAP tools
 // can still read them). A single OPENCV camera (distortion self-calibration) with the initial focal length from step 1 without the “known” flag,
@@ -11,7 +11,7 @@ import Foundation
 import SQLite3
 
 enum Colmap {
-    static let SEQ = 12, PEAK = "0.002", NFEAT = "8192"
+    static let SEQ_NEIGHBORS = 12, PEAK = "0.002", NFEAT = "8192"
     // Distortion self-calibration: OPENCV camera (fx, fy, cx, cy, k1, k2, p1, p2) fitted in the mapper, frames undistorted in step 5.
     // Raw-camera footage needs real distortion; iPhone videos come out near zero (iOS already undistorts).
 

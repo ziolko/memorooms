@@ -9,12 +9,12 @@ import CoreML
 import Foundation
 
 enum Masks {
-    static let STEP = 3, SHARP_Q = 0.25, KEY_RATE = 5.0, WIN_S = 2.0           // STEP and sharpness window at 15 frames/s
-    /// Selection window (in frames) from the frame rate in video.json: ~KEY_RATE keyframes/s (15 fps -> 3, 10 -> 2), sharpness window ±WIN_S s.
+    static let STEP = 3, SHARP_Q = 0.25, KEYFRAME_RATE = 5.0, WIN_S = 2.0           // STEP and sharpness window at 15 frames/s
+    /// Selection window (in frames) from the frame rate in video.json: ~KEYFRAME_RATE keyframes/s (15 fps -> 3, 10 -> 2), sharpness window ±WIN_S s.
     static func steps(_ fr: [Frames.FrameRec]) -> (Int, Int) {
         guard fr.count > 1, let t = fr.last?.time, t > 0 else { return (STEP, 30) }
         let rate = Double(fr.count - 1) / t
-        return (max(1, Int((rate / KEY_RATE).rounded())), max(1, Int((rate * WIN_S).rounded())))
+        return (max(1, Int((rate / KEYFRAME_RATE).rounded())), max(1, Int((rate * WIN_S).rounded())))
     }
     static let THR = 0.5, DIL = 19
     /// All frames are keyframes, no selection: explicitly in place.json ("allFrames": Zip-NeRF examples, photo folders) or the source
@@ -35,7 +35,7 @@ enum Masks {
     }
 
     static func select(_ sharpness: [Double], step: Int = STEP, win: Int = 30) -> [Int] {
-        if step <= 1 { return Array(sharpness.indices) }                         // rate <= KEY_RATE (photo sequence): no neighbors to choose from, all frames
+        if step <= 1 { return Array(sharpness.indices) }                         // rate <= KEYFRAME_RATE (photo sequence): no neighbors to choose from, all frames
         var key = [Int]()
         for start in stride(from: 0, to: sharpness.count, by: step) {
             var sharpest = start

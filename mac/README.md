@@ -10,7 +10,7 @@ swift build -c release
 
 Models on the first run (`models` step, `ModelStore.swift`): compiled `.mlmodelc` downloaded to `~/Library/Application Support/Memorooms/Models`
 (unless `mac/models` exists in the source tree or `LIVESPLAT_MODELS` is set). Downloaded in 100 MB parts (each with a SHA-256 checksum); an interrupted download resumes from the first missing part. New models to ship:
-`./package_models.sh <url>` -> `dist/models/*.partNN` + `Sources/livesplat/ModelManifest.swift` (URL, sizes, checksums); upload all parts
+`./package_models.sh <url>` -> `dist/models/*.partNN` + `Sources/livesplat/Pipeline/ModelManifest.swift` (URL, sizes, checksums); upload all parts
 to `<url>/` (Cloudflare R2, the dashboard accepts up to 300 MB), then `./make_app.sh`. `LIVESPLAT_MODELS_URL` changes the URL without rebuilding.
 
 Window: `./make_app.sh` -> `Memorooms.app` (double-click: video selection, step progress, splat preview); `livesplat gui [<D>]` from the terminal.
@@ -19,21 +19,28 @@ Metal kernels from `Kernels/` are embedded in the executable at build time (`Plu
 `LIVESPLAT_KERNELS=<directory>` - from files instead of the embedded ones. Outside the program only the CoreML models in `models/` are needed
 (conversion: `convert/README.md`); no Homebrew or external libraries (COLMAP replaced with our own code, JPEG via ImageIO).
 
+## Source layout (`Sources/livesplat/`)
+
+| folder | contents |
+|---|---|
+| `App/` | the window and viewer: `main.swift` (entry point, command line), `App.swift` (screens, job), `Preview.swift` + `Walk.swift` (walking through a splat), `Live.swift`, `Peer.swift` (receiving recordings from the iPhone), `Library.swift` (finished memories in `~/Movies/Memorooms`) |
+| `Pipeline/` | running the steps: `Pipeline.swift` (steps as child processes, locks, cleanup), `Progress.swift` (status files for the window), `ModelStore.swift` + `ModelManifest.swift` (model download), `Samples.swift` + `SampleManifest.swift` (sample videos), `PhotoStream.swift` (training frames prepared in the background) |
+| `Pipeline/Steps/` | one file per step (table below) |
+| `Pipeline/CameraTracking/` | structure from motion for the `colmap` step: `Sift.swift` (features on the GPU), `Match.swift` (matching, COLMAP database), `Geom.swift` + `Ransac.swift` (two-view geometry), `Mapper.swift` (focal length, rotation averaging, tracks), `GP.swift` (global positions), `BA.swift` (bundle adjustment), `Tri.swift` (triangulation) |
+| `Rendering/` | Gaussian splats on the GPU, shared by training and the viewer: `GPU.swift`, `Render.swift` (renderer, `.ply` model), `Sort.swift` (tiles, radix sort), `DensifyGPU.swift` |
+| `Util/` | `Mat3.swift` and `Linalg.swift` (3×3 algebra, SVD), `Image.swift` (JPEG/PNG via ImageIO), `Resample.swift` (resizing like Pillow), `Grid.swift` (neighbor search), `Rng.swift` (SplitMix64) |
+
 ## Steps
 
 | step | file |
 |---|---|
 | 1 frames | `Frames.swift` (AVFoundation) |
 | 2 masks | `Masks.swift` (CoreML Mask2Former) |
-| 3 COLMAP | `Colmap.swift` (GPU SIFT, matching and our own mapper: `Sift.swift`, `Match.swift`, `Mapper.swift`, `GP.swift`, `BA.swift`, `Tri.swift`) |
+| 3 colmap | `Colmap.swift` (camera tracking, `Pipeline/CameraTracking/`) |
 | 4 scale | `Scale.swift` + `ScaleSources.swift` (LiDAR / IMU from the iPhone, otherwise an assumed filming distance) |
 | 5 session | `Session.swift` |
-| 7 depth | `Depth.swift` (CoreML Depth Anything 3, FP16) |
-| 8 split | `Split.swift` |
-| 9 consistent depth | `DepthCons.swift` (Metal) |
-| 10 init | `Init.swift` (Metal, bucket grid for neighbor search) |
-| 11 training | `Train.swift` (Metal: render, losses with hand-written gradients, Adam; densification on CPU) |
-
-Shared: `Image.swift` (JPEG and PNG via ImageIO), `Resample.swift` (resizing like Pillow), `Rng.swift`
-(SplitMix64), `GPU.swift`, `Render.swift` (renderer, model in .ply), `Sort.swift` (tiles and
-radix sort on the GPU), `Grid.swift` (neighbors), `Linalg.swift`.
+| 6 depth | `Depth.swift` (CoreML Depth Anything 3, FP16) |
+| 7 split | `Split.swift` |
+| 8 consistent depth | `DepthCons.swift` (Metal) |
+| 9 init | `Init.swift` (Metal, bucket grid for neighbor search) |
+| 10 training | `Train.swift` (Metal: render, losses with hand-written gradients, Adam; densification on the GPU) |

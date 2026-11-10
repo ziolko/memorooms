@@ -130,7 +130,7 @@ enum DepthCons {
     static func run(D: String) throws {
         let sessionDir = "\(D)/session", inDir = "\(sessionDir)/depth/da3p", outDir = "\(sessionDir)/depth/da3c", t0 = Date()
         let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(sessionDir)/index.json")))
-        let good = Set(try JSONDecoder().decode(Split.Good.self, from: Data(contentsOf: URL(fileURLWithPath: "\(sessionDir)/good_frames.json"))).good)
+        let good = Set(try JSONDecoder().decode(Split.GoodFrames.self, from: Data(contentsOf: URL(fileURLWithPath: "\(sessionDir)/good_frames.json"))).good)
         let pointsByName = try JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: "\(sessionDir)/points.json")))
         let images = index.images.filter { good.contains($0.name) }, N = images.count
         let W0 = index.tex[0], H0 = index.tex[1], W = W0 / DS, H = H0 / DS

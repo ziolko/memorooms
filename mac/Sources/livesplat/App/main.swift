@@ -46,7 +46,7 @@ do {
     case "library-recorded" where args.count == 2:                             // one-off: recording date in library file headers
         let iso = ISO8601DateFormatter()
         for file in Library.plys() {
-            let meta = Library.meta(file.path)
+            let meta = Library.readHeaderMeta(file.path)
             guard meta.recorded == nil, let id = meta.id else { continue }
             let D = Brand.places.appendingPathComponent(id).path
             guard FileManager.default.fileExists(atPath: D), let recorded = Library.recorded(D: D) else {

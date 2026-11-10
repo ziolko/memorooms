@@ -17,7 +17,7 @@ enum Mapper {
     typealias M3 = Geom.M3
     typealias V3 = Geom.V3
     typealias P2 = Geom.P2
-    struct Pair { let a: UInt32, b: UInt32; var matches: [(UInt32, UInt32)]; var g: Geom.TVG }
+    struct Pair { let a: UInt32, b: UInt32; var matches: [(UInt32, UInt32)]; var g: Geom.TwoViewGeometry }
 
     static let MIN_INLIERS = 15, MAX_CALIB_ERR = 2.0, CAUCHY = 0.01, MAX_ROT_ERR_DEG = 10.0, MIN_MODEL = 3
     static let TRACK_CONSISTENCY = 10.0, TRACK_MIN_VIEWS = 3, TRACK_MAX_VIEWS = 100
@@ -34,8 +34,8 @@ enum Mapper {
 
     /// Fetzer coefficients of a pair from F and the principal point: (d01, d12).
     static func fetzer(_ F: M3, _ cx: Double, _ cy: Double) -> ([Double], [Double]) {
-        let K: M3 = [1, 0, cx, 0, 1, cy, 0, 0, 1], G = Geom.mul(Geom.mul(Geom.tr(K), F), K)
-        let (U, s, V) = Geom.svd3(G)
+        let K: M3 = [1, 0, cx, 0, 1, cy, 0, 0, 1], G = Mat3.mul(Mat3.mul(Mat3.tr(K), F), K)
+        let (U, s, V) = Mat3.svd3(G)
         let v0 = (V[0], V[3], V[6]), v1 = (V[1], V[4], V[7]), u0 = (U[0], U[3], U[6]), u1 = (U[1], U[4], U[7])
         let ai = [s[0] * s[0] * (v0.0 * v0.0 + v0.1 * v0.1), s[0] * s[1] * (v0.0 * v1.0 + v0.1 * v1.1), s[1] * s[1] * (v1.0 * v1.0 + v1.1 * v1.1)]
         let aj = [u1.0 * u1.0 + u1.1 * u1.1, -(u0.0 * u1.0 + u0.1 * u1.1), u0.0 * u0.0 + u0.1 * u0.1]
@@ -115,7 +115,7 @@ enum Mapper {
                 DispatchQueue.concurrentPerform(iterations: todo.count) { k in
                     let i = todo[k]; var g = ps[i].g
                     guard Geom.relativePose(&g, lens: lens, kp[ps[i].a]!, kp[ps[i].b]!), let tt = g.t else { return }
-                    let n = Geom.norm(tt); if n > 1e-12 { g.t = (tt.0 / n, tt.1 / n, tt.2 / n) }
+                    let n = Mat3.norm(tt); if n > 1e-12 { g.t = (tt.0 / n, tt.1 / n, tt.2 / n) }
                     ps[i].g = g; flags[k] = true
                 }
             }
@@ -133,9 +133,9 @@ enum Mapper {
         if n < 1e-15 { return (0, 0, 0) }
         let a = 2 * atan2(n, q[0]); return (q[1] / n * a, q[2] / n * a, q[3] / n * a)
     }
-    static func expRot(_ w: V3) -> M3 { BA.leftRot([w.0, w.1, w.2], Geom.I3) }
+    static func expRot(_ w: V3) -> M3 { BA.leftRot([w.0, w.1, w.2], Mat3.I3) }
     /// Angle between two rotations in degrees (from the trace of Aᵀ B).
-    static func angleDeg(_ A: M3, _ B: M3) -> Double { let M = Geom.mul(Geom.tr(A), B); return Geom.acosClamped((M[0] + M[4] + M[8] - 1) / 2) * 180 / .pi }
+    static func angleDeg(_ A: M3, _ B: M3) -> Double { let M = Mat3.mul(Mat3.tr(A), B); return Mat3.acosClamped((M[0] + M[4] + M[8] - 1) / 2) * 180 / .pi }
 
     /// Pose graph edge: i < j (node indices), R = cam_j_from_cam_i, weight = inlier count.
     struct Edge { let i: Int, j: Int; let R: M3; let w: Double }
@@ -161,20 +161,20 @@ enum Mapper {
             .map { (i: localIndex[$0.element.i]!, j: localIndex[$0.element.j]!, R: $0.element.R, w: $0.element.w) }
         if m == 0 || localEdges.isEmpty { return initial }
         // start: maximum spanning tree (Kruskal), BFS from the root
-        var R = [M3](repeating: Geom.I3, count: m)
-        if skipInit { for (k, id) in ids.enumerated() { R[k] = initial[id] ?? Geom.I3 } } else {
+        var R = [M3](repeating: Mat3.I3, count: m)
+        if skipInit { for (k, id) in ids.enumerated() { R[k] = initial[id] ?? Mat3.I3 } } else {
             var parent = Array(0..<m)
             func find(_ x: Int) -> Int { var x = x; while parent[x] != x { parent[x] = parent[parent[x]]; x = parent[x] }; return x }
             var adj = [[(Int, M3)]](repeating: [], count: m)                  // (neighbor, R_neighbor_from_this)
             for e in localEdges.sorted(by: { $0.w > $1.w }) {
                 let a = find(e.i), b = find(e.j); if a == b { continue }; parent[a] = b
-                adj[e.i].append((e.j, e.R)); adj[e.j].append((e.i, Geom.tr(e.R)))
+                adj[e.i].append((e.j, e.R)); adj[e.j].append((e.i, Mat3.tr(e.R)))
             }
             let root = (0..<m).max { adj[$0].count < adj[$1].count }!
             var seen = [Bool](repeating: false, count: m), queue = [root], head = 0; seen[root] = true
             while head < queue.count {
                 let u = queue[head]; head += 1
-                for (v, Rvu) in adj[u] where !seen[v] { seen[v] = true; R[v] = Geom.mul(Rvu, R[u]); queue.append(v) }
+                for (v, Rvu) in adj[u] where !seen[v] { seen[v] = true; R[v] = Mat3.mul(Rvu, R[u]); queue.append(v) }
             }
         }
         let gaugeNode = 0, gaugeR = R[0]
@@ -182,10 +182,10 @@ enum Mapper {
         func residuals() -> [Double] {
             var r = [Double](repeating: 0, count: numRes)
             for (e, ed) in localEdges.enumerated() {
-                let v = logRot(Geom.mul(Geom.mul(Geom.tr(R[ed.j]), ed.R), R[ed.i]))
+                let v = logRot(Mat3.mul(Mat3.mul(Mat3.tr(R[ed.j]), ed.R), R[ed.i]))
                 r[3 * e] = -v.0; r[3 * e + 1] = -v.1; r[3 * e + 2] = -v.2
             }
-            let g = logRot(Geom.mul(Geom.tr(gaugeR), R[gaugeNode])); r[numRes - 3] = g.0; r[numRes - 2] = g.1; r[numRes - 1] = g.2
+            let g = logRot(Mat3.mul(Mat3.tr(gaugeR), R[gaugeNode])); r[numRes - 3] = g.0; r[numRes - 2] = g.1; r[numRes - 1] = g.2
             return r
         }
         func applyA(_ x: [Double]) -> [Double] {                                // A x: edge: x_j - x_i; gauge: x_gauge
@@ -246,7 +246,7 @@ enum Mapper {
             var total = 0.0
             for i in 0..<m {
                 let s = (step[3 * i], step[3 * i + 1], step[3 * i + 2])
-                R[i] = Geom.mul(R[i], expRot((-s.0, -s.1, -s.2))); total += Geom.norm(s)
+                R[i] = Mat3.mul(R[i], expRot((-s.0, -s.1, -s.2))); total += Mat3.norm(s)
             }
             return total / Double(m)
         }
@@ -311,7 +311,7 @@ enum Mapper {
             var bad = 0
             for (e, ed) in edges.enumerated() where valid[e] {
                 guard let Ri = rot[ed.i], let Rj = rot[ed.j] else { valid[e] = false; continue }
-                if angleDeg(Geom.mul(Rj, Geom.tr(Ri)), ed.R) > MAX_ROT_ERR_DEG { valid[e] = false; bad += 1 }
+                if angleDeg(Mat3.mul(Rj, Mat3.tr(Ri)), ed.R) > MAX_ROT_ERR_DEG { valid[e] = false; bad += 1 }
             }
             log("rotation averaging \(pass + 1): \(active.count) images, pairs with rotation error > \(Int(MAX_ROT_ERR_DEG))°: \(bad)")
         }
@@ -478,38 +478,38 @@ enum Mapper {
         var g = SplitMix(33), ok = 0
         func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("FAILED: \(what)") }; ok += 1; print("  ok: \(what)") }
         func u() -> Double { Double(g.next() >> 11) / Double(1 << 53) }
-        func randRot(_ deg: Double) -> M3 { let a = Geom.unit((2 * u() - 1, 2 * u() - 1, 2 * u() - 1)), s = deg * .pi / 180 * (deg > 20 ? u() : 1); return expRot((a.0 * s, a.1 * s, a.2 * s)) }
+        func randRot(_ deg: Double) -> M3 { let a = Mat3.unit((2 * u() - 1, 2 * u() - 1, 2 * u() - 1)), s = deg * .pi / 180 * (deg > 20 ? u() : 1); return expRot((a.0 * s, a.1 * s, a.2 * s)) }
         // 1. rotation averaging: 80 cameras, edges i..i+6 with 0.5° noise, 15 % of edges wrong (random rotation 20–180°)
         let n = 80, truth = (0..<n).map { _ in randRot(180) }
         var edges = [Edge](), isBad = [Bool]()
         for i in 0..<n { for j in (i + 1)..<min(n, i + 7) {
-            let bad = u() < 0.15, Rji = Geom.mul(truth[j], Geom.tr(truth[i]))
-            edges.append(Edge(i: i, j: j, R: bad ? Geom.mul(randRot(180), Rji) : Geom.mul(randRot(0.5), Rji), w: Double(50 + Int(u() * 100)))); isBad.append(bad) } }
+            let bad = u() < 0.15, Rji = Mat3.mul(truth[j], Mat3.tr(truth[i]))
+            edges.append(Edge(i: i, j: j, R: bad ? Mat3.mul(randRot(180), Rji) : Mat3.mul(randRot(0.5), Rji), w: Double(50 + Int(u() * 100)))); isBad.append(bad) } }
         var logs = [String]()
         let (rot, valid) = rotations(n, edges, log: { logs.append($0) })
         try expect(rot.allSatisfy { $0 != nil }, "rotation averaging: registered \(rot.filter { $0 != nil }.count) / \(n) cameras")
         // error vs. ground truth after aligning the gauge (R_est = R_true · G, G = chordal mean)
         var S = [Double](repeating: 0, count: 9)
-        for i in 0..<n { let M = Geom.mul(Geom.tr(truth[i]), rot[i]!); for k in 0..<9 { S[k] += M[k] } }
-        let (U, _, V) = Geom.svd3(S), G = Geom.mul(U, Geom.tr(V))
+        for i in 0..<n { let M = Mat3.mul(Mat3.tr(truth[i]), rot[i]!); for k in 0..<9 { S[k] += M[k] } }
+        let (U, _, V) = Mat3.svd3(S), G = Mat3.mul(U, Mat3.tr(V))
         var worst = 0.0, sum = 0.0
-        for i in 0..<n { let e = angleDeg(Geom.mul(truth[i], G), rot[i]!); worst = max(worst, e); sum += e }
+        for i in 0..<n { let e = angleDeg(Mat3.mul(truth[i], G), rot[i]!); worst = max(worst, e); sum += e }
         try expect(sum / Double(n) < 0.3 && worst < 0.8, String(format: "rotation averaging: mean error %.3f°, max %.3f° (edge noise 0.5°, 15 %% wrong)", sum / Double(n), worst))
         // wrong edges with true error > 12° must be dropped, good ones (0.5°) kept (wrong ones near the 10° threshold may or may not be dropped)
-        func trueErr(_ e: Int) -> Double { angleDeg(Geom.mul(truth[edges[e].j], Geom.tr(truth[edges[e].i])), edges[e].R) }
+        func trueErr(_ e: Int) -> Double { angleDeg(Mat3.mul(truth[edges[e].j], Mat3.tr(truth[edges[e].i])), edges[e].R) }
         let badKept = (0..<edges.count).filter { isBad[$0] && valid[$0] && trueErr($0) > 12 }.count, goodDropped = (0..<edges.count).filter { !isBad[$0] && !valid[$0] }.count
         try expect(badKept == 0 && goodDropped == 0, "edge filter > \(Int(MAX_ROT_ERR_DEG))°: wrong (> 12°) kept \(badKept) / \(isBad.filter { $0 }.count), good dropped \(goodDropped)")
         // 2. two components: the larger (60) stays, the smaller (20) does not
-        var e2 = edges.filter { $0.j < 60 }; for i in 60..<n { for j in (i + 1)..<min(n, i + 4) { e2.append(Edge(i: i, j: j, R: Geom.mul(truth[j], Geom.tr(truth[i])), w: 10)) } }
+        var e2 = edges.filter { $0.j < 60 }; for i in 60..<n { for j in (i + 1)..<min(n, i + 4) { e2.append(Edge(i: i, j: j, R: Mat3.mul(truth[j], Mat3.tr(truth[i])), w: 10)) } }
         let (rot2, _) = rotations(n, e2, log: { _ in })
         try expect((0..<60).allSatisfy { rot2[$0] != nil } && (60..<n).allSatisfy { rot2[$0] == nil }, "components: 60 registered, 20 skipped")
         // 3. focal length calibration (Fetzer): f = 900, cx 640, cy 480; F from true poses; start 500
         let f = 900.0, cx = 640.0, cy = 480.0, Kt = Geom.K(f, f, cx, cy), Kti = Geom.Kinv(f, f, cx, cy)
         var pairs = [Pair]()
         for k in 0..<60 {
-            let R = randRot(40), t = Geom.unit((2 * u() - 1, 2 * u() - 1, 2 * u() - 1))
-            let F = Geom.mul(Geom.mul(Geom.tr(Kti), Geom.mul(Geom.crossMat(t), R)), Kti)
-            var tvg = Geom.TVG(); tvg.config = .uncalibrated; tvg.F = F
+            let R = randRot(40), t = Mat3.unit((2 * u() - 1, 2 * u() - 1, 2 * u() - 1))
+            let F = Mat3.mul(Mat3.mul(Mat3.tr(Kti), Mat3.mul(Mat3.crossMat(t), R)), Kti)
+            var tvg = Geom.TwoViewGeometry(); tvg.config = .uncalibrated; tvg.F = F
             pairs.append(Pair(a: UInt32(k), b: UInt32(k + 1), matches: [], g: tvg))
         }
         _ = Kt
@@ -517,7 +517,7 @@ enum Mapper {
         try expect(abs(fc - f) < 0.01 * f && errs.values.allSatisfy { $0 < 1e-6 }, String(format: "focal length from F (Fetzer): %.1f px (truth %.0f, start 500), max pair error %.1e", fc, f, errs.values.max() ?? 0))
         // 4. tracks: 5 images, features 0..9 on each; pairs link feature k of image a with feature k of image b
         var kp = [UInt32: [P2]](); for i in 0..<5 { kp[UInt32(i)] = (0..<10).map { (Double($0) * 50, Double(i)) } }
-        func pair(_ a: Int, _ b: Int, _ m: [(Int, Int)]) -> Pair { var t = Geom.TVG(); t.config = .calibrated; t.inliers = m.map { (UInt32($0.0), UInt32($0.1)) }; return Pair(a: UInt32(a), b: UInt32(b), matches: [], g: t) }
+        func pair(_ a: Int, _ b: Int, _ m: [(Int, Int)]) -> Pair { var t = Geom.TwoViewGeometry(); t.config = .calibrated; t.inliers = m.map { (UInt32($0.0), UInt32($0.1)) }; return Pair(a: UInt32(a), b: UInt32(b), matches: [], g: t) }
         let tp = [pair(0, 1, [(0, 0), (1, 1), (2, 2), (3, 3)]), pair(1, 2, [(0, 0), (1, 1), (3, 5)]), pair(2, 3, [(0, 0), (5, 3)]), pair(0, 4, [(0, 0), (2, 2)]), pair(3, 4, [(3, 4)])]
         // track 0: images 0,1,2,3,4 (5 views); track 1: 0,1,2 (3); track 2: 0,1,4 (3); track 3: 0:3,1:3,2:5,3:3,4:4 -> features 3 and 4 in image 4? no: 3:3 and 4:4 are different images -> 5 views
         var tr = tracks(tp, valid: [Bool](repeating: true, count: tp.count), kp: kp, registered: [0, 1, 2, 3, 4])

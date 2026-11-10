@@ -183,7 +183,7 @@ enum Match {
             var r = [Mapper.Pair]()
             try rows("SELECT pair_id, rows, data, config, F, E, H, qvec, tvec FROM two_view_geometries") { s in
                 let id = UInt64(sqlite3_column_int64(s, 0)), n = Int(sqlite3_column_int64(s, 1))
-                var g = Geom.TVG(); g.config = Geom.Config(rawValue: Int(sqlite3_column_int64(s, 3))) ?? .undefined
+                var g = Geom.TwoViewGeometry(); g.config = Geom.Config(rawValue: Int(sqlite3_column_int64(s, 3))) ?? .undefined
                 if n > 0, let b = sqlite3_column_blob(s, 2) { let u = b.assumingMemoryBound(to: UInt32.self); for i in 0..<n { g.inliers.append((u[2 * i], u[2 * i + 1])) } }
                 func blob(_ c: Int32, _ k: Int) -> [Double]? {
                     guard Int(sqlite3_column_bytes(s, c)) == 8 * k, let b = sqlite3_column_blob(s, c) else { return nil }
@@ -500,7 +500,7 @@ enum Match {
     /// Matching step on a database with features: pairs, GPU matches -> matches table (existing matches and two_view_geometries are deleted).
     static func matchDB(_ path: String, progress: ((Double) -> Void)? = nil) throws {
         var t = Date()
-        let ps = try pairs(db: path, seq: Colmap.SEQ, loop: 5)
+        let ps = try pairs(db: path, seq: Colmap.SEQ_NEIGHBORS, loop: 5)
         let tp = Date().timeIntervalSince(t); t = Date()
         progress?(0.3)
         let d = try DB(path), (data, at) = try d.descriptors()
@@ -513,7 +513,7 @@ enum Match {
 
     /// Pair check: our pairs vs. the pairs in the database's matches table (written by sequential_matcher with SEQ, loops every 5).
     static func checkPairs(db path: String) throws {
-        let ours = try pairs(db: path, seq: Colmap.SEQ, loop: 5)
+        let ours = try pairs(db: path, seq: Colmap.SEQ_NEIGHBORS, loop: 5)
         let theirs = try DB("file:\(path)?immutable=1").matches().map { UInt64($0.0) << 32 | UInt64($0.1) }
         let a = Set(ours.map { UInt64($0.0) << 32 | UInt64($0.1) }), b = Set(theirs)
         print("pairs: ours \(a.count), COLMAP \(b.count), shared \(a.intersection(b).count), only ours \(a.subtracting(b).count), only COLMAP \(b.subtracting(a).count)")

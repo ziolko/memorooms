@@ -11,8 +11,8 @@ final class PhotoStream {
     static let SLOTS = 4
     /// Depth inputs (da3c, prior, prior_conf) are DEPTH_W×DEPTH_H; the XYZ target and free-space depth are TARGET_W×TARGET_H (every 2nd pixel).
     private static let DEPTH_W = 640, DEPTH_H = 480, TARGET_W = 320, TARGET_H = 240
-    /// gt: RGB photo, mask: person mask bits, wsm: range loss weights, xz/xc: XYZ target depth/confidence, fz: da3c depth for free space.
-    struct Slot { let gt: MTLBuffer, mask: MTLBuffer, wsm: MTLBuffer, xz: MTLBuffer, xc: MTLBuffer, fz: MTLBuffer; var hasX = false }
+    /// photo: RGB, mask: person mask bits, rangeWeights: range loss weights, targetDepth/targetConfidence: XYZ target, freeSpaceDepth: da3c depth.
+    struct Slot { let photo: MTLBuffer, mask: MTLBuffer, rangeWeights: MTLBuffer, targetDepth: MTLBuffer, targetConfidence: MTLBuffer, freeSpaceDepth: MTLBuffer; var hasX = false }
     let W: Int, H: Int
     var slots: [Slot]
     let free = DispatchSemaphore(value: PhotoStream.SLOTS), ready = DispatchSemaphore(value: 0)
@@ -22,8 +22,8 @@ final class PhotoStream {
         self.W = W; self.H = H; let gpu = GPU.shared
         let targetPixels = PhotoStream.TARGET_W * PhotoStream.TARGET_H
         slots = (0..<PhotoStream.SLOTS).map { _ in
-            Slot(gt: gpu.zeros(W * H * 3), mask: gpu.zeros((W * H + 7) / 8), wsm: gpu.zeros(4 * W * H),
-                 xz: gpu.zeros(targetPixels * 2), xc: gpu.zeros(targetPixels * 2), fz: gpu.zeros(targetPixels * 4))
+            Slot(photo: gpu.zeros(W * H * 3), mask: gpu.zeros((W * H + 7) / 8), rangeWeights: gpu.zeros(4 * W * H),
+                 targetDepth: gpu.zeros(targetPixels * 2), targetConfidence: gpu.zeros(targetPixels * 2), freeSpaceDepth: gpu.zeros(targetPixels * 4))
         }
         // producer: fills slot (step % SLOTS) for each training step once a slot is free
         thread = Thread { [unowned self] in
@@ -44,11 +44,11 @@ final class PhotoStream {
     /// Prepares a frame into a set; returns whether there is an XYZ target.
     static func prepare(_ sessionDir: String, _ name: String, _ slot: Slot, _ W: Int, _ H: Int, _ rangeSmooth: Float, _ win: Int) -> Bool {
         let n = W * H
-        let rgb = slot.gt.ptr(UInt8.self)
+        let rgb = slot.photo.ptr(UInt8.self)
         loadPhoto("\(sessionDir)/frames/\(name).jpg", into: rgb, W, H)
         loadMask("\(sessionDir)/masks/\(name).png", into: slot.mask.ptr(UInt8.self), W, H)
         var weights = smoothnessWeights(rgb, W, H, rangeSmooth)
-        let freeDepth = slot.fz.ptr(Float.self); memset(freeDepth, 0, TARGET_W * TARGET_H * 4)
+        let freeDepth = slot.freeSpaceDepth.ptr(Float.self); memset(freeDepth, 0, TARGET_W * TARGET_H * 4)
         // da3c file: DEPTH_W×DEPTH_H UInt16 depth in mm, then DEPTH_W×DEPTH_H bytes (1 = interpolated pixel)
         let depthPixels = DEPTH_W * DEPTH_H
         if let da3c = FileManager.default.contents(atPath: "\(sessionDir)/depth/da3c/\(name).bin"), da3c.count >= depthPixels * 3 {
@@ -68,13 +68,13 @@ final class PhotoStream {
             let interpolatedShare = box(interpolated, W, H, win / 2)
             for i in 0..<n { weights[i] = max(weights[i], interpolatedShare[i]) }
         }
-        weights.withUnsafeBytes { _ = memcpy(slot.wsm.contents(), $0.baseAddress!, $0.count) }
+        weights.withUnsafeBytes { _ = memcpy(slot.rangeWeights.contents(), $0.baseAddress!, $0.count) }
         // XYZ target: prior depth + confidence (16-bit PNG alpha), depth edges excluded, 320×240
         guard let prior = FileManager.default.contents(atPath: "\(sessionDir)/depth/prior/\(name).bin") else { return false }
         let z = prior.withUnsafeBytes { b in (0..<depthPixels).map { Float(b.loadUnaligned(fromByteOffset: 2 * $0, as: UInt16.self)) / 1000 } }
         let confidence = loadConfidence("\(sessionDir)/depth/prior_conf/\(name).png")
         let edge = depthEdges(z)
-        let targetZ = slot.xz.ptr(Float16.self), targetConf = slot.xc.ptr(Float16.self)
+        let targetZ = slot.targetDepth.ptr(Float16.self), targetConf = slot.targetConfidence.ptr(Float16.self)
         for y in 0..<TARGET_H { for x in 0..<TARGET_W {
             let q = (y * 2) * DEPTH_W + x * 2, ok = !(edge[q] || z[q] <= 0 || confidence[q] < 0.05)
             targetZ[y * TARGET_W + x] = Float16(z[q]); targetConf[y * TARGET_W + x] = Float16(ok ? confidence[q] : 0)

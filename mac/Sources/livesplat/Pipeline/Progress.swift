@@ -72,8 +72,9 @@ enum Paths {
         return FileManager.default.fileExists(atPath: relocated) ? relocated : path
     }
     /// Project root: this file is <root>/mac/Sources/livesplat/Progress.swift.
+    /// Repository root, from this file's location: <root>/mac/Sources/livesplat/Pipeline/Progress.swift.
     static let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        .deletingLastPathComponent().path
+        .deletingLastPathComponent().deletingLastPathComponent().path
     static func find(_ envVariable: String, _ relativePath: String) -> String {
         if let value = ProcessInfo.processInfo.environment[envVariable] { return value }
         let inCurrentDir = FileManager.default.currentDirectoryPath + "/" + relativePath

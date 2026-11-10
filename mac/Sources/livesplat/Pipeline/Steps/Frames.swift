@@ -191,7 +191,7 @@ enum Frames {
     }
 
     /// Step 1 for a photo directory: each photo = a frame (like a video), the same bands/rotation/width as for a video, based on the first photo;
-    /// time of the i-th photo = i / Masks.KEY_RATE, so step 2 takes all photos (no picking of the sharpest in a window).
+    /// time of the i-th photo = i / Masks.KEYFRAME_RATE, so step 2 takes all photos (no picking of the sharpest in a window).
     static func runPhotos(dir: String, D: String) throws {
         try clearVideoDir(D)
         let files = photos(dir)
@@ -205,7 +205,7 @@ enum Frames {
         try writeValid(D, W: W, H: H, top: top, imageH: imageH)
         try writeView(D, rows: [top, top + imageH], up: upCam)
         var recs = [FrameRec?](repeating: nil, count: files.count), bad = [String]()
-        let lock = NSLock(), rate = Masks.KEY_RATE
+        let lock = NSLock(), rate = Masks.KEYFRAME_RATE
         DispatchQueue.concurrentPerform(iterations: files.count) { i in
             do {
                 var im = try loadPhoto(files[i], maxSide: 2 * W)

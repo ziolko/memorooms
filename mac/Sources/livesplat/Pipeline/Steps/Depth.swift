@@ -170,7 +170,7 @@ enum Depth {
         return out
     }
 
-    static func inv44(_ m: [Double]) -> [Double] {                             // inverse of [R|t]
+    static func invertRigid4x4(_ m: [Double]) -> [Double] {                             // inverse of [R|t]
         let R: M3 = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], Rt = tr(R), t = scale(mv(Rt, [m[3], m[7], m[11]]), -1)
         return [Rt[0][0], Rt[0][1], Rt[0][2], t[0], Rt[1][0], Rt[1][1], Rt[1][2], t[1], Rt[2][0], Rt[2][1], Rt[2][2], t[2], 0, 0, 0, 1]
     }
@@ -206,7 +206,7 @@ enum Depth {
         if let n = env["LSP_DEPTH_JOBS"].flatMap(Int.init) { jobs = Array(jobs.prefix(n)) }
         let writeQueue = DispatchQueue(label: "write", attributes: .concurrent), writeGroup = DispatchGroup(), lock = NSLock()
         /// camera center of a world -> camera pose [R|t] (row-major 4×4)
-        func center(_ w2c: [Double]) -> V3 { let c = inv44(w2c); return [c[3], c[7], c[11]] }
+        func center(_ w2c: [Double]) -> V3 { let c = invertRigid4x4(w2c); return [c[3], c[7], c[11]] }
         /// input of group j into a set: images, poses, lens; returns world -> camera poses
         func prepareInput(_ j: Int, _ set: (MLMultiArray, MLMultiArray, MLMultiArray)) throws -> [[Double]] {
             // group shorter than numViews views (short video: frame chain < 2·VIEWS+1) - padded by repeating its frames (the network input has a fixed numViews);
@@ -217,12 +217,12 @@ enum Depth {
             for (v, k) in views.enumerated() {
                 let im = resizeArea(try Image8.read("\(sessionDir)/tex/\(images[k].name)"), PW, PH), base = v * 3 * PH * PW
                 for i in 0..<(PH * PW) { for c in 0..<3 { imagesP[base + c * PH * PW + i] = (Float(im.px[3 * i + 2 - c]) / 255 - mean[c]) / std[c] } }
-                w2c.append(inv44(images[k].c2w).map { Double(Float($0)) })           // like np.linalg.inv(...).astype(float32)
+                w2c.append(invertRigid4x4(images[k].c2w).map { Double(Float($0)) })           // like np.linalg.inv(...).astype(float32)
                 let kk: [Float] = [K[0] * sx, 0, K[2] * sx, 0, K[1] * sy, K[3] * sy, 0, 0, 1]
                 for i in 0..<9 { intrinsicsP[v * 9 + i] = kk[i] }
             }
             // poses relative to the first view, median distance from it = 1 (lower median for an even count)
-            let ref = inv44(w2c[0]); var relPoses = w2c.map { mul44($0, ref) }
+            let ref = invertRigid4x4(w2c[0]); var relPoses = w2c.map { mul44($0, ref) }
             let dists = relPoses.map { norm(center($0)) }.sorted()
             let medianDist = max(dists[(dists.count - 1) / 2], 0.1)
             for v in 0..<numViews { for r in 0..<3 { relPoses[v][4 * r + 3] /= medianDist }; for i in 0..<16 { extrinsicsP[v * 16 + i] = Float(relPoses[v][i]) } }

@@ -63,7 +63,7 @@ enum Session {
         for perm in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
             for sx in [1.0, -1.0] { for sy in [1.0, -1.0] { for sz in [1.0, -1.0] {
                 var phoneToCam: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; phoneToCam[0][perm[0]] = sx; phoneToCam[1][perm[1]] = sy; phoneToCam[2][perm[2]] = sz
-                guard abs(Geom.det(phoneToCam.flatMap { $0 }) - 1) < 1e-9 else { continue }                    // rotations only (no reflections)
+                guard abs(Mat3.det(phoneToCam.flatMap { $0 }) - 1) < 1e-9 else { continue }                    // rotations only (no reflections)
                 let ups = zip(Rs, gravity).map { R, g -> V3 in let u = scale(mv(tr(R), mv(phoneToCam, g)), -1); return scale(u, 1 / max(norm(u), 1e-12)) }
                 var meanUp: V3 = [0, 0, 0]; for u in ups { meanUp = add(meanUp, u) }; meanUp = scale(meanUp, 1 / max(norm(meanUp), 1e-12))
                 let spread = median(ups.map { acos(max(-1, min(1, dot($0, meanUp)))) * 180 / .pi })

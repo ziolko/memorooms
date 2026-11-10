@@ -27,7 +27,7 @@ enum Split {
         return (0..<n).filter { deviation[$0] != nil && deviation[$0]! > thr }
     }
 
-    struct Good: Codable { let good: [String]; let agree: [String: Double?]; let thr: Double }
+    struct GoodFrames: Codable { let good: [String]; let agree: [String: Double?]; let thr: Double }
 
     /// Depth map .bin (uint16 mm + source byte): depth in meters (Float).
     static func readDepth(_ path: String, _ n: Int) throws -> [Float] {
@@ -80,7 +80,7 @@ enum Split {
         let outliers = Set(poseOutliers(index.images))
         let good = (0..<N).filter { (agreement[$0] == nil || agreement[$0]! >= THR) && !outliers.contains($0) }
         var agreementByName = [String: Double?](); for k in 0..<N { agreementByName[index.images[k].name] = agreement[k] }
-        try JSONEncoder().encode(Good(good: good.map { index.images[$0].name }, agree: agreementByName, thr: THR)).write(to: URL(fileURLWithPath: "\(sessionDir)/good_frames.json"))
+        try JSONEncoder().encode(GoodFrames(good: good.map { index.images[$0].name }, agree: agreementByName, thr: THR)).write(to: URL(fileURLWithPath: "\(sessionDir)/good_frames.json"))
         try JSONSerialization.data(withJSONObject: ["train": good]).write(to: URL(fileURLWithPath: "\(sessionDir)/split.json"))
         let a = agreement.compactMap { $0 }.sorted(); let percentile = { (p: Double) in a.isEmpty ? .nan : a[Int(p * Double(a.count - 1))] }
         print(String(format: "DONE: agreement p10/p50/p90 %.2f/%.2f/%.2f; without comparison %d; outlier poses %d%@; good frames (>= %.1f): %d/%d", percentile(0.1), percentile(0.5), percentile(0.9),

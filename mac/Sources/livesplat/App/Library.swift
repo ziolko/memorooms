@@ -34,7 +34,7 @@ enum Library {
     private static let endHeader = Data("end_header\n".utf8)
 
     /// Metadata from the PLY header (reads only the header).
-    static func meta(_ path: String) -> Meta {
+    static func readHeaderMeta(_ path: String) -> Meta {
         var meta = Meta()
         guard let file = FileHandle(forReadingAtPath: path) else { return meta }
         defer { try? file.close() }
@@ -138,7 +138,7 @@ enum Library {
     /// Library file of the memory from working folder D (by id in the header), nil = none.
     static func file(for D: String) -> URL? {
         let id = URL(fileURLWithPath: D).lastPathComponent
-        return plys().first { meta($0.path).id == id }
+        return plys().first { readHeaderMeta($0.path).id == id }
     }
 
     static func plys() -> [URL] {
@@ -151,7 +151,7 @@ enum Library {
     @discardableResult static func publish(D: String) throws -> URL? {
         guard let src = Result.find(D) else { return nil }
         let fileManager = FileManager.default, dst = freeURL(Result.name(D))
-        if meta(src).id == URL(fileURLWithPath: D).lastPathComponent { try fileManager.moveItem(atPath: src, toPath: dst.path); return dst }
+        if readHeaderMeta(src).id == URL(fileURLWithPath: D).lastPathComponent { try fileManager.moveItem(atPath: src, toPath: dst.path); return dst }
         let made = (try? fileManager.attributesOfItem(atPath: src)[.modificationDate] as? Date) ?? Date()   // result without metadata: file modification date
         let eyeHeight = (try? Gaussians(ply: src)).flatMap { eye($0, D: D) }        // result without metadata: eye height from the loaded splat
         try addComments(src: src, dst: dst.path, comments(D: D, created: made) + eyeComment(eyeHeight))

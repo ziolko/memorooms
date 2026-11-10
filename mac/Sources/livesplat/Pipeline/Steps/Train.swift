@@ -512,7 +512,7 @@ final class Trainer {
         let imax = buf("imax", nt * 256 * 12), zc = buf("zc", nt * 256 * 4, zero: true), cam: [Float] = K + [0.1, 1.5]
         // photo, mask, frame maps
         let fr = photoStream!.take(it - 1); defer { photoStream!.release() }       // frame prepared in the background (Metal buffers, no copy)
-        let gt8 = fr.gt, mb = fr.mask, wsmB = fr.wsm, hasX = fr.hasX, XZ = fr.xz, XC = fr.xc
+        let gt8 = fr.photo, mb = fr.mask, wsmB = fr.rangeWeights, hasX = fr.hasX, XZ = fr.targetDepth, XC = fr.targetConfidence
         let npx = W * H, Wo = W - 10, Ho = H - 10, nm = Wo * Ho                 // nm: pixels of the SSIM map (11×11 window, no padding)
         // acc (GPU sums): 0 ΣM, 1 Σ covered·M, 2 L1, 3 SSIM, 4 depth range, 5 XYZ anchor, 6 Σ anchor weight, 7 needles, 8 free space,
         // 9-10 dL/d(vignette a, b), 11 flatness, 16.. gain map fit (per cell and channel: Σ log ratio, then per cell: pixel count)
@@ -556,7 +556,7 @@ final class Trainer {
         gpu.batch { cb in
             gpu.run("ssim_fwd", 3 * nm, [X, Y, gcf, acc, gwin, Int32(W), Int32(H), dLdS], cmd: cb)
             gpu.run("ssim_bwd", 3 * npx, [gcf, X, Y, dX, gwin, Int32(W), Int32(H)], cmd: cb)
-            gpu.run("grads", npx, [out, outz, T, X, Y, Mf, dX, wsmB, fr.fz, XZ, XC, gi, gz, gT, acc, lpb, Int32(W), Int32(H), Int32(tw), gm], cmd: cb)
+            gpu.run("grads", npx, [out, outz, T, X, Y, Mf, dX, wsmB, fr.freeSpaceDepth, XZ, XC, gi, gz, gT, acc, lpb, Int32(W), Int32(H), Int32(tw), gm], cmd: cb)
             gpu.run("xyz_norm", nt * 256, [gi, gT, acc, Int32(nt * 256)], cmd: cb)
             gpu.run("plane_c", npx, [out, outz, T, Mf, wsmB, XC, pC, acc, Int32(W), Int32(H), Int32(tw), psc, Trainer.PLANE_TOL, [Trainer.EDGE_REL, Trainer.EDGE_ABS]], cmd: cb)
             gpu.run("plane_g", npx, [pC, out, T, gi, gT, Int32(W), Int32(H), Int32(tw), psc, pw], cmd: cb)

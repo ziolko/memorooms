@@ -45,7 +45,7 @@ import SwiftUI
             var renderer: LiveRender? = nil
             if let gaussians { renderer = try? LiveRender(gaussians) }
             // starting pose, focal length, recording cameras: from the PLY header; old places - from the folder's session/index.json
-            var meta = Library.meta(splatPath)
+            var meta = Library.readHeaderMeta(splatPath)
             if meta.start == nil, let indexData = try? Data(contentsOf: URL(fileURLWithPath: dir + "/session/index.json")),
                let index = try? JSONDecoder().decode(Session.Index.self, from: indexData), let firstImage = index.images.first {
                 meta.start = Array(firstImage.c2w.prefix(12))

@@ -223,7 +223,7 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         // a working folder belongs to one file with its id: name = title from place.json, otherwise the oldest; copies (e.g. “Flowers copy”) -
         // separate memories with state in Imported/ (like a file from someone else) and a copy of the thumbnail
         let files = Library.plys().map { file -> (url: URL, meta: Library.Meta, created: Date) in
-            let meta = Library.meta(file.path)
+            let meta = Library.readHeaderMeta(file.path)
             return (file, meta, (try? fileManager.attributesOfItem(atPath: file.path)[.creationDate] as? Date) ?? Date())
         }.sorted { $0.created < $1.created }
         var owner = [String: URL]()                                           // working folder id -> the library file that owns it
@@ -408,10 +408,10 @@ enum Thumbs {
         }
     }
     /// Estimated number of training frames: photo directory - as many as there are photos; video - nil (from the duration, Job.KEYS_PER_SECOND).
-    static func frames(_ video: URL, seconds: Double) -> Int? { isFolder(video) ? Int((seconds * Masks.KEY_RATE).rounded()) : nil }
-    /// Video duration (s); photo directory: as long as a video with the same number of keyframes (Masks.KEY_RATE per second).
+    static func frames(_ video: URL, seconds: Double) -> Int? { isFolder(video) ? Int((seconds * Masks.KEYFRAME_RATE).rounded()) : nil }
+    /// Video duration (s); photo directory: as long as a video with the same number of keyframes (Masks.KEYFRAME_RATE per second).
     static func duration(_ video: URL) async -> Double {
-        if isFolder(video) { return Double(Frames.photos(video.path).count) / Masks.KEY_RATE }
+        if isFolder(video) { return Double(Frames.photos(video.path).count) / Masks.KEYFRAME_RATE }
         return (try? await AVURLAsset(url: video).load(.duration).seconds) ?? 0
     }
 }
@@ -1050,7 +1050,7 @@ struct ChosenView: View {
             .frame(maxWidth: 560, maxHeight: 360).clipShape(RoundedRectangle(cornerRadius: 18)).shadow(radius: 12, y: 6)
             VStack(spacing: 8) {
                 Text(Thumbs.title(video)).font(.title2.weight(.semibold))
-                if Thumbs.isFolder(video) { Text("\(Int((seconds * Masks.KEY_RATE).rounded())) photos").foregroundStyle(.secondary) }
+                if Thumbs.isFolder(video) { Text("\(Int((seconds * Masks.KEYFRAME_RATE).rounded())) photos").foregroundStyle(.secondary) }
                 if seconds > 0 {
                     Text("This will take \(humanTime(max(300, Job.estimate(seconds: seconds, frames: Thumbs.frames(video, seconds: seconds))))). You can keep using your Mac in the meantime.")
                         .foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -1240,7 +1240,7 @@ struct RunReport {
             let liveState = running ? job.steps.first { $0.id == id }?.state : nil, saved = status?.steps[id]
             let stepStatus: String
             if liveState == .running { stepStatus = "working…" }
-            else if saved?.state == .done { stepStatus = saved?.seconds.map(fmtSecs) ?? "done" }
+            else if saved?.state == .done { stepStatus = saved?.seconds.map(formatDuration) ?? "done" }
             else if saved?.state == .failed { stepStatus = "failed" }
             else if saved?.state == .stopped { stepStatus = "stopped" }
             else { stepStatus = "–" }
@@ -1271,7 +1271,7 @@ struct RunReport {
 }
 
 /// Duration as “42 s”, “3 min 5 s” or “1 h 20 min”.
-func fmtSecs(_ seconds: Double) -> String {
+func formatDuration(_ seconds: Double) -> String {
     let total = Int(seconds.rounded())
     if total < 60 { return "\(total) s" }
     if total < 3600 { return "\(total / 60) min \(total % 60) s" }

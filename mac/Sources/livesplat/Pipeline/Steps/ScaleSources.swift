@@ -165,9 +165,9 @@ extension Scale {
             }
             guard pairs.count >= 20 else { continue }
             // Kabsch: rotation best mapping phone angular velocities onto camera ones
-            let (U, _, V) = Geom.svd3(H), Vt = Geom.tr(V)
-            var fixSign: Geom.M3 = Geom.I3; if Geom.det(Geom.mul(U, Vt)) < 0 { fixSign[8] = -1 }
-            let Rf = Geom.mul(Geom.mul(U, fixSign), Vt), R: M3 = [[Rf[0], Rf[1], Rf[2]], [Rf[3], Rf[4], Rf[5]], [Rf[6], Rf[7], Rf[8]]]
+            let (U, _, V) = Mat3.svd3(H), Vt = Mat3.tr(V)
+            var fixSign: Mat3.M3 = Mat3.I3; if Mat3.det(Mat3.mul(U, Vt)) < 0 { fixSign[8] = -1 }
+            let Rf = Mat3.mul(Mat3.mul(U, fixSign), Vt), R: M3 = [[Rf[0], Rf[1], Rf[2]], [Rf[3], Rf[4], Rf[5]], [Rf[6], Rf[7], Rf[8]]]
             let res = median(pairs.map { norm(sub($0.0, mv(R, $0.1))) / max(norm($0.0), 1e-6) })
             if best == nil || res < best!.1 { best = (R, res) }
         }
