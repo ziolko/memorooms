@@ -1,4 +1,4 @@
-// Two-view geometry (2026-11-06, replacing colmap geometric_verifier): for an image pair with matches, the fundamental matrix F
+// Two-view geometry (counterpart of COLMAP's geometric_verifier): for an image pair with matches, the fundamental matrix F
 // (7-point in RANSAC, 8-point in local optimization), homography H (DLT), and for a known camera the matrix E (8-point on
 // rays); LO-RANSAC with random sampling and an M-estimator measure (sum of truncated residuals), configuration choice (calibrated,
 // uncalibrated, planar/panoramic, watermark, degenerate) with COLMAP's thresholds (estimators/two_view_geometry.cc), relative

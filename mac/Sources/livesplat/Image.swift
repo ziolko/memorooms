@@ -91,7 +91,7 @@ struct Image8 {
     }
 
     /// Reads an image file (JPEG, PNG, ...) via ImageIO as BGR (c = 3) or grayscale (c = 1).
-    /// (2026-11-08: JPEG previously via libjpeg-turbo, bit-for-bit like OpenCV / Pillow in stage3; ImageIO differs by ±1-2 levels.)
+    /// (ImageIO's JPEG decoding can differ from libjpeg-turbo / OpenCV / Pillow by ±1-2 levels.)
     static func read(_ path: String, channels: Int = 3) throws -> Image8 {
         guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
               let im = CGImageSourceCreateImageAtIndex(src, 0, nil) else { throw Fail("cannot read \(path)") }

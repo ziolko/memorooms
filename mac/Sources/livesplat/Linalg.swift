@@ -1,5 +1,5 @@
 // Small 3×3 algebra in Double (matrices as [[Double]], vectors [Double]): products, rotation inverse, eigenvectors of a
-// symmetric matrix (Jacobi), minimal rotation between vectors (like scipy Rotation.align_vectors for a single pair).
+// symmetric matrix (Jacobi), minimal rotation taking one vector onto another.
 import Foundation
 
 typealias V3 = [Double]
@@ -48,5 +48,5 @@ func alignRot(from a: V3, to b: V3) -> M3 {
     return R
 }
 
-/// Median like numpy.
+/// Median (mean of the two middle values for an even count).
 func median(_ a: [Double]) -> Double { let s = a.sorted(); let n = s.count; return n % 2 == 1 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2 }

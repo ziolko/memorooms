@@ -1,9 +1,9 @@
-// Step 8 (stage3/steps/s08_split.py): frame pose evaluation and split. For each frame, 2000 random pixels (SplitMix64) with da3p depth
+// Step 8: frame pose evaluation and split. For each frame, 2000 random pixels (SplitMix64) with da3p depth
 // projected into every third frame that is >= 40 apart in the recording (other loops); agreement = fraction of visible points whose depth
 // matches the neighbor's depth within 5 %. Good frame: agreement >= THR or no frames to compare with. Training on all good ones.
-// Outlier poses (2026-11-07): frame farther than max(OUT_K × median, OUT_M m) from the median of camera positions in a symmetric window ±OUT_S s
-// (at least OUT_N frames on each side) = wrong SfM registration (47331177: jumps of 2-167 m, smeared corridor) - excluded.
-// Writes <D>/session/good_frames.json, <D>/session/split.json ({"train": [...]}). Computation in Float32 like in Python (MPS).
+// Outlier poses: a frame farther than max(OUT_K × median, OUT_M m) from the median of camera positions in a symmetric window ±OUT_S s
+// (at least OUT_N frames on each side) is a wrong SfM registration (sudden jumps) and is excluded.
+// Writes <D>/session/good_frames.json, <D>/session/split.json ({"train": [...]}). Computation in Float32.
 import Foundation
 
 enum Split {

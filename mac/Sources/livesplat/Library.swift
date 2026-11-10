@@ -1,4 +1,4 @@
-// Library of finished memories (2026-11-09; since 2026-11-10 in ~/Movies, previously ~/Memorooms): ~/Movies/Memorooms/<name>.ply (not in Documents: protected folder, macOS asks for permission) - one file per memory, file name = memory name.
+// Library of finished memories: ~/Movies/Memorooms/<name>.ply (not in Documents: protected folder, macOS asks for permission) - one file per memory, file name = memory name.
 // The user can copy them, rename them and add splats from other programs (the app watches the directory). Working data (recording,
 // pipeline run) stays in ~/Library/Application Support/Memorooms/Places/<folder>; a comment in the PLY header links it to the file.
 // Preview metadata in the PLY header ("comment memorooms.<key> <value>" lines, other programs ignore them):
@@ -16,7 +16,7 @@ import Foundation
 import ImageIO
 
 enum Library {
-    /// ~/Movies/Memorooms (LIVESPLAT_LIBRARY=<directory>: a different one, e.g. for testing). 2026-11-10: moved from ~/Memorooms, because a sandboxed app
+    /// ~/Movies/Memorooms (LIVESPLAT_LIBRARY=<directory>: a different one, e.g. for testing). ~/Movies because a sandboxed app
     /// (Mac App Store) has access to ~/Movies through an entitlement, without asking the user.
     static var dir: URL {
         let d = ProcessInfo.processInfo.environment["LIVESPLAT_LIBRARY"].map { URL(fileURLWithPath: $0) }
@@ -141,14 +141,14 @@ enum Library {
             .filter { $0.pathExtension.lowercased() == "ply" && !$0.lastPathComponent.hasPrefix(".") }
     }
 
-    /// Training result from D/splat into the library: header with metadata already present (training) - move; old result without metadata -
-    /// copy with appended comments (streamed), then delete the old one. Name: title from place.json (Result.name).
+    /// Training result from D/splat into the library: header with metadata already present (training) - move; result without metadata (written by
+    /// older versions) - copy with appended comments (streamed), then delete the original. Name: title from place.json (Result.name).
     @discardableResult static func publish(D: String) throws -> URL? {
         guard let src = Result.find(D) else { return nil }
         let fm = FileManager.default, dst = freeURL(Result.name(D))
         if meta(src).id == URL(fileURLWithPath: D).lastPathComponent { try fm.moveItem(atPath: src, toPath: dst.path); return dst }
-        let made = (try? fm.attributesOfItem(atPath: src)[.modificationDate] as? Date) ?? Date()   // old result: file modification date
-        let e = (try? Gaussians(ply: src)).flatMap { eye($0, D: D) }                // old result: eye height from the loaded splat
+        let made = (try? fm.attributesOfItem(atPath: src)[.modificationDate] as? Date) ?? Date()   // result without metadata: file modification date
+        let e = (try? Gaussians(ply: src)).flatMap { eye($0, D: D) }                // result without metadata: eye height from the loaded splat
         try addComments(src: src, dst: dst.path, comments(D: D, created: made) + eyeComment(e))
         try fm.removeItem(atPath: src)
         return dst

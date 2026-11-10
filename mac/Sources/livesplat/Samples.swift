@@ -1,4 +1,4 @@
-// Sample memories (2026-11-10): videos made from photos in the Zip-NeRF dataset (Barron et al., Google Research, CC BY 4.0) - not recorded by us
+// Sample memories: videos made from photos in the Zip-NeRF dataset (Barron et al., Google Research, CC BY 4.0) - not recorded by us
 // (stated on the tile, before download, and in the result file). Sample tiles are always in the grid (until “Delete…”); clicking one creates a place
 // with "sample" in place.json, and the first pipeline step ("sample") downloads the video to <place>/capture/video.mov in 100 MB parts
 // (like models: ModelStore.download, SHA-256 sums, resuming from the missing part). Files and sums: SampleManifest.swift (package_samples.sh),

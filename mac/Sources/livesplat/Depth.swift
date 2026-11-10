@@ -1,8 +1,8 @@
-// Step 7 (stage3/steps/s07_depth.py): frame depth = COLMAP points where they exist, and Depth Anything 3 (CoreML, mac/convert/da3.py;
+// Step 7: frame depth = COLMAP points where they exist, and Depth Anything 3 (CoreML, mac/convert/da3.py;
 // multi-view with known poses and lens) in the gaps between them. Groups of 2·VIEWS+1 frames from a chain of every GAP-th frame; from each group
-// the middle KEEP are written. Input as in api.inference: tex 640×480 -> 504×378 (like cv2 INTER_AREA), ImageNet normalization, K
+// the middle KEEP are written. Input as in the DA3 reference inference: tex 640×480 -> 504×378 (area averaging), ImageNet normalization, K
 // rescaled, poses relative to the first view with median distance 1; network depth divided by the Umeyama scale (predicted poses
-// vs given), upscaled to 640×480 (like cv2 INTER_LINEAR). Correction by a smooth map log(z_point / z_DA3) (Gaussian blur SIGMA px, outlier
+// vs given), upscaled to 640×480 (bilinear). Correction by a smooth map log(z_point / z_DA3) (Gaussian blur SIGMA px, outlier
 // points > OUTLIER in log skipped, with no points nearby - the frame median).
 // Writes <D>/session/depth/da3p/<frame>.bin: uint16 mm (640×480) + source byte (2 = frame with points, 1 = DA3 only, 0 = none).
 import Accelerate
@@ -13,7 +13,7 @@ enum Depth {
     static let VIEWS = 2, GAP = 6, KEEP = 3, PW = 504, PH = 378
     static let SIGMA = 25.0, OUTLIER = 0.3, MIN_PTS = 20
 
-    /// Frame groups as in Python: (group order: center, then neighbors alternating, [(frame, position in group)]).
+    /// Frame groups: (group order: center, then neighbors alternating, [(frame, position in group)]).
     static func groups(_ N: Int) -> [([Int], [(Int, Int)])] {
         let G = 2 * VIEWS + 1; var jobs = [([Int], [(Int, Int)])]()
         for c0 in 0..<GAP {
@@ -36,7 +36,7 @@ enum Depth {
         return jobs
     }
 
-    /// Downscale by area averaging (cv2.INTER_AREA at a non-integer scale), uint8, result rounded.
+    /// Downscale by area averaging (OpenCV INTER_AREA semantics at a non-integer scale), uint8, result rounded.
     static func resizeArea(_ im: Image8, _ ow: Int, _ oh: Int) -> Image8 {
         func tab(_ ssize: Int, _ dsize: Int) -> [[(Int, Float)]] {
             let scale = Double(ssize) / Double(dsize)
@@ -63,7 +63,7 @@ enum Depth {
         return o
     }
 
-    /// Bilinear upscale of a Float map (cv2.INTER_LINEAR: pixel centers, border = last pixel).
+    /// Bilinear upscale of a Float map (OpenCV INTER_LINEAR semantics: pixel centers, border = last pixel).
     static func resizeLinear(_ z: [Float], _ w: Int, _ h: Int, _ ow: Int, _ oh: Int) -> [Float] {
         func tab(_ s: Int, _ d: Int) -> [(Int, Float)] {
             let sc = Double(s) / Double(d)
@@ -87,7 +87,7 @@ enum Depth {
         return o
     }
 
-    /// Gaussian blur like cv2.GaussianBlur(ksize 0, sigma): kernel 2·round(4σ)+1, border reflected without repetition (BORDER_REFLECT_101).
+    /// Gaussian blur like OpenCV GaussianBlur(ksize 0, sigma): kernel 2·round(4σ)+1, border reflected without repetition (BORDER_REFLECT_101).
     static func gaussBlur(_ a: [Float], _ w: Int, _ h: Int, _ sigma: Double) -> [Float] {
         let ks = Int((sigma * 8 + 1).rounded()) | 1, r = ks / 2
         var k = (0..<ks).map { exp(-Double(($0 - r) * ($0 - r)) / (2 * sigma * sigma)) }; let s = k.reduce(0, +); k = k.map { $0 / s }
@@ -202,7 +202,7 @@ enum Depth {
                 let kk: [Float] = [K[0] * sx, 0, K[2] * sx, 0, K[1] * sy, K[3] * sy, 0, 0, 1]
                 for i in 0..<9 { ipt[v * 9 + i] = kk[i] }
             }
-            // poses relative to the first view, median distance from it = 1 (torch.median: lower)
+            // poses relative to the first view, median distance from it = 1 (lower median for an even count)
             let ref = inv44(w2c[0]); var nrm = w2c.map { mul44($0, ref) }
             let dists = nrm.map { m -> Double in let c = inv44(m); return norm([c[3], c[7], c[11]]) }.sorted()
             let md = max(dists[(dists.count - 1) / 2], 0.1)

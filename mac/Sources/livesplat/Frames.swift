@@ -1,4 +1,4 @@
-// Step 1 (stage3/steps/s01_frames.py): frames from the video, every EVERY-th. AVFoundation decoding to BGRA in Rec.709 space (HDR video
+// Step 1: frames from the video, every EVERY-th. AVFoundation decoding to BGRA in Rec.709 space (HDR video
 // mapped to SDR during decoding), rotated like the displayed image, portrait additionally rotated left (image top = left side of the frame),
 // width 1920, black padding bands to 4:3 (1920×1440); valid.png = image area (255). Frame sharpness = variance of the
 // grayscale Laplacian (640 px, without bands) - for keyframe selection in step 2.
@@ -16,7 +16,7 @@ enum Frames {
     /// Which video frames to take (every n-th): ~RATE frames/s regardless of the video fps (30 -> 2, 60 -> 4, 10 -> 1).
     static func every(_ fps: Double) -> Int { max(1, Int((fps / RATE).rounded())) }
     /// Frame width: a multiple of 640 (session textures 640×480 = integer downscale), at most W; the video may be upscaled
-    /// by at most UPSCALE (2026-11-07: a 1918 px video, because AVFoundation multiplies width by the pixel aspect ratio, dropped to 1280 instead of 1920).
+    /// by at most UPSCALE (AVFoundation multiplies width by the pixel aspect ratio, so e.g. a 1918 px video still gets 1920, not 1280).
     static let UPSCALE = 0.05
     static func width(_ srcW: Int) -> Int { 640 * max(1, min(W / 640, Int((Double(srcW) / 640 * (1 + UPSCALE)).rounded(.down)))) }
     static let HFOV = 95.0                                                      // initial horizontal field of view (iPhone 0.5×); COLMAP determines the focal length
@@ -134,7 +134,7 @@ enum Frames {
         print("DONE: \(k) frames \(W)×\(H) (image \(W)×\(hs), bands \(top) px; video \(lw)×\(lh)\(W > lw ? ", upscaled" : "")), \(String(format: "%.2f", fps)) fps -> \(D)")
     }
 
-    // MARK: photo directory (2026-11-08: e.g. unpacked Zip-NeRF instead of a video)
+    // MARK: photo directory (e.g. an unpacked Zip-NeRF dataset instead of a video)
 
     static let PHOTO_EXT: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff"]
     /// Directory photos in name order (like Finder: 2 before 10); order = shot order (neighbor matching in step 3).

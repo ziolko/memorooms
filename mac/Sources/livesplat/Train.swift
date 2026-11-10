@@ -1,11 +1,11 @@
-// Step 11 (stage3/steps/s11_train.py): splat training (recipe rsP3) on the GPU. Starts from the seed splat <D>/splat/init.ply (init step; deleted before the result is saved), STEPS steps at 1280×960,
-// one frame per step (SplitMix64 permutations as in Python). Loss: photo 0.8·L1 + 0.2·(1 - SSIM) outside the mask, XYZ anchor to the depth
-// prior, pixel depth range, free space (FREE), needles - with gradients computed by hand in the kernels (the same as torch autograd). Backward pass:
+// Train step: splat training (recipe rsP3) on the GPU. Starts from the seed splat <D>/splat/init.ply (init step; deleted before the result is saved), STEPS steps at 1280×960,
+// one frame per step (SplitMix64 permutations). Loss: photo 0.8·L1 + 0.2·(1 - SSIM) outside the mask, XYZ anchor to the depth
+// prior, pixel depth range, free space (FREE), needles - with gradients computed by hand in the kernels. Backward pass:
 // raster bwd4 -> opacity (sigmoid), features (color to the projection, position directly to the means), projection pbwd. Adam (eps 1e-15), position lr
-// decaying exponentially, quaternion normalization, thickness in [1e-4, longest axis]. Densification on the CPU (shared memory):
-// clone small / split large ones with mean gradient > GRAD_THR, prune transparent and oversized ones; SplitMix64 noise as in Python.
+// decaying exponentially, quaternion normalization, thickness in [1e-4, longest axis]. Densification on the GPU (DensifyGPU.swift):
+// clone small / split large ones with mean gradient > GRAD_THR, prune transparent and oversized ones; SplitMix64 noise.
 // Saves <D>/splat/<place name>.ply (steps from the frame count) or splat_<step>.ply (steps given). Lens vignetting G(r) = 1 + a r² + b r⁴ (2 parameters shared by the recording, Adam on the
-// CPU) and the per-frame GX×GY gain map (gradient-free fit, as in Python) multiply the render before the loss - the model keeps colors without vignetting
+// CPU) and the per-frame GX×GY gain map (gradient-free fit) multiply the render before the loss - the model keeps colors without vignetting
 // and without per-frame exposure; a, b in <out>/train.json, maps in gainmap.f32. Flatness (PLANE_*) evens out smooth surfaces where the DA3 prior undulates.
 import Foundation
 import ImageIO
@@ -17,41 +17,38 @@ final class Trainer {
     static let LR_MEAN: Float = 5e-5, LR_SCALE: Float = 1e-2, LR_ROT: Float = 1e-3, LR_OPAC: Float = 0.1, LR_DC: Float = 2.5e-3, LR_FINAL: Float = 0.01
     static let XYZC_TOL: Float = 0.01, XYZC_ABS: Float = 0.005, XYZ_RES = 320
     static let RANGE_TOL: Float = 0.015, RANGE_SMOOTH: Float = 0.02, RANGE_WIN = 31, DEXT_RATIO: Float = 1.2
-    /// Free space (2026-11-06): the pixel's nearest gaussian no closer than FREE × da3c depth - floaters where the XYZ anchor has weight 0
-    /// (e.g. background through a door, ultrawide 8y: a brown blob 1.5 m in front of the camera against a floor 6 m further away).
+    /// Free space: the pixel's nearest gaussian no closer than FREE × da3c depth - floaters where the XYZ anchor has weight 0
+    /// (e.g. background through a door: a blob close in front of the camera against a floor several meters further away).
     static let FREE: Float = 0.5
     /// Step count (when not given): 12 passes over each training frame, 4000..20000 (66 frames -> 4000, 727 -> 8724, 1700 -> 20000).
     static let PASSES = 12, MIN_STEPS = 4000, MAX_STEPS = 20000
     static func steps(frames n: Int) -> Int { min(MAX_STEPS, max(MIN_STEPS, PASSES * n)) }
     static let DENSIFY_FROM = 500, DENSIFY_EVERY = 200, DENSIFY_MAX_FRAC = 0.03
-    static let DENSIFY_UNTIL_FRAC = 0.6                                         // densify until 60 % of steps (2026-11-09; previously until 20000 = to the end), the rest: refinement
+    static let DENSIFY_UNTIL_FRAC = 0.6                                         // densify until 60 % of steps, the rest: refinement
     static let GRAD_THR: Float = 2e-4, PRUNE_OPAC: Float = 0.005, MAX_SIZE: Float = 0.1, MAX_GAUSS = 6_000_000
     static let LOG_THIN: Float = log(1e-4)
-    /// Flatness (2026-11-06): second differences of positions P = F/A along x and y at scales PLANE_S px (at 1280), penalty PLANE_W·wsm·max(|e|/D - TOL, 0),
+    /// Flatness: second differences of positions P = F/A along x and y at scales PLANE_S px (at 1280), penalty PLANE_W·wsm·max(|e|/D - TOL, 0),
     /// skipped where |e|/D >= CAP (depth edges). The XYZ anchor on smooth areas (wsm ~ 1: no texture / depth only from DA3) has
-    /// tolerance XYZC_TOL·(1 + XYZC_SMOOTH·wsm) - the DA3 prior undulates there (wall in IMG_0935: ±4 cm), and flatness is meant to even it out.
+    /// tolerance XYZC_TOL·(1 + XYZC_SMOOTH·wsm) - the DA3 prior undulates there (on walls by up to a few cm), and flatness is meant to even it out.
     /// A flatness stencil counts only where there is no edge between its points (an occlusion, e.g. a towel roll on a table, is not a
     /// fold): the photo is smooth along the whole segment (min wsm of samples every s/8), no sample of the segment lies on a prior depth edge
     /// (the same edge mask as in the XYZ anchor: jump > EDGE_REL·z + EDGE_ABS in 3×3 with a 2 px band -> confidence XC = 0), and the second difference
     /// of the render does not exceed the same measure EDGE_REL·D + EDGE_ABS. One definition of discontinuity for the anchor and flatness.
     static let PLANE_W: Float = 1.0, PLANE_TOL: Float = 0.003, PLANE_S = [16, 48], XYZC_SMOOTH: Float = 4
     static let EDGE_REL: Float = 0.03, EDGE_ABS: Float = 0.02                   // depth edge: jump > 3 %·z + 0.02 units (XYZ anchor and flatness)
-    /// Open problem (2026-11-06/07): a dark semi-transparent layer 2-4 cm in front of the wardrobe door in IMG_0935 (the door brightness in the photos changes
-    /// 0.60 -> 0.53 over 10 frames while walking past: the filmer's shadow / sheen). Attempts: a penalty on Σ of gaussian weights in front of the pixel depth
-    /// cut (cut from the dominant gaussian - almost inactive on a door made of small disks; from the opacity median - eroded the
-    /// surface itself: 1595 -> 438 gaussians in the door plane). Both removed 2026-11-07 at the user's request.
-    /// Per-gaussian floaters from the prior (2026-11-07 night, 47331177 with LiDAR, removed): a “center in front of the prior at the center pixel” penalty (per view
-    /// and averaged over views) does not tell layers in front of a wall from the wall: the prior with confidence XC > 0 covers a median 32 % of the frame
-    /// (walls and ceiling have almost no prior, because da3c disagrees there between frames), and 77-86 % of gaussians 3-50 cm from the wall plane that
-    /// the prior sees lie “on” it. Removing them did not smooth the wall. Do not return to this without better prior coverage.
-    /// Per-frame GX×GY gain map (2026-11-06, like --gain-map 4x3 in Python, approved 2026-11-03): log multiplier at the nodes, gradient-free
+    /// Known limitation: a dark semi-transparent layer a few cm in front of a surface whose brightness in the photos changes while walking past
+    /// (the filmer's shadow / sheen). A penalty on Σ of gaussian weights in front of the pixel depth cut does not fix it: with the cut from the dominant
+    /// gaussian it is almost inactive on a surface made of small disks; with the cut from the opacity median it erodes the surface itself.
+    /// A per-gaussian “center in front of the prior at the center pixel” penalty (per view or averaged over views) does not tell layers in front of
+    /// a wall from the wall: the prior with confidence XC > 0 covers only about a third of the frame (walls and ceiling have almost no prior, because
+    /// da3c disagrees there between frames), and most gaussians a few cm in front of the wall plane that the prior sees lie “on” it. It needs better prior coverage.
+    /// Per-frame GX×GY gain map: log multiplier at the nodes, gradient-free
     /// fit from step GM_START (new = (1-BLEND)·old + BLEND·SHRINK·measurement, |log| <= GM_MAX); absorbs auto exposure and
-    /// the iPhone's local tone mapping (the same wardrobe: 0.53 from the dining room, 0.60 up close), which otherwise shows up as dark gaussians.
-    /// 2026-11-07: per-RGB-channel map (GC = 3 maps per frame) - auto white balance shifts B/R between frames by ±9 % (47331177), which the luminance
-    /// map did not remove; it showed up as color blotches on uniform walls from off-trajectory views.
-    /// 2026-11-07 evening, 12×9 test from step 0 (47331177): training loss better (L1 0.0272 -> 0.0228), but the model without the map deviates from the photos
-    /// more (globally -8 %, per frame up to 0.13) and the blotches on the side wall unchanged - the map absorbs frame appearance; staying with 4×3 from 2000.
-    /// Open: gauge (mean of maps over frames = 0), because even with 4×3 the model renders ~8 % brighter than the photos.
+    /// the iPhone's local tone mapping (the same surface is darker seen from afar than up close), which otherwise shows up as dark gaussians.
+    /// One map per RGB channel (GC = 3 maps per frame) - auto white balance shifts B/R between frames by up to ~±9 %, which a luminance
+    /// map does not remove; it shows up as color blotches on uniform walls from off-trajectory views.
+    /// A finer map (e.g. 12×9 from step 0) lowers the training loss but absorbs frame appearance: the model without the map deviates from
+    /// the photos more and the blotches on walls stay - hence a coarse 4×3 map from step GM_START.
     static let GX = 4, GY = 3, GC = 3, GM_START = 2000, GM_BLEND: Float = 0.5, GM_SHRINK: Float = 0.8, GM_MAX: Float = 0.25
 
     static let src = """
@@ -82,9 +79,9 @@ final class Trainer {
     // image pixel (x, y) -> index in the tile layout
     inline int tidx(int x, int y, int tw) { return ((y / 16) * tw + x / 16) * 256 + (y % 16) * 16 + x % 16; }
 
-    // lens vignetting (2026-11-06): photo ≈ render · G, G = 1 + a·r² + b·r⁴, r² = 2((x-cx)/W)² + 2((y-cy)/H)² (frame corner ≈ 1), a and b
+    // lens vignetting: photo ≈ render · G, G = 1 + a·r² + b·r⁴, r² = 2((x-cx)/W)² + 2((y-cy)/H)² (frame corner ≈ 1), a and b
     // learned together with the model (one pair for the whole recording). Without it a uniform surface seen once in the center, once in a frame corner
-    // (ultrawide: ~7 % darker in the corner) gets dark semi-transparent gaussians in front of it - gray blotches from new viewpoints.
+    // (e.g. ~7 % darker in the corner of an ultrawide lens) gets dark semi-transparent gaussians in front of it - gray blotches from new viewpoints.
     inline float vigr2(int x, int y, int W, int H, float cx, float cy) {
         float dx = ((float)x + 0.5f - cx) / (float)W, dy = ((float)y + 0.5f - cy) / (float)H; return 2 * (dx * dx + dy * dy); }
     inline float vig(float r2, float a, float b) { return 1 + a * r2 + b * r2 * r2; }
@@ -389,7 +386,7 @@ final class Trainer {
         for (int k = 0; k < 3; k++) dmeans[3 * i + k] += dft[6 * i + 3 + k];
         gacc[g] += sqrt(dm2[2 * i] * dm2[2 * i] + dm2[2 * i + 1] * dm2[2 * i + 1]) * hw; gcnt[g] += 1;
     }
-    // Adam (as in torch: m, v, bias correction, eps 1e-15)
+    // Adam (m, v, bias correction, eps 1e-15)
     kernel void adam(device float* p [[buffer(0)]], device const float* g [[buffer(1)]], device float* m [[buffer(2)]], device float* v [[buffer(3)]],
                      constant float& lr [[buffer(4)]], constant float& bc1 [[buffer(5)]], constant float& bc2s [[buffer(6)]], constant int& n [[buffer(7)]],
                      uint i [[thread_position_in_grid]]) {
@@ -508,8 +505,8 @@ final class Trainer {
                 let fit: Float = cnt > 0.05 * cellPx ? s[16 + 3 * c + ch] / cnt : 0, i = k * NC + 3 * c + ch
                 gmap[i] = min(max((1 - Trainer.GM_BLEND) * gmap[i] + Trainer.GM_BLEND * Trainer.GM_SHRINK * fit, -Trainer.GM_MAX), Trainer.GM_MAX)
             } }
-            // gauge (2026-11-07): mean of maps over frames = 0 at every node and channel - the maps carry only differences between frames, and the mean
-            // brightness and color of the recording is held by the model (without this the model drifted ~8 % brighter than the photos, and the maps masked it)
+            // gauge: mean of maps over frames = 0 at every node and channel - the maps carry only differences between frames, and the mean
+            // brightness and color of the recording is held by the model (without this the model drifts brighter than the photos, and the maps mask it)
             let nf = gmap.count / NC; var mean = [Float](repeating: 0, count: NC)
             for f in 0..<nf { for j in 0..<NC { mean[j] += gmap[f * NC + j] } }
             for j in 0..<NC { mean[j] /= Float(max(nf, 1)) }
@@ -564,7 +561,7 @@ final class Trainer {
         }
         if let dp = ProcessInfo.processInfo.environment["LSP_DUMP_GRADS"], it == 1 {    // diagnostics: first-step gradients
             let sp = sel.ptr(Int32.self)
-            for (nm_, k_) in dims() {                                            // compact -> full (n rows) for comparison with Python
+            for (nm_, k_) in dims() {                                            // compact -> full (n rows)
                 var full = [Float](repeating: 0, count: k_ * n); let gp = grads[nm_]!.ptr(Float.self)
                 for i in 0..<ns { for c in 0..<k_ { full[Int(sp[i]) * k_ + c] = gp[i * k_ + c] } }
                 try full.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(dp)_\(nm_).f32")) }

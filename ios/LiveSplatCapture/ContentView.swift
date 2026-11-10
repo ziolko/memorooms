@@ -23,8 +23,8 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            // camera preview always in the tree, hidden outside recording (2026-11-10, TestFlight crash: SwiftUI removed the preview layer
-            // on a screen change while the session was attaching it on its queue - assertion in AVCaptureVideoPreviewLayer attachToFigCaptureSession)
+            // camera preview always in the tree, hidden outside recording: if SwiftUI removes the preview layer on a screen change while
+            // the session is attaching it on its queue, AVCaptureVideoPreviewLayer attachToFigCaptureSession asserts (crash)
             CameraView(layer: rec.preview).ignoresSafeArea().opacity(rec.phase == .preparing || rec.phase == .recording ? 1 : 0).allowsHitTesting(false)
             switch rec.phase {
             case .idle where !welcomed: WelcomeView(finder: finder, chosen: $chosen, done: $welcomed)

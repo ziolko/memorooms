@@ -1,11 +1,11 @@
 // Splat preview in the window: rendered with the training path (LiveRender) directly into the MTKView texture when the camera changes (at most 60 times/s).
-// Starts from the pose of the recording's first frame (metadata in the PLY header, Library.swift; old places: session/index.json); world y up, camera
+// Starts from the pose of the recording's first frame (metadata in the PLY header, Library.swift; places from older versions: session/index.json); world y up, camera
 // as in OpenCV (x right, y down, z forward). Splats from other programs (without metadata) are not opened (AppModel.open).
 // Controls: drag - look around, W S / scroll wheel - forward and back horizontally (view direction without pitch), A D - sideways, Q E - down
 // and up in the world (always vertical; smooth while held; Shift is faster), Space - walk /
-// fly (2026-11-09: instead of jump; G does nothing). Speed from the slider in the bar, saved in <place>/viewer.json. Walking (default, Walk.swift): horizontal movement, camera at
+// fly (no jump; G does nothing). Speed from the slider in the bar, saved in <place>/viewer.json. Walking (default, Walk.swift): horizontal movement, camera at
 // eye height above the ground, over steps up to 0.25 m, only an obstacle at eye height blocks (after 0.6 s a bubble says you can go through it
-// by flying - Space; anyone standing inside one, e.g. after flying through a wall, gets out without collision); flying: as before, no collision.
+// by flying - Space; anyone standing inside one, e.g. after flying through a wall, gets out without collision); flying: no collision.
 import AppKit
 import MetalKit
 import SwiftUI

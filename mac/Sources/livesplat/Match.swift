@@ -1,8 +1,8 @@
-// SIFT feature matching on the GPU (2026-11-06, the first piece of replacing COLMAP): for every image pair an exhaustive scan of all
+// SIFT feature matching on the GPU: for every image pair an exhaustive scan of all
 // descriptor pairs - integer dot products (uint8, length ~512) like SiftCPUFeatureMatcher with cpu_brute_force_matcher
 // (by default COLMAP searches approximately: faiss IVF, nprobe 8). For each feature the best and second neighbor, angular distance acos,
 // RATIO test, distance ≤ MAXD, cross-check - thresholds and comparison order as in FindBestMatchesBruteForce (sift.cc).
-// Input and output: COLMAP database (descriptors -> matches); geometric verification afterwards in COLMAP (geometric_verifier).
+// Input and output: COLMAP database (descriptors -> matches); geometric verification is a separate step (Geom.swift).
 import Accelerate
 import Foundation
 import Metal
@@ -273,7 +273,7 @@ enum Match {
     }
 
     /// Image pairs like colmap sequential_matcher (SEQ neighbors quadratically: +1, +2, +4, … in name order) + GPU loops (loopsGPU) for
-    /// every loop-th image. Pairs (smaller id, larger). (2026-11-08: the vocabulary-tree variant via the external colmap program was removed.)
+    /// every loop-th image. Pairs (smaller id, larger).
     static func pairs(db path: String, seq: Int, loop: Int) throws -> [(UInt32, UInt32)] {
         let d = try DB("file:\(path)?immutable=1")
         var im = [(UInt32, String)]()

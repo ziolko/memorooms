@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- First launch of the sandboxed version (2026-11-10): memories in progress, models and preview state from ~/Library/Application Support/Memorooms
-     are moved by the system into the app container (one-time). -->
+<!-- Data written by earlier, non-sandboxed versions (memories in progress, models and preview state in ~/Library/Application Support/Memorooms)
+     is moved by the system into the app container on first launch (one-time). -->
 <plist version="1.0"><dict>
   <key>Move</key><array><string>${ApplicationSupport}/Memorooms</string></array>
 </dict></plist>

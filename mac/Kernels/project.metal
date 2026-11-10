@@ -39,7 +39,7 @@ inline void q2r(float w, float x, float y, float z, thread float* R) {
   R[6] = 2 * (x * z - w * y); R[7] = 2 * (y * z + w * x); R[8] = 1 - 2 * (x * x + y * y);
 }
 
-// SH basis (ordering as in Flat.colors) and its derivatives w.r.t. direction
+// SH basis (in the order of the model's SH coefficients) and its derivatives w.r.t. direction
 inline int shb(float x, float y, float z, int deg, thread float* b, thread float* bx, thread float* by, thread float* bz) {
   int nb = 0;
   if (deg >= 1) {
@@ -133,14 +133,14 @@ kernel void pfwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
   float r = ceil(3 * sqrt(lam));
   float u = cp[12] * f.Xc[0] / f.zc + cp[14], v = cp[13] * f.Xc[1] / f.zc + cp[15];
   m2[2 * i] = u; m2[2 * i + 1] = v; rad[i] = r; zo[i] = f.Xc[2];
-  kd[i] = sqrt(f.Xc[0] * f.Xc[0] + f.Xc[1] * f.Xc[1] + f.Xc[2] * f.Xc[2]);            // sort key SORT="radial"
+  kd[i] = sqrt(f.Xc[0] * f.Xc[0] + f.Xc[1] * f.Xc[1] + f.Xc[2] * f.Xc[2]);            // sort key: radial distance from the camera
   vis[i] = (f.Xc[2] > NEAR) && (u + r > 0) && (u - r < cp[16]) && (v + r > 0) && (v - r < cp[17]);
   device float* q = pl + NPL * i;
   q[0] = f.P[0]; q[1] = f.P[1]; q[2] = f.P[2]; q[3] = f.P[4]; q[4] = f.P[5]; q[5] = f.P[8];
   q[6] = f.Am[0]; q[7] = f.Am[1]; q[8] = f.Am[2]; q[9] = f.Xc[2];
   if (NPL == 11) q[10] = exp(f.l[f.imin]);
   for (int k = 0; k < 3; k++) nc[3 * i + k] = f.sgn * f.Rc[3 * k + f.imin];
-  // needle penalty: ½ log(σ_r² / σ_p²), σ_r = extent along the ray, σ_p² = (tr Σ - σ_r²) / 2 (depth_extent_loss)
+  // needle penalty: ½ log(σ_r² / σ_p²), σ_r = extent along the ray, σ_p² = (tr Σ - σ_r²) / 2
   float sr2 = 0, tr = 0;
   for (int k = 0; k < 3; k++) {
     float lc = f.Rg[k] * f.d[0] + f.Rg[3 + k] * f.d[1] + f.Rg[6 + k] * f.d[2], s2 = f.s[k] * f.s[k];

@@ -1,6 +1,6 @@
-// Walk mode in the preview (2026-11-07): occupancy grid from the splat's gaussians (VOX m cells; a cell is occupied when the summed opacity of gaussians
+// Walk mode in the preview: occupancy grid from the splat's gaussians (VOX m cells; a cell is occupied when the summed opacity of gaussians
 // centered in it is >= OCC - single “floaters” don't count as obstacles), camera at eye height above the ground, walking over
-// obstacles (step up to STEP, step down to FALL), only an obstacle at eye height blocks (2026-11-09: furniture below is walked through):
+// obstacles (step up to STEP, step down to FALL), only an obstacle at eye height blocks (furniture below is walked through):
 // the head cylinder of radius R from HEAD to the top of the head (HEIGHT) must have fewer than BLOCK occupied cells; a blocked step tries sliding
 // along one axis. STEP is low (stairs yes, chairs and sofas no), so walking through furniture doesn't lift the camera. Session world: y up,
 // meters - but the metric scale from the heuristic is often 0.4-1.5× too large/small, so body dimensions are in units of the recording's height
@@ -78,7 +78,7 @@ final class Walker {
     }
     /// Ground under (x, z) with feet at feet while walking: within step range up (STEP) and down (FALL), a full surface under the foot
     /// and free space above it (up to the knees) - the inside of a wall or wardrobe and scattered gaussians are not ground, so walking through them
-    /// doesn't climb the camera up (2026-11-09).
+    /// doesn't climb the camera up.
     func ground(x: Double, z: Double, feet: Double) -> Double? {
         let cx = ix(x, 0), cz = ix(z, 2), rf = Int((foot / vox).rounded(.up)), clear = max(1, Int((knee / vox).rounded()))
         let yTop = min(ix(feet + step, 1), ny - 1), yBot = max(0, ix(feet - fall, 1))   // down to FALL: after stepping off a bed back onto the floor

@@ -1,4 +1,4 @@
-// Gaussian renderer (stage3/lib/render.py) on the same Metal kernels (Kernels/: project.metal - culling, projection,
+// Gaussian renderer on the training Metal kernels (Kernels/: project.metal - culling, projection,
 // plane, SH color; raster.metal - blending in 16×16 tiles with a depth range). Forward only for now (render without gradients):
 // culling -> projection of visible ones -> tile assignment and sorting by distance from the camera (CPU) -> rasterization.
 // Model: .ply as in 3DGS (write and read).
@@ -116,7 +116,7 @@ enum Render {
     static let aux = """
     #include <metal_stdlib>
     using namespace metal;
-    // opacity of the selected ones (sigmoid as torch on MPS - the same bits) and features to blend: color (3) + normal or position (3)
+    // opacity of the selected ones (sigmoid) and features to blend: color (3) + normal or position (3)
     kernel void gather(device const float* opac [[buffer(0)]], device const int* sel [[buffer(1)]], device const float* col [[buffer(2)]],
                        device const float* f3 [[buffer(3)]], device float* op [[buffer(4)]], device float* ft [[buffer(5)]],
                        uint i [[thread_position_in_grid]]) {

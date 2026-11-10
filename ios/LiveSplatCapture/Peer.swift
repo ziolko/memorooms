@@ -5,7 +5,7 @@ import Network
 /// works without a shared Wi‑Fi network, Wi‑Fi and Bluetooth on at both ends is enough; also over a shared network.
 /// The Bonjour list can keep a Mac long after it disappears (app closed, sleep, out of range - without a goodbye the entry
 /// lives until its TTL ends), so only Macs that accept a connection within PROBE_TIMEOUT s every PROBE_EVERY s are shown.
-/// 2026-11-09 (connection state was sometimes wrong): a Mac disappears only after PROBE_FAILS failed checks in a row (AWDL takes varying
+/// To keep the connection state reliable: a Mac disappears only after PROBE_FAILS failed checks in a row (AWDL takes varying
 /// time to set up the link), .waiting is not a failure (transient during setup; refusal - via the timeout), checks don't overlap (an older
 /// result doesn't overwrite a newer one), browsing restarts after an error and when the app returns from the background (refresh).
 @MainActor final class MacFinder: ObservableObject {

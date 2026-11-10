@@ -1,4 +1,4 @@
-// Bundle adjustment (2026-11-06, replacing the iterative BA in colmap global_mapper, which on a Mac runs on a single CPU core: Ceres SPARSE_SCHUR).
+// Bundle adjustment on the GPU (counterpart of the iterative BA in COLMAP's global_mapper, which on a Mac runs on a single CPU core: Ceres SPARSE_SCHUR).
 // Levenberg-Marquardt like Ceres SPARSE_SCHUR: points eliminated in 3×3 blocks, the camera system (pose 6 per image: left-multiplied rotation, translation;
 // shared OPENCV lens: fx, fy, k1, k2, p1, p2; principal point fixed) assembled explicitly and solved with sparse Cholesky (Accelerate,
 // 6×6 blocks). GPU in float: residuals, Huber weights (scale 1 px, IRLS), Jacobians, costs; CPU in double: Schur complement, factorization,

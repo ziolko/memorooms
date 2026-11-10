@@ -1,5 +1,5 @@
 // swift-tools-version:6.2
-// LiveSplat: od filmu do splata w jednym programie (5.11: przepisywanie stage3 krok po kroku).
+// LiveSplat: from video to splat in one program.
 import PackageDescription
 
 let package = Package(

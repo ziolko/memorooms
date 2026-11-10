@@ -13,8 +13,7 @@ The model source files (`*.mlpackage`) are neither in the repository nor on the 
 ## 1. Environments (once)
 
 Two separate ones, because Depth Anything 3 needs a newer torch than the transformers model conversion. Both on Python 3.12 from Homebrew
-(`brew install python@3.12`; checked 2026-11-09: Mask2Former on 3.12 - weights identical to 3.9, output matches torch; Python 3.9
-is disabled in Homebrew). From the repository root:
+(`brew install python@3.12`). From the repository root:
 
 ```
 python3.12 -m venv .venv-hf  && .venv-hf/bin/pip  install -r mac/convert/requirements-hf.txt
@@ -64,7 +63,7 @@ cd mac && swift build -c release && .build/release/livesplat run <video.mov> /tm
 
 ## 6. Server packages and manifest
 
-New models = **a new directory** on the server (`v2`, `v3`, ...): previously distributed app versions keep downloading their files from `v1`.
+New models = **a new directory** on the server (`v2`, `v3`, ...): already distributed app versions keep downloading their files from `v1`.
 
 ```
 cd mac && ./package_models.sh https://files.memorooms.app/v2

@@ -1,10 +1,10 @@
-// Step 3 (stage3/steps/s03_colmap.py): sparse reconstruction on keyframes - since 2026-11-06 entirely our own, without the COLMAP program,
+// Step 3: sparse reconstruction on keyframes - our own implementation, without the COLMAP program, following
 // the same algorithm as its global pipeline (feature_extractor, sequential_matcher, geometric_verifier, view_graph_calibrator,
 // global_mapper): SIFT features on the GPU (Sift.swift), pairs from the sequence (±SEQ, quadratic) + loops and matching on the GPU (Match.swift),
 // geometric verification, focal length from the view graph, rotation averaging and tracks (Geom.swift, Mapper.swift), global positioning,
 // bundle adjustment and retriangulation (GP.swift, BA.swift, Tri.swift). SQLite database and model in the COLMAP layout (COLMAP tools
 // can still read them). A single OPENCV camera (distortion self-calibration) with the initial focal length from step 1 without the “known” flag,
-// refined from the view graph and in BA. SIFT with a lower PEAK threshold (the default 0.0067 gave ~290 features per image of a white room).
+// refined from the view graph and in BA. SIFT with a lower PEAK threshold (the default 0.0067 yields too few features on low-texture surfaces such as white walls).
 // Person masks from step 2. Model -> <D>/colmap/model (+ points_colmap.json: image points with depth), focal length and principal point to video.json.
 // Model read directly from the binary files (cameras.bin, images.bin, points3D.bin).
 import Foundation
@@ -12,8 +12,8 @@ import SQLite3
 
 enum Colmap {
     static let SEQ = 12, PEAK = "0.002", NFEAT = "8192"
-    // Distortion self-calibration (2026-11-05): OPENCV camera (fx, fy, cx, cy, k1, k2, p1, p2) fitted in the mapper, frames undistorted in step 5.
-    // ARKitScenes ultrawide (raw camera): k1 0.039, k2 -0.037, +2.9 dB; iPhone 15 Pro 0.5× (IMG_0912): k1 -0.0035, k2 0.0003 (iOS undistorts).
+    // Distortion self-calibration: OPENCV camera (fx, fy, cx, cy, k1, k2, p1, p2) fitted in the mapper, frames undistorted in step 5.
+    // Raw-camera footage needs real distortion; iPhone videos come out near zero (iOS already undistorts).
 
     /// params: for SIMPLE_PINHOLE (f, cx, cy). An OPENCV camera (self-calibration) is replaced on load with an equivalent
     /// distortion-free lens (f = (fx + fy)/2, same principal point; observations undistorted), original in dist (fx, fy, cx, cy, k1, k2, p1, p2).
@@ -88,7 +88,7 @@ enum Colmap {
         let (x, y) = q, r2 = x * x + y * y, rad = 1 + p[4] * r2 + p[5] * r2 * r2
         return (x * rad + 2 * p[6] * x * y + p[7] * (r2 + 2 * x * x), y * rad + p[6] * (r2 + 2 * y * y) + 2 * p[7] * x * y)
     }
-    /// Inverse of distortNorm (fixed-point iteration, like cv2.undistortPoints).
+    /// Inverse of distortNorm (fixed-point iteration, like OpenCV undistortPoints).
     static func undistortNorm(_ q: (Double, Double), _ p: [Double]) -> (Double, Double) {
         var x = q.0, y = q.1
         for _ in 0..<20 {
@@ -164,9 +164,9 @@ enum Colmap {
         try Match.DB.create(db, w: W, h: H, params: [f0, f0, cx0, cy0, 0, 0, 0, 0], prior: false, names: imgNames)
         try Sift.runDB(db: db, images: "\(O)/images", masks: "\(O)/masks", Sift.Opts(peak: Double(PEAK)!, maxFeatures: Int(NFEAT)!), progress: { Progress.report(0.2 * $0) }) { log($0) }
         try Match.matchDB(db) { Progress.report(0.2 + 0.45 * $0) }
-        // focal length from the data, not from a camera assumption (2026-11-06, Meetingroom: starting at 95° gave a wrong minimum): verification via the F matrix,
+        // focal length from the data, not from a camera assumption (a fixed field-of-view start can converge to a wrong minimum): verification via the F matrix,
         // focal length from the view graph (Fetzer), pair poses, rotation averaging and tracks - our own (Mapper.swift, same as COLMAP's geometric_verifier,
-        // view_graph_calibrator and global_mapper, checked on IMG_0912, ultrawide and Meetingroom); geometries and camera written back to the database
+        // view_graph_calibrator and global_mapper); geometries and camera written back to the database
         let d = try Match.DB(db)
         let (kp, names) = try d.keypoints(), cam = try d.camera()
         let lens = Geom.Lens(K: [f0, f0, cx0, cy0, 0, 0, 0, 0], w: Double(cam.w), h: Double(cam.h))
@@ -188,9 +188,8 @@ enum Colmap {
         try finish(D: D, video: &video, nKey: key.count, f0: f0)
     }
 
-    /// Abort the pipeline when the result is unreliable (2026-11-05): too few images with a pose (< MIN_REG or < MIN_REG_FRAC of keyframes) or
-    /// a nonsensical self-calibration - distortion non-monotonic within the frame or shifting the corners by > MAX_SHIFT of the radius
-    /// (e.g. 25 of 86 images in IMG_9987: aborted due to the image count).
+    /// Abort the pipeline when the result is unreliable: too few images with a pose (< MIN_REG or < MIN_REG_FRAC of keyframes) or
+    /// a nonsensical self-calibration - distortion non-monotonic within the frame or shifting the corners by > MAX_SHIFT of the radius.
     static let MIN_REG = 30, MIN_REG_FRAC = 0.6, MAX_SHIFT = 0.3
     static func check(_ m: Model, _ nKey: Int) throws {
         let n = m.images.count
@@ -209,7 +208,7 @@ enum Colmap {
         }
     }
 
-    /// Pick the largest model, image points, lens to video.json (separate: check on the model from Python).
+    /// Pick the largest model, image points, lens to video.json.
     static func finish(D: String, video: inout [String: Any], nKey: Int, f0: Double) throws {
         let O = "\(D)/colmap", fm = FileManager.default
         let dirs = try fm.contentsOfDirectory(atPath: "\(O)/sparse").filter { Int($0) != nil }.sorted()

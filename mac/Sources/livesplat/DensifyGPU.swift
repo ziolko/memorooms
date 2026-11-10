@@ -1,4 +1,4 @@
-// Densification on the GPU (instead of the CPU loop in Train.swift densify): gaussian flags (pruned / hot / large), thresholds, lists of clones and
+// Densification on the GPU: gaussian flags (pruned / hot / large), thresholds, lists of clones and
 // splits (scan), new rows with SplitMix64 noise computed on the GPU (the same sequence as on the CPU: value t from state s = mix(s + γ·(t+1))),
 // array compaction (kept rows -> scratch buffer -> back) and appending new ones at the end. Scratch buffers from a pool, no allocations
 // after the first time.

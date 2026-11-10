@@ -1,4 +1,4 @@
-// Build plugin: Metal kernels from Kernels/ (shared with the stage3 Python code) embedded in the executable as EmbeddedKernels.
+// Build plugin: Metal kernels from Kernels/ embedded in the executable as EmbeddedKernels.
 import Foundation
 import PackagePlugin
 

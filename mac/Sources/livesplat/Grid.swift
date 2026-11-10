@@ -1,5 +1,5 @@
-// Nearest neighbors of 3D points (instead of scipy cKDTree): bucket grid, k nearest within a radius or unbounded
-// (rings of buckets until certain). Result like cKDTree.query: distances ascending, missing neighbor = (inf, n).
+// Nearest neighbors of 3D points: bucket grid, k nearest within a radius or unbounded
+// (rings of buckets until certain). Result: distances ascending, missing neighbor = (inf, n).
 import Foundation
 
 struct Grid {

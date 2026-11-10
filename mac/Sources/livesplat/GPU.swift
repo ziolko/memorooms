@@ -16,7 +16,7 @@ final class GPU {
 
     /// Kernels from source code (function name -> pipeline).
     func load(_ src: String) throws {
-        let o = MTLCompileOptions(); o.mathMode = .fast; o.mathFloatingPointFunctions = .fast   // performance over bit-exactness (decision of 2026-11-05)
+        let o = MTLCompileOptions(); o.mathMode = .fast; o.mathFloatingPointFunctions = .fast   // performance over bit-exactness
         let lib = try dev.makeLibrary(source: src, options: o)
         for n in lib.functionNames { pipes[n] = try dev.makeComputePipelineState(function: lib.makeFunction(name: n)!) }
     }

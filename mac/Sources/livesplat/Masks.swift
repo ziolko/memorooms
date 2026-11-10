@@ -1,9 +1,9 @@
-// Step 2 (stage3/steps/s02_masks.py): keyframe selection and person masks.
+// Step 2: keyframe selection and person masks.
 // - keyframes: in each window of STEP consecutive frames the sharpest one, unless it is among the blurriest (sharpness >= quantile
 //   SHARP_Q over ±1 s) - frames blurred by rotation are dropped;
-// - person mask: Mask2Former COCO panoptic swin-tiny in CoreML (mac/convert/mask2former.py; image as in Python: 640×480 bicubic,
+// - person mask: Mask2Former COCO panoptic swin-tiny in CoreML (mac/convert/mask2former.py; input: 640×480 bicubic,
 //   384×384 bilinear, ImageNet normalization), “person” class share > 0.5 or person = top-scoring class, dilated by a DIL px ellipse;
-//   padding bands are cut out too. Mirrors are not cut out (decision 2026-10-28).
+//   padding bands are cut out too. Mirrors are not cut out.
 // Writes <D>/keyframes.json ({"key": [...]}), <D>/masks/f_<n>.png (640×480, 255 = pixel used).
 import CoreML
 import Foundation
@@ -17,7 +17,7 @@ enum Masks {
         return (max(1, Int((rate / KEY_RATE).rounded())), max(1, Int((rate * WIN_S).rounded())))
     }
     static let THR = 0.5, DIL = 19
-    /// All frames are keyframes, no selection (2026-11-10): explicitly in place.json ("allFrames": Zip-NeRF examples, photo folders) or the source
+    /// All frames are keyframes, no selection: explicitly in place.json ("allFrames": Zip-NeRF examples, photo folders) or the source
     /// is a photo folder - instead of relying on the frame rate (5 fps gives step 1 only by accident; a video made from photos at 8 fps would lose half).
     static func allFrames(_ D: String, _ video: Frames.Video) -> Bool {
         let j = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/place.json")))) as? [String: Any]
@@ -28,14 +28,14 @@ enum Masks {
 
     struct Keyframes: Codable { let key: [Int] }
 
-    /// Quantile like numpy (linear interpolation between sorted values).
+    /// Quantile (linear interpolation between sorted values).
     static func quantile(_ a: ArraySlice<Double>, _ q: Double) -> Double {
         let s = a.sorted(); let pos = q * Double(s.count - 1); let i = Int(pos.rounded(.down)), f = pos - Double(i)
         return i + 1 < s.count ? s[i] + (s[i + 1] - s[i]) * f : s[i]
     }
 
     static func select(_ sh: [Double], step: Int = STEP, win: Int = 30) -> [Int] {
-        if step <= 1 { return Array(sh.indices) }                                // rate <= KEY_RATE (photo sequence): no neighbors to choose from, all frames (2026-11-07)
+        if step <= 1 { return Array(sh.indices) }                                // rate <= KEY_RATE (photo sequence): no neighbors to choose from, all frames
         var key = [Int]()
         for k in stride(from: 0, to: sh.count, by: step) {
             var k2 = k
@@ -45,13 +45,13 @@ enum Masks {
         return key
     }
 
-    /// Ellipse structuring element like cv2.getStructuringElement(MORPH_ELLIPSE, (n, n)): half-width of row dy.
+    /// Ellipse structuring element like OpenCV getStructuringElement(MORPH_ELLIPSE, (n, n)): half-width of row dy.
     static func ellipseHalfWidths(_ n: Int) -> [Int] {
         let r = n / 2, c = n / 2; let inv = 1.0 / Double(r * r)
         return (0..<n).map { i in let dy = i - r; return Int((Double(c) * (Double(r * r - dy * dy) * inv).squareRoot()).rounded(.toNearestOrEven)) }
     }
 
-    /// Dilation of a binary mask with an ellipse (adds nothing outside the image, like cv2.dilate).
+    /// Dilation of a binary mask with an ellipse (adds nothing outside the image, like OpenCV dilate).
     static func dilate(_ m: [Bool], _ w: Int, _ h: Int, _ n: Int) -> [Bool] {
         let hw = ellipseHalfWidths(n), r = n / 2
         var hor = [Int: [Bool]]()                                               // horizontal dilation by dx (from prefix sums)
@@ -91,7 +91,7 @@ enum Masks {
         print("keyframes: \(key.count) of \(fr.count)" + (all ? " (all: example or photos)" : ""))
         try FileManager.default.createDirectory(atPath: "\(D)/masks", withIntermediateDirectories: true)
         let valid = try Image8.read("\(D)/valid.png", channels: 1)
-        var padN = [Bool](repeating: false, count: 640 * 480)                   // cv2.INTER_NEAREST: pixel (3x, 3y)
+        var padN = [Bool](repeating: false, count: 640 * 480)                   // nearest neighbor: pixel (3x, 3y)
         for y in 0..<480 { for x in 0..<640 { padN[y * 640 + x] = valid.px[(y * valid.h / 480) * valid.w + x * valid.w / 640] < 128 } }
         let model = try loadModel("Mask2FormerPerson")
         let mean = [0.485, 0.456, 0.406].map { Float($0) }, std = [0.229, 0.224, 0.225].map { Float($0) }
@@ -113,7 +113,7 @@ enum Masks {
                 let sp = share.dataPointer.assumingMemoryBound(to: Float.self), tp = top.dataPointer.assumingMemoryBound(to: Float.self)
                 var m = [Bool](repeating: false, count: 640 * 480)
                 for i in 0..<(640 * 480) {
-                    let b = tp[i] > 0.5 ? 255.0 : (Double(sp[i]) * 255).rounded(.toNearestOrEven)   // like torch: round(share·255) as a byte
+                    let b = tp[i] > 0.5 ? 255.0 : (Double(sp[i]) * 255).rounded(.toNearestOrEven)   // round(share·255) half to even, as a byte
                     m[i] = b > THR * 255
                 }
                 return m

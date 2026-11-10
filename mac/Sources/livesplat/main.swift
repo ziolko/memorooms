@@ -1,4 +1,4 @@
-// livesplat <step> <arguments>: stage3 pipeline steps, being rewritten one by one (the rest are still in stage3/steps/*.py).
+// livesplat <step> <arguments>: the window, the whole pipeline, single pipeline steps and diagnostic commands in one executable.
 import AppKit
 import Foundation
 

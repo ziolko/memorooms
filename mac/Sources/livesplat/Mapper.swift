@@ -1,4 +1,4 @@
-// Start of the mapper (2026-11-06, replacing colmap geometric_verifier, view_graph_calibrator and the first part of global_mapper): from features
+// Start of the mapper (counterpart of COLMAP's geometric_verifier, view_graph_calibrator and the first part of global_mapper): from features
 // and matches to a model with rotations and tracks; continued in GP.swift, BA.swift, Tri.swift.
 // 1. Geometric verification of every pair (Geom.swift) without a known focal length: F and H, configuration, inliers; saved to the database.
 // 2. Focal length calibration from the view graph (Fetzer; like view_graph_calibrator): residuals from each pair's F, Cauchy loss 0.01,

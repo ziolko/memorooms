@@ -1,5 +1,5 @@
 """
-Depth Anything 3 LARGE 1.1 (local HF cache, no network) -> CoreML for Swift step 7. Network for a group of 5 views 378×504 with known
+Depth Anything 3 LARGE 1.1 (local HF cache, no network) -> CoreML for pipeline step 7 (depth). Network for a group of 5 views 378×504 with known
 poses (with poses the model does not pick a reference view - static graph). Input as in api.inference after _preprocess_inputs,
 _prepare_model_inputs and _normalize_extrinsics; output: depth (1, 5, 378, 504) and predicted poses (1, 5, 3, 4) - for the Umeyama scale.
     HF_HUB_OFFLINE=1 KMP_DUPLICATE_LIB_OK=TRUE .venv-da3/bin/python mac/convert/da3.py mac/models/DA3.mlpackage

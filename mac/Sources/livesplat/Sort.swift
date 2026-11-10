@@ -1,4 +1,4 @@
-// Gaussian-to-tile assignment and sorting on the GPU (instead of bin_tiles with torch.sort): key = (tile << 32) | bits of the distance
+// Gaussian-to-tile assignment and sorting on the GPU: key = (tile << 32) | bits of the distance
 // from the camera (positive float as int: same ordering), radix sort (LSD radix, 8 bits per pass, stable): in each block of
 // 1024 keys one SIMD group walks the keys in order (rank within the SIMD group from a ballot over the digit bits), block histograms,
 // digit offsets (digit, block) ordered by digit, then by block. Result: gaussian indices in order, starts and counts per tile.

@@ -1,4 +1,4 @@
-// Inter-process communication (2026-11-10): only through dedicated files, never through logs or stdout (those are for humans only
+// Inter-process communication: only through dedicated files, never through logs or stdout (those are for humans only
 // and may contain anything):
 // - step process -> run: <D>/.steps/<step>.json - a separate file per step (path in LIVESPLAT_STEP_FILE, set by Pipeline): step
 //   progress and error message (Progress); kept after the run (last state of the step);
@@ -54,8 +54,8 @@ enum Paths {
         if let pw = getpwuid(getuid()), let d = String(validatingCString: pw.pointee.pw_dir) { return URL(fileURLWithPath: d) }
         return FileManager.default.homeDirectoryForCurrentUser
     }()
-    /// A path saved in place.json / video.json, but the place folder has moved (2026-11-10: the sandbox moves Application Support
-    /// into the app container): the same path relative to the place folder D.
+    /// A path saved in place.json / video.json, but the place folder has moved (e.g. Application Support moved into the sandbox
+    /// container): the same path relative to the place folder D.
     static func relocate(_ p: String, D: String) -> String {
         if FileManager.default.fileExists(atPath: p) { return p }
         let key = "/" + (D as NSString).lastPathComponent + "/"

@@ -1,7 +1,7 @@
 // Receiving recordings from the iPhone (ios/LiveSplatCapture) directly between devices: Network.framework with includePeerToPeer (AWDL, the same
 // link as AirDrop; also over a shared Wi-Fi network) and Bonjour “_memorooms._tcp” (this Mac advertises itself under its own name). Protocol v1 over TCP:
 // message = 4 BE bytes of header length, JSON header {v, session, name, size}, size bytes of content; reply = 4 BE bytes + JSON
-// {ok, photos, state, stage, lines} - the same shape as the Python server status (viewer/serve.py), so the iPhone app doesn't distinguish
+// {ok, photos, state, stage, lines} - a common status shape for all receivers, so the iPhone app doesn't distinguish
 // the target. Special names: "status" (state query, size 0) and "done" (end of session). Files land in Places/<session>/capture/; after “done”
 // place.json is created with the video (video.mov, back.mov or the first .mov/.mp4). No automatic processing start: the user
 // starts the place in the window (rule: nothing starts on its own). In the window, listening is toggled by the “+” tile; always off after launch.
@@ -19,7 +19,7 @@ import Network
     @Published var incoming: Incoming? = nil                                  // ongoing receive or nil
     @Published var denied = false                                             // no local network permission (System Settings)
     static let deniedText = "Your iPhone can't find this Mac because Memorooms doesn't have local network access. Turn on Memorooms in System Settings › Privacy & Security › Local Network."
-    /// System Settings › Privacy & Security. The “Local Network” list can't be opened directly (2026-11-10, macOS 26: anchors
+    /// System Settings › Privacy & Security. The “Local Network” list can't be opened directly (macOS 26: anchors
     /// Privacy_LocalNetwork, LocalNetwork, privacy-localnetwork - tested, they open the general pane), so the message says where to go next.
     static func openSettings() {
         if let u = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension") { NSWorkspace.shared.open(u) }
@@ -28,7 +28,7 @@ import Network
     nonisolated static func policyDenied(_ e: NWError) -> Bool { if case .dns(let c) = e, c == -65570 { return true }; return false }
     var onSession: ((URL, Bool) -> Void)? = nil                               // after “done”: place folder, whether it contains a video
     private var listener: NWListener? = nil
-    /// Local network permission check (2026-11-10): on macOS, when denied, the listener may still be “ready” while the Bonjour advertisement silently
+    /// Local network permission check: on macOS, when denied, the listener may still be “ready” while the Bonjour advertisement silently
     /// fails - browsing for our own service when denied waits with kDNSServiceErr_PolicyDenied (and returns to “ready” once allowed).
     private var check: NWBrowser? = nil
     private var activeObserver: NSObjectProtocol? = nil

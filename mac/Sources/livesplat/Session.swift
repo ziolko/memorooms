@@ -1,14 +1,14 @@
-// Step 5 (stage3/steps/s05_session.py): training session from the COLMAP model.
+// Step 5: training session from the COLMAP model.
 // - world: y axis up, meters, origin = first image. Vertical: iPhone recording - IMU gravity (motion.json) carried into the world
-//   via camera poses, averaged over images (imuUp; 2026-11-09: the vertical guessed below was off by 7-55° in close-ups with the camera tilted down);
+//   via camera poses, averaged over images (imuUp; the vertical guessed below can be off by tens of degrees in close-ups with the camera tilted down);
 //   without IMU - mean image “up” direction (up_cam) over images, refined by the normal of the largest plane of points deviating from
 //   it by < PLANE_DEG (floor or ceiling; RANSAC); scale from step 4;
 // - session frame img_<n> = COLMAP image (time order), c2w in OpenCV axes;
 // - tex/ 640×480 (depth, init), frames/ = links to 1920×1440 frames (training), masks/ 640×480 (255 = pixel used),
 //   points.json: the image's COLMAP points in tex pixels with depth in meters (closer than 10 cm = bad point);
-// - K in tex pixels with the pixel-center convention (cx - 1) · 640 / 1920 (like stage2 sessions).
+// - K in tex pixels with the pixel-center convention (cx - 1) · 640 / 1920.
 // Writes <D>/session/{index.json, tex/, frames/, masks/, points.json, world.json (COLMAP -> session world, for step 6)}.
-// Plane RANSAC with the SplitMix64 generator like in Python (same sample sequence, points in identifier order).
+// Plane RANSAC with the SplitMix64 generator (deterministic sample sequence, points in identifier order).
 import Foundation
 
 enum Session {
@@ -100,7 +100,7 @@ enum Session {
         print(String(format: "vertical from phone orientation (agreement %.2f); horizontal plane: %d points, correction %.1f°; scale %.4f m/COLMAP unit",
                      spread, ninl, acos(max(-1, min(1, dot(up, up0)))) * 180 / .pi, s))
         for d in ["tex", "frames", "masks"] { try fm.createDirectory(atPath: "\(O)/\(d)", withIntermediateDirectories: true) }
-        let cam = m.cameras.values.first!, cp = cam.params                       // model without distortion (old sessions): identity undistortion
+        let cam = m.cameras.values.first!, cp = cam.params                       // model without distortion: identity undistortion
         let dist = cam.dist ?? [cp[0], cp[0], cp[1], cp[2], 0, 0, 0, 0]
         let donePath = "\(D)/video/.undistorted"                                // frames already undistorted (by file name)
         if !fm.fileExists(atPath: donePath) { fm.createFile(atPath: donePath, contents: nil) }

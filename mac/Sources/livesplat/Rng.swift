@@ -1,4 +1,4 @@
-// Random generator shared with stage3 (stage3/lib/rng.py): SplitMix64, the same sample sequences in Python and in Swift.
+// Random generator: SplitMix64, deterministic sample sequences from a seed.
 import Foundation
 
 struct SplitMix {
@@ -18,7 +18,7 @@ struct SplitMix {
         return out
     }
 
-    /// n numbers from the normal distribution (Box-Muller from pairs, cos only) like stage3/lib/rng.py normals.
+    /// n numbers from the normal distribution (Box-Muller from pairs, cos only).
     mutating func normals(_ n: Int) -> [Float] {
         (0..<n).map { _ in
             let u1 = (Double(next() >> 11) + 1) / 9007199254740992.0, u2 = Double(next() >> 11) / 9007199254740992.0

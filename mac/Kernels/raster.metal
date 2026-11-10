@@ -119,7 +119,7 @@ kernel void bwd4(constant float* m2 [[buffer(0)]], constant float* con [[buffer(
         }
       }
     }
-    float amx = simd_sum(fabs(dmx)), amy = simd_sum(fabs(dmy));       // 2026-11-04 AbsGS: Σ|pixel contribution| (without cancellation) for densification
+    float amx = simd_sum(fabs(dmx)), amy = simd_sum(fabs(dmy));       // AbsGS: Σ|pixel contribution| (without cancellation) for densification
     dmx = simd_sum(dmx); dmy = simd_sum(dmy); dca = simd_sum(dca); dcb = simd_sum(dcb); dcc = simd_sum(dcc); dO = simd_sum(dO);
     for (int j = 0; j < 9; j++) dq[j] = simd_sum(dq[j]);
     dsm = simd_sum(dsm);

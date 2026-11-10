@@ -14,9 +14,9 @@ import UserNotifications
 enum Brand {
     static let name = "Memorooms"
     static let tagline = "Keep the places you've lived in. Walk through them again, years from now."
-    /// Places: ~/Library/Application Support/Memorooms/Places/<name> (old runs from ~/LiveSplat are visible too).
-    /// 2026-11-08: the app was called “Lived In” - the old directory is moved on first use, with a symlink left at the old location
-    /// (places' place.json and video.json hold full paths to the videos).
+    /// Places: ~/Library/Application Support/Memorooms/Places/<name> (places in ~/LiveSplat are visible too).
+    /// Compatibility with data written by earlier versions: an Application Support/Lived In directory is moved on first use, with a symlink
+    /// left at the old location (places' place.json and video.json hold full paths to the videos).
     static let places: URL = {
         let fm = FileManager.default, base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let old = base.appendingPathComponent("Lived In"), new = base.appendingPathComponent(name)
@@ -60,7 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
 
-    /// Quitting during processing (2026-11-10): a prompt; “Quit” stops the run cleanly (like Pause - finished steps are kept,
+    /// Quitting during processing: a prompt; “Quit” stops the run cleanly (like Pause - finished steps are kept,
     /// “Continue” after relaunch finishes the rest) and only then quits the app (after 10 s at most).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
@@ -107,7 +107,7 @@ struct Place: Identifiable, Equatable {
     var supported = true                                                      // library file with Memorooms metadata (splats from other programs: no)
     var credit: String? = nil                                                 // memorooms.credit from the header (sample, also a copy from someone else)
     var done: Bool { file != nil || Result.find(dir.path) != nil }
-    /// Splat: the library file; old places not yet moved - splat/<name>.ply in the folder (Result).
+    /// Splat: the library file; places from older versions not yet moved - splat/<name>.ply in the folder (Result).
     var splat: String { file?.path ?? Result.find(dir.path) ?? Result.path(dir.path) }
     var thumb: URL { dir.appendingPathComponent("thumb.jpg") }
     /// The Zip-NeRF sample the memory was made from (place.json "sample"), otherwise nil.
@@ -198,7 +198,7 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
     }
 
     /// List: library files (ours - with the working folder by id in the header; foreign - state in Imported/), then working folders without a file
-    /// in the library (in progress, unfinished, old not yet moved). A folder with finished training but no result = file deleted by the
+    /// in the library (in progress, unfinished, from older versions not yet moved). A folder with finished training but no result = file deleted by the
     /// user - skipped.
     func reload() {
         let fm = FileManager.default
@@ -250,7 +250,7 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
     }
 
     /// New place from a video: folder, thumbnail, description; processing starts. The video (or photo folder) is copied to <place>/capture
-    /// (2026-11-10, sandbox: access to the chosen file expires when the app quits, and pipeline steps are separate processes; on the same
+    /// (sandbox: access to the chosen file expires when the app quits, and pipeline steps are separate processes; on the same
     /// APFS volume the copy is a clone - takes no space). It stays, like iPhone recordings (for reprocessing).
     func start(_ video: URL) {
         if busy("start this one") { return }
@@ -393,10 +393,10 @@ enum Thumbs {
     struct Step: Identifiable { let id: String; var weight: Double; var state = State.pending; var frac = 0.0 }
     /// User-visible stage: name, description, symbol, pipeline steps.
     struct Stage { let title: String; let detail: String; let symbol: String; let steps: [String] }
-    // weights = typical step time (s, IMG_0912; colmap without the COLMAP program since 2026-11-06: GPU SIFT + our mapper) - for overall progress and time remaining
+    // weights = typical step time (s; colmap: GPU SIFT + our mapper) - for overall progress and time remaining
     static let plan: [(String, Double)] = [("sample", 60), ("models", 120), ("frames", 10), ("masks", 75), ("colmap", 250), ("scale", 3), ("session", 15), ("depth", 300), ("split", 9),
                                           ("depth_cons", 20), ("init", 105), ("train", 790)]
-    // scaling weights to the recording (2026-11-09, from runs IMG_0912/0935, ios-1806, ios-1143): steps other than training ~ video duration (plan weights for
+    // scaling weights to the recording (measured): steps other than training ~ video duration (plan weights for
     // REF_SECONDS s of video), training ~ number of steps (Trainer.steps from the frame count; ~KEYS_PER_SECOND keyframes per second of video)
     static let REF_SECONDS = 140.0, KEYS_PER_SECOND = 9.0, TRAIN_STEP_SECONDS = 0.07
     /// Typical step times for a recording (s): seconds - video duration, frames - training frames (nil: from the video duration).
@@ -634,7 +634,7 @@ struct RootView: View {
     return p.runModal() == .OK ? p.url : nil
 }
 
-/// Main screen (2026-11-08, redesigned): window title bar (“How to Record”),
+/// Main screen: window title bar (“How to Record”),
 /// full-width grid of places (Zip-NeRF samples at the end, SampleCard); a video can be dropped anywhere on the window.
 struct HomeView: View {
     @EnvironmentObject var app: AppModel
@@ -662,17 +662,17 @@ struct HomeView: View {
         .alert(app.notice ?? "", isPresented: Binding(get: { app.notice != nil }, set: { if !$0 { app.notice = nil } })) { Button("OK") {} }
     }
 
-    /// “How to Record” in the “Memories” header row (2026-11-09; previously in the window title bar).
+    /// “How to Record” in the “Memories” header row.
     static func tipsButton(_ show: Binding<Bool>) -> some View {
         Button { show.wrappedValue.toggle() } label: { Label("How to Record", systemImage: "questionmark.circle").labelStyle(.titleAndIcon) }
             .popover(isPresented: show, arrowEdge: .bottom) { TipsView().padding(20).frame(width: 560) }
     }
 
-    /// Always a grid of tiles (2026-11-10: no separate welcome screen; Zip-NeRF samples at the end).
+    /// Always a grid of tiles (no separate welcome screen; Zip-NeRF samples at the end).
     var content: some View { PlacesGrid().padding(.horizontal, 32).padding(.vertical, 28) }
 }
 
-/// Downloadable Zip-NeRF sample (2026-11-10): thumbnail with a “Sample” badge; clicking opens a dialog saying where the video comes from (not our recording),
+/// Downloadable Zip-NeRF sample: thumbnail with a “Sample” badge; clicking opens a dialog saying where the video comes from (not our recording),
 /// with its size and time, then the download and regular processing (AppModel.startSample).
 struct SampleCard: View {
     @EnvironmentObject var app: AppModel
@@ -1153,7 +1153,7 @@ struct RunReport {
             else { problem = "\(name) failed." }
             if let m = st.message { problem! += " Message: " + m }
         }
-        // log: live (this run), otherwise the tail of output.log (old runs: run.log)
+        // log: live (this run), otherwise the tail of output.log (runs from older versions: run.log)
         if running || (job.isFor(place) && !job.log.isEmpty) { lines = job.log }
         else {
             if !FileManager.default.fileExists(atPath: d + "/output.log") { logFile = "run.log" }
@@ -1197,7 +1197,7 @@ enum FrameLook {
     static let ctx = CIContext()
     static func load(_ path: String, _ dir: URL) -> NSImage? {
         guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), var im = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
-        // view.json (since 2026-11-08, written at the start of the frames step), for older places video.json (created only at the end of the step)
+        // view.json (written at the start of the frames step), for places from older versions video.json (created only at the end of the step)
         let v = ["view.json", "video.json"].lazy.compactMap { (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent($0)))) as? [String: Any] }.first
         if let rows = v?["valid_rows"] as? [Int], rows.count == 2, rows[1] > rows[0], let c = im.cropping(to: CGRect(x: 0, y: rows[0], width: im.width, height: rows[1] - rows[0])) { im = c }
         let up = v?["up_cam"] as? [Double] ?? [0, -1, 0]

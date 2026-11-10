@@ -1,17 +1,17 @@
-// Step 10 (stage3/steps/s10_init.py): seed splat (“single surface” + hole reseeding) from the consistent da3c depth, good frames only.
+// Init step: seed splat (“single surface” + hole reseeding) from the consistent da3c depth, good frames only.
 // Absolute distances in PX = median depth / fx (a pixel at the median depth) - independent of the scene scale.
 // 1. Prior: a pixel is confident when its 3D point is confirmed by >= 2 of frames ±6, ±12 (neighbor depth within 3 % + 1 PX) -> depth/prior/<n>.bin,
 //    depth/prior_conf/<n>.png (alpha = share of confirming frames) - the target of the training XYZ anchor.
 // 2. Points: every STEP-th confident pixel, VOX cubes (2 PX) = mean of hits (weight = hit count); “from points” when >= half of the hits are near a COLMAP point.
 // 3. Single surface: cube normal from neighbors (PCA), point shifted along it by the weighted median of neighbor offsets within a cylinder
-//    (radius SURF_R, ±SURF_A), VOX cubes again; SURF_IT times (batches of 400k points in sequence, as in Python).
-// 5. Color: nearest frame, then a robust mean over all frames that see the point (2 passes, the second without observations > 12 %
-//    brightness from the mean). 6. Spherical gaussians, sigma = 0.7·mean distance to 4 neighbors (0.2-3 VOX), opacity INIT_OP.
-// 7. Reseeding (SEED_IT passes, excluding edge-ramp pixels - ramps): pixels with opacity < 0.5 in views from the recording (frame depth, point
+//    (radius SURF_R, ±SURF_A), VOX cubes again; SURF_IT times (batches of 400k points in sequence).
+// 4. Color: nearest frame, then a robust mean over all frames that see the point (2 passes, the second without observations > 12 %
+//    brightness from the mean). 5. Spherical gaussians, sigma = 0.7·mean distance to 4 neighbors (0.2-3 VOX), opacity INIT_OP.
+// 6. Reseeding (SEED_IT passes, excluding edge-ramp pixels - ramps): pixels with opacity < 0.5 in views from the recording (frame depth, point
 //    confirmed by another frame - confirm)
 //    and in virtual views (every VSTEP-th camera rotated by 90/180/270° and ±PITCH°): the first ray point confirmed by the depth of
-//    >= CONF of the NCAND nearest frames. 8. Carving after reseeding (carveAll) -> splat/init.ply (training deletes it before saving the result).
-// Projection math on the GPU (Metal), neighbors via a bucket grid (Grid.swift instead of cKDTree).
+//    >= CONF of the NCAND nearest frames. 7. Carving after reseeding (carveAll) -> splat/init.ply (training deletes it before saving the result).
+// Projection math on the GPU (Metal), neighbors via a bucket grid (Grid.swift).
 import Foundation
 import ImageIO
 import Metal
@@ -21,10 +21,10 @@ enum Init {
     static let STEP = 4, NEAR_FRAC = 0.5, SURF_KS = 48, SURF_IT = 2, INIT_OP: Float = 0.9
     /// Cube size (m) and the density thresholds tied to it (single-surface radii 1.5 / 4 cubes, gaussian size 0.2-3 cubes,
     /// reseeding occupancy grid): VOX_PX texture pixels at the median depth (median z / fx - scale independent); if the cube count comes out
-    /// > INIT_MAX, cube × √(excess), once. 2026-11-05 (ultrawide 8 vs 6c, 1 cm cube): half the gaussians, 2× shorter training, -0.1 dB.
+    /// > INIT_MAX, cube × √(excess), once. A 2-pixel cube instead of a fixed 1 cm one: roughly half the gaussians and 2× shorter training for -0.1 dB.
     static let VOX_PX = 2.0, INIT_MAX = 4_000_000.0
     /// DMED: median depth of good frames; PX = DMED / fx - pixel size at the median depth: the unit of all absolute distances
-    /// (tolerances, jump thresholds, near limit), so that nothing depends on the scene scale (guessed; on 2026-11-05 it was off by 1.9×).
+    /// (tolerances, jump thresholds, near limit), so that nothing depends on the scene scale (which is only estimated and can be off by ~2×).
     static var VOX = 0.01, DMED = 2.5, PX = 0.01
     static var SURF_R: Double { 1.5 * VOX }
     static var SURF_A: Double { 4 * VOX }
@@ -182,10 +182,10 @@ enum Init {
         return (Z0, SRC0, Z)
     }
 
-    /// VOX cubes: weighted mean of position and color, sum of weights, weighted vote; cubes in ascending key order (like np.unique).
+    /// VOX cubes: weighted mean of position and color, sum of weights, weighted vote; cubes in ascending key order.
     static func voxelMean(_ P: [Float], _ C: [Float], _ NV: [Double], _ Wt: [Double]) -> ([Float], [Float], [Double], [Double]) {
         let n = NV.count
-        let vx = Float(VOX); func vk(_ x: Float) -> Int64 { Int64(floor(x / vx)) }    // like numpy: float32 / 0.01 in float32
+        let vx = Float(VOX); func vk(_ x: Float) -> Int64 { Int64(floor(x / vx)) }    // division in float32
         var keys = [(Int64, Int64, Int64)](); keys.reserveCapacity(n)
         for i in 0..<n { keys.append((vk(P[3 * i]), vk(P[3 * i + 1]), vk(P[3 * i + 2]))) }
         let ord = (0..<n).sorted { let a = keys[$0], b = keys[$1]; return a.0 != b.0 ? a.0 < b.0 : a.1 != b.1 ? a.1 < b.1 : a.2 < b.2 }
@@ -247,7 +247,7 @@ enum Init {
                     var Cm: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
                     for (q, x) in zip(Q, wn) { let e = sub(q, cen); for r in 0..<3 { for s in 0..<3 { Cm[r][s] += x * e[r] * e[s] } } }
                     var nrm = eigSym(Cm).vecs[0]
-                    var im = 0; for d in 1..<3 where abs(nrm[d]) > abs(nrm[im]) { im = d }           // unambiguous sign (as in Python)
+                    var im = 0; for d in 1..<3 where abs(nrm[d]) > abs(nrm[im]) { im = d }           // unambiguous sign
                     if nrm[im] < 0 { nrm = scale(nrm, -1) }
                     var al = [(Double, Double)]()
                     for (jx, q) in Q.enumerated() {
@@ -267,13 +267,12 @@ enum Init {
             let am = mv.map { abs($0) }.sorted()
             print(String(format: "single surface %d: shift along normal median %.1f mm, p90 %.1f mm; cubes %d -> %d", it + 1, median(am) * 1000, am[Int(0.9 * Double(am.count - 1))] * 1000, n0, WV.count))
         }
-        // (4. carving before reseeding removed 2026-11-06: carving after reseeding also checks surface points; ultrawide 8u without it
-        //  - 249 vs 237 floating points in front of the image, same splat size)
+        // no carving before reseeding: carving after reseeding (7.) also checks surface points
         let gpu = GPU.shared; try gpu.load(src)
         let n = WV.count, P2 = Pv
         let Kb = gpu.buf([Float(F.fx), Float(F.fy), Float(F.cx), Float(F.cy)])
         func Mi(_ k: Int) -> MTLBuffer { gpu.buf(Array(F.inv(k).prefix(12)).map { Float($0) }) }
-        // 5. colors (GPU)
+        // 4. colors (GPU)
         let bP2 = gpu.buf(P2), best = gpu.buf([Float](repeating: 1e9, count: n)), col = gpu.buf([Float](repeating: 0.5, count: 3 * n))
         let sm = gpu.zeros(12 * n), cnt = gpu.zeros(4 * n)
         var fb = [Int: (MTLBuffer, MTLBuffer, MTLBuffer)]()
@@ -286,7 +285,7 @@ enum Init {
             for i in 0..<n where c[i] > 0 { for d in 0..<3 { cp[3 * i + d] = s[3 * i + d] / c[i] } }
         }
         let C3 = col.floats(3 * n)
-        // 6. gaussians
+        // 5. gaussians
         let grid = Grid(P2, cell: VOX); var sig = [Float](repeating: 0, count: n); let sigP = sig.withUnsafeMutableBufferPointer { $0 }
         DispatchQueue.concurrentPerform(iterations: n) { i in
             let (d, _) = grid.query((Double(P2[3 * i]), Double(P2[3 * i + 1]), Double(P2[3 * i + 2])), k: 5)
@@ -322,11 +321,11 @@ enum Init {
         print(String(format: "DONE: seed splat of %d points -> %@/splat/init.ply; %.0f s", model.n, D, Date().timeIntervalSince(t0)))
     }
 
-    /// 8. Carving after reseeding (2026-11-05): every CARVE_STEP-th good frame votes (da3c depth): “against” when the point lies in front of the seen
+    /// 7. Carving after reseeding: every CARVE_STEP-th good frame votes (da3c depth): “against” when the point lies in front of the seen
     /// surface (z < 0.95·z_pixel - 2 PX), “for” when it agrees with it (±5 % + 2 PX). Frame weight = DMED / point distance. Votes
-    /// gathered in 24 direction bins (kernel carve) - frames from one spot make similar mistakes (the chain behind the lamp, ultrawide 8e);
+    /// gathered in 24 direction bins (kernel carve) - frames from one spot make similar mistakes (e.g. a lamp chain against the wall behind it);
     /// a bin votes with the strength of its nearest frame, proportionally to the margin: strength × (against - for) / (against + for). A point is removed
-    /// when the balance >= CARVE_MIN (0.5: one unanimous direction from <= 2× the median depth suffices - dining room filmed from one side).
+    /// when the balance >= CARVE_MIN (0.5: one unanimous direction from <= 2× the median depth suffices - for areas filmed from one side only).
     static let CARVE_STEP = 3, CARVE_MIN: Float = 0.5
     /// Vote balance per point: sum over bins of strength × (against - for) / (against + for) (sums of frame weights).
     static func balance(_ viol: MTLBuffer, _ sup: MTLBuffer, _ mxw: MTLBuffer, _ n: Int) -> [Float] {
@@ -352,12 +351,12 @@ enum Init {
 
     /// Depth jump in a JUMP_R×JUMP_R window (max - min > 10 %·max + 5 PX): DA3 blurs a jump over a dozen or so pixels (a ramp), a 3×3 window does not see it.
     /// Reseeding from the recording: every point must be confirmed by another good frame - at an angle >= CONFIRM_DEG from the source, with no depth jump at its
-    /// pixel, with matching depth (ultrawide 8l/8m: points from distant frames and from the frame corner, where DA3 smears the chandelier, floated in front of the image).
+    /// pixel, with matching depth (otherwise points from distant frames and from frame corners, where DA3 smears thin objects, float in front of surfaces).
     static let JUMP_R = 15, CONFIRM_DEG = 15.0
     /// Edge ramp: in one of 4 directions (horizontal, vertical, diagonals) the pixel lies clearly (RAMP_T of depth) farther than the pixel RAMP_R px away
     /// on one side and closer than on the other - the intermediate depth of a blurred DA3 jump (chains). A thin object (a cable) is closer than
-    /// both sides - it is not a ramp. Skipped in reseeding from the recording and virtual reseeding (ultrawide 8y, 2026-11-06: 249 -> 35 floating points in front of the
-    /// image). Also catches slanted surfaces (approx. 18 % of pixels) - those are filled by reseeding from other frames.
+    /// both sides - it is not a ramp. Skipped in reseeding from the recording and virtual reseeding (prevents floating points in front of
+    /// surfaces). Also catches slanted surfaces (approx. 18 % of pixels) - those are filled by reseeding from other frames.
     static let RAMP_R = 9, RAMP_T: Float = 0.05
     static func ramps(_ z: [Float], _ W: Int, _ H: Int) -> [Bool] {
         var o = [Bool](repeating: false, count: W * H); let r = RAMP_R

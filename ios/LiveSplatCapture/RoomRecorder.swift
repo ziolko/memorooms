@@ -25,12 +25,11 @@ struct RecordingInfo: Codable {
 /// The app's only mode: a video of the room with the 0.5× camera (if missing, 1× with a warning) with locked exposure, white balance
 /// and focus, plus LiDAR depth (when the phone has it and allows combining it with 0.5×), then sent to Memorooms on the Mac (Peer.swift):
 /// recording.json, depth.bin, video.mov, done. No ARKit (ARKit only uses the 1× camera); vertical from CoreMotion gravity -> rotation in the file.
-/// Phone without 0.5×: 1× camera (same AVFoundation path). ARKit removed 2026-11-08 (scale: LiDAR or IMU in Memorooms).
+/// Phone without 0.5×: 1× camera (same AVFoundation path). Scale comes from LiDAR or the IMU (resolved in Memorooms).
 /// motion.json: always, 100 Hz IMU in the host clock (same as the frames): t, user acceleration [g], gravity [g], rotation rate [rad/s]
 /// in the phone's frame (CoreMotion: x to the right, y up the screen, z toward the viewer).
 /// depth.bin: "LIDR", version UInt32 = 1, then frames: t Float64, w, h Int32, intrinsics 3×3 Float32 (column-major), intrinsics
 /// reference dimensions 2×Float32, depth w×h Float16 [m] row-major.
-/// Former modes (photos, cube, two cameras, top-up capture, Python server, ARKit) are in ios/legacy-2026-11-08.tar.gz.
 final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate,
                           @unchecked Sendable {
     enum Phase: Equatable { case idle, preparing, recording, waitingForMac, sending, sent, failed }
@@ -242,8 +241,8 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
         if let old = session {
             // the outputs (videoOut, depthOut) are shared across recordings: while attached to the old session they can't be added to a new one
-            // (canAddOutput false) - second recording had no frames, the timer stuck at 0:00 (2026-11-09). The old session is fully torn down - on the
-            // session queue, after any earlier startRunning/stopRunning (2026-11-10: previously on the main thread concurrently with them; TestFlight crash)
+            // (canAddOutput false, so the new recording gets no frames). The old session is fully torn down - on the session queue, after any
+            // pending startRunning/stopRunning (tearing down concurrently with them crashes)
             sessionQ.sync {
                 if old.isRunning { old.stopRunning() }
                 old.beginConfiguration()
@@ -276,7 +275,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         // no video HDR (tone mapping varying over time and across the frame = blotches on walls) and a fixed sRGB color space
         if cam.activeFormat.isVideoHDRSupported { cam.automaticallyAdjustsVideoHDREnabled = false; cam.isVideoHDREnabled = false }
         if cam.activeFormat.supportedColorSpaces.contains(.sRGB) { cam.activeColorSpace = .sRGB }
-        if cam.isLowLightBoostSupported { cam.automaticallyEnablesLowLightBoostWhenAvailable = false }   // without the check: exception on the 16e (2026-11-08)
+        if cam.isLowLightBoostSupported { cam.automaticallyEnablesLowLightBoostWhenAvailable = false }   // check first: some devices (e.g. iPhone 16e) throw otherwise
         if cam.isGeometricDistortionCorrectionSupported { cam.isGeometricDistortionCorrectionEnabled = true }   // 0.5×: image close to the pinhole model
         cam.unlockForConfiguration()
         let dims = CMVideoFormatDescriptionGetDimensions(cam.activeFormat.formatDescription); width = Int(dims.width); height = Int(dims.height)
@@ -292,7 +291,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let vc = AVCaptureConnection(inputPorts: [vp], output: videoOut)
         guard s.canAddConnection(vc) else { throw NSError(domain: "Memorooms", code: 5, userInfo: [NSLocalizedDescriptionKey: "video connection refused"]) }
         s.addConnection(vc)
-        // only after adding to the session: before that the connection reports it as unsupported and intrinsics never arrived (until 2026-11-10)
+        // only after adding to the session: before that the connection reports it as unsupported and intrinsics never arrive
         if vc.isVideoStabilizationSupported { vc.preferredVideoStabilizationMode = .off }    // stabilization shifts the frame: wrong intrinsics
         if vc.isCameraIntrinsicMatrixDeliverySupported { vc.isCameraIntrinsicMatrixDeliveryEnabled = true }
         intrinsicsNote = vc.isCameraIntrinsicMatrixDeliveryEnabled ? "enabled" : "unsupported by the connection"

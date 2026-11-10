@@ -1,4 +1,4 @@
-// Retriangulation (2026-11-06, replacing the “iterative retriangulation and refinement” stage in colmap global_mapper) - a faithful port of
+// Retriangulation (the “iterative retriangulation and refinement” stage of COLMAP's global_mapper) - a faithful port of
 // GlobalMapper::IterativeRetriangulateAndRefine: all points removed, IncrementalTriangulator::TriangulateImage for every
 // image (match graph from the database's two_view_geometries, LO-RANSAC over observation pairs - combination sampling, deterministic),
 // IncrementalMapper::IterativeGlobalRefinement (track completion and merging, retriangulation of weak pairs, up to 5 BA rounds with a fixed

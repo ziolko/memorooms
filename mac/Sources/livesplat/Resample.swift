@@ -1,6 +1,6 @@
 // Resizing like Pillow (Image.resize): separable convolution filter, filter support × scale when downscaling, weights normalized
 // and rounded to fixed point (22 bits), horizontal first, then vertical, 8-bit result after each pass.
-// Needed so that the network input (step 2) matches Python (PIL: resize 640×480 bicubic, HF processor: 384×384 bilinear).
+// Used for the network input (step 2), to match the model's reference preprocessing (PIL: resize 640×480 bicubic, HF processor: 384×384 bilinear).
 import Foundation
 
 enum Resample {

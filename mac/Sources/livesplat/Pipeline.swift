@@ -1,10 +1,10 @@
-// The whole pipeline (stage3/run.sh) in one program: steps in order, each as a separate child process (the same executable with the
+// The whole pipeline in one program: steps in order, each as a separate child process (the same executable with the
 // step name - after a step all its memory, including CoreML models, goes back to the system), a <D>/.done_<step> marker after a successful
 // step (a rerun skips finished ones), log <D>/run.log (for humans). State for the window: <D>/status.json (RunStatus, Progress.swift).
 import Foundation
 
 enum Pipeline {
-    /// One processing run at a time (2026-11-10): a flock lock on a file next to the places folder - shared by all copies of the app (development,
+    /// One processing run at a time: a flock lock on a file next to the places folder - shared by all copies of the app (development,
     /// TestFlight: the same container) and windows; released by the system when the run process ends (also when interrupted).
     static var lockPath: String { Brand.places.deletingLastPathComponent().appendingPathComponent("pipeline.lock").path }
     /// Whether any processing is in progress (lock taken).
@@ -101,7 +101,7 @@ enum Pipeline {
             }
         }
         log("== livesplat \(src) -> \(D)")
-        // places from before 2026-11-09 (initial splat in session/init, no longer read): redo init if training has not finished yet
+        // places written by earlier versions (initial splat in session/init, which is not read): redo init if training has not finished yet
         let fm = FileManager.default
         if fm.fileExists(atPath: "\(D)/.done_init"), !fm.fileExists(atPath: "\(D)/.done_train"), !fm.fileExists(atPath: "\(D)/splat/init.ply") {
             try? fm.removeItem(atPath: "\(D)/.done_init")
@@ -129,7 +129,7 @@ enum Pipeline {
     }
 }
 
-/// Place cleanup (2026-11-09): intermediate data is deleted once all steps that read it are finished (the <D>/.done_<step> marker
+/// Place cleanup: intermediate data is deleted once all steps that read it are finished (the <D>/.done_<step> marker
 /// of the last of them) - an interrupted run always has the data it needs to finish. After training these remain: splat/splat.ply, session/index.json
 /// (poses: start and walk), video.json, place.json, thumbnail, logs, capture/ (the iPhone recording). LIVESPLAT_KEEP=1: no cleanup
 /// (for rerunning individual steps while working on the pipeline).
@@ -172,7 +172,7 @@ enum Cleanup {
     }
 }
 
-/// Result file (2026-11-09): <D>/splat/<place name>.ply - name as in the window (title from place.json, otherwise the folder name), "/" and ":" -> "-".
+/// Result file: <D>/splat/<place name>.ply - name as in the window (title from place.json, otherwise the folder name), "/" and ":" -> "-".
 enum Result {
     static func name(_ D: String) -> String {
         let t = ((try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/place.json")))) as? [String: Any])?["title"] as? String

@@ -1,6 +1,6 @@
 """
-Mask2Former COCO panoptic swin-tiny (local HF cache, no network) -> CoreML for Swift step 2. The model together with post-processing as in
-stage3/steps/s02_masks.py: input 384×384 after normalization, output (480, 640): share of the “person” class in the pixel's score, and 1 when
+Mask2Former COCO panoptic swin-tiny (local HF cache, no network) -> CoreML for pipeline step 2 (person masks). The model together with
+post-processing: input 384×384 after normalization, output (480, 640): share of the “person” class in the pixel's score, and 1 when
 person is the class with the highest score (class scores = Σ_q softmax(class)·sigmoid(mask), upsampled to 480×640 bilinearly).
     HF_HUB_OFFLINE=1 .venv-hf/bin/python mac/convert/mask2former.py mac/models/Mask2FormerPerson.mlpackage
 """

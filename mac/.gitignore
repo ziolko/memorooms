@@ -2,7 +2,6 @@
 .build/
 .swiftpm/
 Memorooms.app/
-Lived In.app/
 *.app/
 
 # CoreML models (2.5 GB) - produced from local weights by the convert/*.py scripts; .mlmodelc compiled on first use

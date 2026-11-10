@@ -1,4 +1,4 @@
-# da3.py (Python 3.12): exact set of conversion packages (2026-11-09, verified by following the guide from scratch).
+# da3.py (Python 3.12): exact set of conversion packages (verified by following the guide from scratch).
 # Depth Anything 3 installed separately, without dependencies (its pyproject wants numpy<2 and heavy packages not needed for conversion):
 #   .venv-da3/bin/pip install --no-deps "depth_anything_3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4"
 addict==2.4.0

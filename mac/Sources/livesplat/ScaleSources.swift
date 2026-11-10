@@ -1,6 +1,6 @@
-// Step 4, scale sources from an iPhone app recording (2026-11-08). Files next to the video (the “source” directory from video.json, usually <D>/capture):
+// Step 4, scale sources from an iPhone app recording. Files next to the video (the “source” directory from video.json, usually <D>/capture):
 //   recording.json (frames t in host clock, intrinsics, lidarToCamera), depth.bin (LiDAR, format in ios/.../RoomRecorder.swift),
-//   motion.json (IMU 100 Hz). (ARKit removed 2026-11-08 from the app and from here.)
+//   motion.json (IMU 100 Hz).
 // Video frame time = t of the first recording frame + frame time from our video.json (Frames: from the first timestamp in the file).
 // Order: LiDAR (depth in meters vs. COLMAP point depth), IMU (accelerations
 // from the accelerometer vs. the second difference of COLMAP positions), then the existing filming-distance assumption. Each source returns
@@ -128,8 +128,8 @@ extension Scale {
     /// Scale from IMU. Rotation phone -> camera R_cd from the gyroscope (angular velocities of COLMAP cameras between neighboring images vs. the mean
     /// gyroscope reading, Kabsch, both signs). Then image triples (i, j, k) ~T apart: second difference of COLMAP positions
     /// x = (C_k - C_j)/Δ₂ - (C_j - C_i)/Δ₁ [units/s] = (1/s)·∫ w(τ) a_world(τ) dτ, w = (τ - t_i)/Δ₁ on the left, (t_k - τ)/Δ₂ on the right,
-    /// a_world = R(τ)ᵀ R_cd (b - a_phone) · g (CoreMotion userAcceleration has the opposite sign to acceleration: verified 2026-11-10
-    /// on a LiDAR recording - using a_phone directly, the scale came out as -0.996 of the LiDAR scale, R² 0.92, and was silently rejected). Unknowns: s and the constant accelerometer bias b (phone frame): least squares,
+    /// a_world = R(τ)ᵀ R_cd (b - a_phone) · g (CoreMotion userAcceleration has the opposite sign to acceleration;
+    /// using a_phone directly yields a negative scale, which is rejected). Unknowns: s and the constant accelerometer bias b (phone frame): least squares,
     /// 2 passes with outlier rejection. Result only with R² >= 0.5 and >= 30 triples.
     static func fromIMU(_ ims: [(t: Double, C: V3, R: M3, name: String)], _ cap: Capture) -> (Double, String)? {
         guard let d = FileManager.default.contents(atPath: "\(cap.dir)/motion.json"),

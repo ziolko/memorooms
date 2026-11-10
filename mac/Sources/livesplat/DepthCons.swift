@@ -1,10 +1,10 @@
-// Step 9 (stage3/steps/s09_depth_cons.py): consistent depth for all frames at once. For each good frame a smooth log-depth correction
+// Step 9: consistent depth for all frames at once. For each good frame a smooth log-depth correction
 // c_k (grid of GW×GH control points, bilinear interpolation), computed jointly (Adam, full batch, IT iterations):
 //   - points: log(z_k·e^c_k) = log(z_point) at the pixels of the frame's COLMAP points, Cauchy SP;
 //   - pair agreement: pixel of frame i -> 3D -> frame j: log(depth in j) = log(z_j·e^c_j) at the hit pixel, Cauchy SC, gate GATE;
 //     pairs: temporal neighbors (±4, ±12) and from other loops (position < PAIR_D m, direction < PAIR_A°, gap > 60 frames);
 //   - grid smoothness (W_SM) and a weak prior c = 0 (W_0).
-// Pixel and point samples drawn with SplitMix64 like in Python; gradients computed by hand (same as torch autograd, including the path
+// Pixel and point samples drawn with SplitMix64; gradients computed by hand (exact analytic gradients, including the path
 // through the position of the hit pixel in frame j). Writes <D>/session/depth/da3c/<frame>.bin (uint16 mm + source byte: 2 = COLMAP point
 // within radius SRC_R px, 1 = interpolated depth).
 import Foundation
@@ -20,7 +20,7 @@ enum DepthCons {
     using namespace metal;
     struct P { int W, H, GW, GH; float fx, fy, cx, cy, sc, sp, gate; };
 
-    // c_f(u, v): grid f, u, v in map pixels; weights and indices of 4 nodes, derivatives w.r.t. u, v (0 when clamped, like torch.clamp)
+    // c_f(u, v): grid f, u, v in map pixels; weights and indices of 4 nodes, derivatives w.r.t. u, v (0 when clamped)
     inline float field(device const float* G, constant P& p, int f, float u, float v, thread int* id, thread float* w, thread float& du, thread float& dv) {
         float gx0 = u / p.W * (p.GW - 1), gy0 = v / p.H * (p.GH - 1);
         float hx = p.GW - 1 - 1e-4f, hy = p.GH - 1 - 1e-4f;
@@ -99,7 +99,7 @@ enum DepthCons {
         for (int k = 0; k < 4; k++) atomic_fetch_add_explicit(&dG[id[k]], g * w[k], memory_order_relaxed);
     }
 
-    // total gradient (pairs / count, points / count, smoothness, prior) and an Adam step (like torch.optim.Adam, lr 0.01)
+    // total gradient (pairs / count, points / count, smoothness, prior) and an Adam step (standard Adam, lr 0.01)
     kernel void adam(device float* G [[buffer(0)]], device float* dGp [[buffer(1)]], device float* dGq [[buffer(2)]],
                      device float* acc [[buffer(3)]], device float* m1 [[buffer(4)]], device float* m2 [[buffer(5)]],
                      constant P& p [[buffer(6)]], constant int& N [[buffer(7)]], constant int& t [[buffer(8)]],
@@ -237,7 +237,7 @@ enum DepthCons {
                         let gx = Float(x) * Float(GW - 1) / Float(W0 - 1); let x0 = min(Int(gx), GW - 2), ax = gx - Float(x0)
                         let b0 = i * GH * GW + y0 * GW + x0
                         let c = (1 - ax) * (1 - ay) * Gv[b0] + ax * (1 - ay) * Gv[b0 + 1] + (1 - ax) * ay * Gv[b0 + GW] + ax * ay * Gv[b0 + GW + 1]
-                        let v: Float = z[y * W0 + x] > 0 ? z[y * W0 + x] * exp(c) : 0           // Float32 like numpy in Python
+                        let v: Float = z[y * W0 + x] > 0 ? z[y * W0 + x] * exp(c) : 0           // computed in Float32
                         zo[y * W0 + x] = UInt16(max(0, min(65535, v * 1000)))
                         cf[y * W0 + x] = v > 0 ? (src[y * W0 + x] ? 2 : 1) : 0
                     }

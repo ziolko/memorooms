@@ -1,8 +1,8 @@
-// Training frame data on the fly (2026-11-05), instead of keeping the whole set in memory: the frame order is known in advance, a background thread
+// Training frame data on the fly, instead of keeping the whole set in memory: the frame order is known in advance, a background thread
 // prepares the next frames into a ring of SLOTS sets of Metal buffers (shared memory - the GPU reads directly, no copy):
 // RGB photo W×H (ImageIO + downscaling like cv2.INTER_AREA), mask (bits, like np.packbits), weight map for the depth range loss
 // (photo smoothness 7×7: 1 / (1 + (σ / RANGE_SMOOTH)²), at least the share of pixels with da3c-interpolated depth in a win window), XYZ anchor
-// target 320×240 (prior depth and confidence without depth edges, Float16 as in Python). A set's buffer returns to the ring after the step (release).
+// target 320×240 (prior depth and confidence without depth edges, Float16). A set's buffer returns to the ring after the step (release).
 import Foundation
 import ImageIO
 import Metal

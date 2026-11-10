@@ -1,7 +1,6 @@
 // Step 4: metric scale. Recording from the iPhone app: from LiDAR or IMU (ScaleSources.swift); otherwise from the typical filming
 // distance DIST (median over images of the median depth of COLMAP points from colmap/points_colmap.json).
-// (2026-11-05: the distance was off by 1.9× in the cramped ARKitScenes apartment 43828272, but the metric Depth Anything V2 network was even worse, 2.14× -
-// the network variant was removed 2026-11-08.)
+// (The distance assumption can be off by ~2× in cramped rooms; a metric depth network is not more reliable there.)
 // Writes <D>/colmap/metric_scale.json.
 import Foundation
 

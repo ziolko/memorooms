@@ -1,4 +1,4 @@
-# mask2former.py (Python 3.12; formerly 3.9 with the same versions - identical weights)
+# mask2former.py (Python 3.12)
 coremltools==9.0
 huggingface_hub==0.36.2
 numpy==2.0.2
