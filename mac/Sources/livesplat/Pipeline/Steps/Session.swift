@@ -7,7 +7,7 @@
 // - tex/ 640×480 (depth, init), frames/ = links to 1920×1440 frames (training), masks/ 640×480 (255 = pixel used),
 //   points.json: the image's COLMAP points in tex pixels with depth in meters (closer than 10 cm = bad point);
 // - K in tex pixels with the pixel-center convention (cx - 1) · 640 / 1920.
-// Writes <D>/session/{index.json, tex/, frames/, masks/, points.json, world.json (COLMAP -> session world, for step 6)}.
+// Writes <place>/session/{index.json, tex/, frames/, masks/, points.json, world.json (COLMAP -> session world, for step 6)}.
 // Plane RANSAC with the SplitMix64 generator (deterministic sample sequence, points in identifier order).
 import Foundation
 
@@ -49,8 +49,8 @@ enum Session {
     /// M: rotation of the phone axes by ±90°/180° (24 possible) - the one for which the vertical varies least between images (app: portrait, back
     /// camera). Result only when the median spread < IMU_MAX_SPREAD; returns (vertical, spread [°]).
     static let IMU_MAX_SPREAD = 3.0
-    static func imuUp(D: String, times: [Double], Rs: [M3]) -> (V3, Double)? {
-        guard let cap = Scale.capture(D), let t0 = cap.frames.first?.t,
+    static func imuUp(placeDir: String, times: [Double], Rs: [M3]) -> (V3, Double)? {
+        guard let cap = Scale.capture(placeDir), let t0 = cap.frames.first?.t,
               let d = FileManager.default.contents(atPath: "\(cap.dir)/motion.json"),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let samples = j["samples"] as? [[Double]], samples.count > 100 else { return nil }
         let ts = samples.map { $0[0] }
@@ -78,11 +78,11 @@ enum Session {
         return b
     }
 
-    static func run(D: String) throws {
-        let fm = FileManager.default, sessionDir = "\(D)/session"
-        let video = try JSONDecoder().decode(Frames.Video.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json")))
+    static func run(placeDir: String) throws {
+        let fm = FileManager.default, files = PlaceFiles(placeDir), sessionDir = files.sessionDir
+        let video = try Frames.Video.load(files.videoJSON)
         let frames = video.frames, texScale = Double(TW) / Double(video.width)
-        let m = try Colmap.load("\(D)/colmap/model")
+        let m = try Colmap.load(files.colmapModel)
         var idxOf = [String: Int](); for (k, f) in frames.enumerated() { idxOf[f.file] = k }
         let images = m.images.values.map { (idxOf[$0.name]!, $0) }.sorted { $0.0 < $1.0 }
         let Rs = images.map { Colmap.Model.rot($0.1.q) }                           // world -> camera
@@ -94,47 +94,47 @@ enum Session {
         let X = m.points.keys.sorted().map { m.points[$0]! }
         let centerMedian: V3 = (median(Cs.map { $0.0 }), median(Cs.map { $0.1 }), median(Cs.map { $0.2 }))
         let (planeNormal, planeInliers) = planeUp(X, upGuess, 0.01 * median(X.map { Mat3.norm(Mat3.sub($0, centerMedian)) }))
-        let imu = imuUp(D: D, times: images.map { frames[$0.0].time }, Rs: Rs)
+        let imu = imuUp(placeDir: placeDir, times: images.map { frames[$0.0].time }, Rs: Rs)
         let up = imu?.0 ?? planeNormal ?? upGuess
         if let (u, sp) = imu {
             print(String(format: "vertical from IMU gravity (spread between images %.2f°); the guessed one would be off by %.1f°", sp, acos(max(-1, min(1, Mat3.dot(u, planeNormal ?? upGuess)))) * 180 / .pi))
         }
         let A = Mat3.alignRot(from: up, to: (0, 1, 0))                               // COLMAP world -> y-up world
-        let s = (try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/colmap/metric_scale.json"))) as! [String: Any])["scale"] as! Double
+        let s = (try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: files.metricScale))) as! [String: Any])["scale"] as! Double
         let C0 = Cs[0]
         print(String(format: "vertical from phone orientation (agreement %.2f); horizontal plane: %d points, correction %.1f°; scale %.4f m/COLMAP unit",
                      spread, planeInliers, acos(max(-1, min(1, Mat3.dot(up, upGuess)))) * 180 / .pi, s))
-        for d in ["tex", "frames", "masks"] { try fm.createDirectory(atPath: "\(sessionDir)/\(d)", withIntermediateDirectories: true) }
+        for d in [files.sessionTexDir, files.sessionFramesDir, files.sessionMasksDir] { try fm.createDirectory(atPath: d, withIntermediateDirectories: true) }
         let cam = m.cameras.values.first!, cp = cam.params                       // model without distortion: identity undistortion
         let dist = cam.dist ?? [cp[0], cp[0], cp[1], cp[2], 0, 0, 0, 0]
-        let donePath = "\(D)/video/.undistorted"                                // frames already undistorted (by file name)
+        let donePath = files.undistortedList                                    // frames already undistorted (by file name)
         if !fm.fileExists(atPath: donePath) { fm.createFile(atPath: donePath, contents: nil) }
         var done = Set((try? String(contentsOfFile: donePath, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? [])
         let doneLog = try FileHandle(forWritingTo: URL(fileURLWithPath: donePath)); defer { try? doneLog.close() }
-        try JSONEncoder().encode(World(A: [[A[0], A[1], A[2]], [A[3], A[4], A[5]], [A[6], A[7], A[8]]], s: s, C0: Mat3.array(C0))).write(to: URL(fileURLWithPath: "\(sessionDir)/world.json"))
+        try JSONEncoder().encode(World(A: [[A[0], A[1], A[2]], [A[3], A[4], A[5]], [A[6], A[7], A[8]]], s: s, C0: Mat3.array(C0))).write(to: URL(fileURLWithPath: files.sessionWorld))
         var out = [Img](), pts = [String: [[Double]]]()
         for (imageNo, (k, im)) in images.enumerated() {
             let name = String(format: "img_%05d", imageNo), f = frames[k], R = Rs[imageNo]
             let Rw = Mat3.mulAcc(A, Mat3.tr(R)), Cw = Mat3.smul(Mat3.mulv(A, Mat3.sub(Cs[imageNo], C0)), s)
             out.append(Img(name: "\(name).jpg", src: f.file, c2w: [Rw[0], Rw[1], Rw[2], Cw.0, Rw[3], Rw[4], Rw[5], Cw.1,
                                                                  Rw[6], Rw[7], Rw[8], Cw.2, 0, 0, 0, 1], t: f.time))
-            let link = "\(sessionDir)/frames/\(name).jpg"
+            let link = files.sessionFrame(name)
             // self-calibration: frame undistorted in place (video/; list of undistorted ones - a resume doesn't undistort twice), mask too (outside the image 0)
-            let framePath = "\(D)/video/\(f.file)"
+            let framePath = files.frame(f.file)
             var frame = try Image8.read(framePath)
             if !done.contains(f.file) {
                 frame = Colmap.undistort(frame, dist, s: 1, rows: (video.valid_rows[0], video.valid_rows[1]), nearest: false).0
                 try frame.writeJPEG(framePath + ".tmp.jpg"); _ = try fm.replaceItemAt(URL(fileURLWithPath: framePath), withItemAt: URL(fileURLWithPath: framePath + ".tmp.jpg"))
                 done.insert(f.file); doneLog.seekToEndOfFile(); doneLog.write(Data((f.file + "\n").utf8))
             }
-            try frame.shrink(video.width / TW).writeJPEG("\(sessionDir)/tex/\(name).jpg")
+            try frame.shrink(video.width / TW).writeJPEG(files.sessionTex(name))
             if (try? fm.destinationOfSymbolicLink(atPath: link)) == nil {
                 try fm.createSymbolicLink(atPath: link, withDestinationPath: URL(fileURLWithPath: framePath).standardizedFileURL.path)
             }
-            let mask = try Image8.read("\(D)/masks/\(f.file.dropLast(4)).png", channels: 1)
+            let mask = try Image8.read(files.mask(f.file), channels: 1)
             var (undistMask, ok) = Colmap.undistort(mask, dist, s: Double(mask.w) / Double(video.width), rows: (0, mask.h), nearest: true)
             for i in 0..<(undistMask.w * undistMask.h) where !ok[i] { undistMask.px[i] = 0 }
-            try undistMask.write("\(sessionDir)/masks/\(name).png")
+            try undistMask.write(files.sessionMask(name))
             var imagePts = [[Double]]()
             for q in Colmap.imagePoints(m, im) {
                 let u = (q[0] - 1) * texScale, v = (q[1] - 1) * texScale, z = q[2] * s
@@ -146,8 +146,8 @@ enum Session {
         }
         let p = m.cameras.values.first!.params
         try JSONEncoder().encode(Index(tex: [TW, TH], K: [p[0] * texScale, p[0] * texScale, (p[1] - 1) * texScale, (p[2] - 1) * texScale], images: out))
-            .write(to: URL(fileURLWithPath: "\(sessionDir)/index.json"))
-        try JSONSerialization.data(withJSONObject: pts).write(to: URL(fileURLWithPath: "\(sessionDir)/points.json"))
+            .write(to: URL(fileURLWithPath: files.sessionIndex))
+        try JSONSerialization.data(withJSONObject: pts).write(to: URL(fileURLWithPath: files.sessionPoints))
         var path = 0.0
         for i in 1..<out.count { let a = out[i - 1].c2w, b = out[i].c2w; path += Mat3.norm((b[3] - a[3], b[7] - a[7], b[11] - a[11])) }
         print(String(format: "DONE: session %@: %d frames, path %.1f m, median points per image %.0f", sessionDir, out.count, path, median(pts.values.map { Double($0.count) })))

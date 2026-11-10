@@ -146,10 +146,10 @@ enum Init {
     }
 
     /// 1. prior; -> Z0 (da3c), SRC0 (source byte), Z (prior) by frame index.
-    static func prior(_ Se: String, _ F: Frames, _ good: Set<String>) throws -> ([Int: [Float]], [Int: [UInt8]], [Int: [Float]]) {
+    static func prior(_ files: PlaceFiles, _ F: Frames, _ good: Set<String>) throws -> ([Int: [Float]], [Int: [UInt8]], [Int: [Float]]) {
         let W = F.W, H = F.H, N = F.names.count; var Z0 = [Int: [Float]](), SRC0 = [Int: [UInt8]]()
         for k in 0..<N where good.contains(F.names[k] + ".jpg") {
-            let p = "\(Se)/depth/da3c/\(F.names[k]).bin"; guard let d = FileManager.default.contents(atPath: p) else { continue }
+            let p = files.depthDA3CFile(F.names[k]); guard let d = FileManager.default.contents(atPath: p) else { continue }
             Z0[k] = d.withUnsafeBytes { b in (0..<(W * H)).map { Float(b.loadUnaligned(fromByteOffset: 2 * $0, as: UInt16.self)) / 1000 } }
             SRC0[k] = [UInt8](d[(W * H * 2)..<(W * H * 3)])
         }
@@ -158,7 +158,7 @@ enum Init {
             guard !zs.isEmpty else { throw Fail("start: no depth in frames") }
             DMED = median(zs); PX = DMED / F.fx
         }
-        for d in ["prior", "prior_conf"] { try FileManager.default.createDirectory(atPath: "\(Se)/depth/\(d)", withIntermediateDirectories: true) }
+        for d in [files.depthPrior, files.depthPriorConf] { try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true) }
         var Z = [Int: [Float]](), agree = [Double](); let lock = NSLock(); let ks = Z0.keys.sorted()
         DispatchQueue.concurrentPerform(iterations: ks.count) { ii in
             let k = ks[ii], z = Z0[k]!, m = F.M[k]
@@ -188,8 +188,8 @@ enum Init {
                         conf16[p] = UInt16(Float(Double(vote[p]) / Double(max(seen[p], 1))) * 65535) }
                 }
             }
-            try? out.write(to: URL(fileURLWithPath: "\(Se)/depth/prior/\(F.names[k]).bin"))
-            try? writeAlpha16("\(Se)/depth/prior_conf/\(F.names[k]).png", conf16, W, H)
+            try? out.write(to: URL(fileURLWithPath: files.depthPriorFile(F.names[k])))
+            try? writeAlpha16(files.depthPriorConfFile(F.names[k]), conf16, W, H)
             lock.lock(); Z[k] = zp; agree.append(Double(numConfirmed) / Double(max(numValid, 1))); lock.unlock()
         }
         print(String(format: "prior: %d frames, pixels confirmed in >= 2 neighboring frames: median %.0f%%", Z.count, median(agree) * 100))
@@ -217,7 +217,7 @@ enum Init {
         return (oP, oC, oN, oW)
     }
 
-    static func surface(_ Se: String, _ F: Frames, _ Z0: [Int: [Float]], _ SRC0: [Int: [UInt8]], _ Z: [Int: [Float]], tex: [Int: Image8], masks: [Int: [UInt8]]) throws -> Gaussians {
+    static func surface(_ files: PlaceFiles, _ F: Frames, _ Z0: [Int: [Float]], _ SRC0: [Int: [UInt8]], _ Z: [Int: [Float]], tex: [Int: Image8], masks: [Int: [UInt8]]) throws -> Gaussians {
         let W = F.W, H = F.H, ks = Z.keys.sorted()
         var P = [Float](), Cc = [Float](), NEAR = [Double]()
         for k in ks {                                                           // 2. points from confident pixels (no depth edges)
@@ -320,24 +320,24 @@ enum Init {
         return [x.0, y.0, z.0, C.0, x.1, y.1, z.1, C.1, x.2, y.2, z.2, C.2, 0, 0, 0, 1]
     }
 
-    /// Seed splat -> <D>/splat/init.ply (training starts from it and deletes it before saving the result).
-    static func run(D: String) throws {
-        let Se = "\(D)/session", t0 = Date()
-        let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(Se)/index.json")))
-        let good = Set(try JSONDecoder().decode(Split.GoodFrames.self, from: Data(contentsOf: URL(fileURLWithPath: "\(Se)/good_frames.json"))).good)
+    /// Seed splat -> <place>/splat/init.ply (training starts from it and deletes it before saving the result).
+    static func run(placeDir: String) throws {
+        let files = PlaceFiles(placeDir), t0 = Date()
+        let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionIndex)))
+        let good = Set(try JSONDecoder().decode(Split.GoodFrames.self, from: Data(contentsOf: URL(fileURLWithPath: files.goodFrames))).good)
         let F = Frames(W: idx.tex[0], H: idx.tex[1], fx: idx.K[0], fy: idx.K[1], cx: idx.K[2], cy: idx.K[3], M: idx.images.map { $0.c2w }, names: idx.images.map { String($0.name.dropLast(4)) })
-        let (Z0, SRC0, Z) = try prior(Se, F, good); Progress.report(0.15)
+        let (Z0, SRC0, Z) = try prior(files, F, good); Progress.report(0.15)
         VOX = VOX_PX * PX                                                       // cube from the pixel size at the median depth
         print(String(format: "cube: %.1f px at median depth %.2f m (fx %.0f) = %.1f mm", VOX_PX, DMED, F.fx, VOX * 1000))
         var tex = [Int: Image8](), masks = [Int: [UInt8]]()
-        for k in Z0.keys { tex[k] = try Image8.read("\(Se)/tex/\(F.names[k]).jpg"); masks[k] = try Image8.read("\(Se)/masks/\(F.names[k]).png", channels: 1).px }
-        var model = try surface(Se, F, Z0, SRC0, Z, tex: tex, masks: masks); Progress.report(0.5)
+        for k in Z0.keys { tex[k] = try Image8.read(files.sessionTex(F.names[k])); masks[k] = try Image8.read(files.sessionMask(F.names[k]), channels: 1).px }
+        var model = try surface(files, F, Z0, SRC0, Z, tex: tex, masks: masks); Progress.report(0.5)
         print(String(format: "seed points: %d (grid %.1f mm); %.0f s", model.n, VOX * 1000, Date().timeIntervalSince(t0)))
-        model = try seed(Se, F, Z0, tex, masks, model)
+        model = try seed(files, F, Z0, tex, masks, model)
         model = try carveAll(F, Z0, model)
-        try FileManager.default.createDirectory(atPath: "\(D)/splat", withIntermediateDirectories: true)
-        try model.save(ply: "\(D)/splat/init.ply")
-        print(String(format: "DONE: seed splat of %d points -> %@/splat/init.ply; %.0f s", model.n, D, Date().timeIntervalSince(t0)))
+        try FileManager.default.createDirectory(atPath: files.splatDir, withIntermediateDirectories: true)
+        try model.save(ply: files.initPLY)
+        print(String(format: "DONE: seed splat of %d points -> %@/splat/init.ply; %.0f s", model.n, placeDir, Date().timeIntervalSince(t0)))
     }
 
     /// 7. Carving after reseeding: every CARVE_STEP-th good frame votes (da3c depth): “against” when the point lies in front of the seen
@@ -405,7 +405,7 @@ enum Init {
         return (0..<(W * H)).map { mn[$0] < 1e8 && mx[$0] - mn[$0] > 0.10 * mx[$0] + Float(5 * PX) }
     }
 
-    static func seed(_ Se: String, _ F: Frames, _ Z0: [Int: [Float]], _ tex: [Int: Image8], _ masks: [Int: [UInt8]], _ m0: Gaussians) throws -> Gaussians {
+    static func seed(_ files: PlaceFiles, _ F: Frames, _ Z0: [Int: [Float]], _ tex: [Int: Image8], _ masks: [Int: [UInt8]], _ m0: Gaussians) throws -> Gaussians {
         var model = m0; let W = F.W, H = F.H, ks = Z0.keys.sorted(), Wr = RES, Hr = RES * H / W
         let K: [Float] = [Float(F.fx), Float(F.fy), Float(F.cx), Float(F.cy)].map { $0 * Float(Wr) / Float(W) }
         let sigLog = median(model.lsHost().map { Double($0) }), opLogit = median(model.opacHost().map { Double($0) })

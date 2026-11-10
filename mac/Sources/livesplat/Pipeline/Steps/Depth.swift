@@ -4,7 +4,7 @@
 // rescaled, poses relative to the first view with median distance 1; network depth divided by the Umeyama scale (predicted poses
 // vs given), upscaled to 640×480 (bilinear). Correction by a smooth map log(z_point / z_DA3) (Gaussian blur SIGMA px, outlier
 // points > OUTLIER in log skipped, with no points nearby - the frame median).
-// Writes <D>/session/depth/da3p/<frame>.bin: uint16 mm (640×480) + source byte (2 = frame with points, 1 = DA3 only, 0 = none).
+// Writes <place>/session/depth/da3p/<frame>.bin: uint16 mm (640×480) + source byte (2 = frame with points, 1 = DA3 only, 0 = none).
 import Accelerate
 import CoreML
 import Foundation
@@ -184,13 +184,13 @@ enum Depth {
         return o
     }
 
-    static func run(D: String) throws {
+    static func run(placeDir: String) throws {
         // measurements (LSP_DEPTH_*): JOBS - only the first groups, OUT - output directory, UNITS gpu|all|ane - CoreML devices, PREFETCH=1 -
         // the next group's input is prepared while the current one is computed
         let env = ProcessInfo.processInfo.environment
-        let sessionDir = "\(D)/session", outDir = env["LSP_DEPTH_OUT"] ?? "\(sessionDir)/depth/da3p", t0 = Date()
-        let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(sessionDir)/index.json")))
-        let pointsByName = try JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: "\(sessionDir)/points.json")))
+        let files = PlaceFiles(placeDir), outDir = env["LSP_DEPTH_OUT"] ?? files.depthDA3P, t0 = Date()
+        let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionIndex)))
+        let pointsByName = try JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionPoints)))
         let images = index.images, N = images.count, W = index.tex[0], H = index.tex[1]
         try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
         let units: MLComputeUnits = ["all": .all, "ane": .cpuAndNeuralEngine][env["LSP_DEPTH_UNITS"] ?? ""] ?? .cpuAndGPU
@@ -218,7 +218,7 @@ enum Depth {
             let imagesP = x.dataPointer.assumingMemoryBound(to: Float.self), extrinsicsP = ex.dataPointer.assumingMemoryBound(to: Float.self), intrinsicsP = ix.dataPointer.assumingMemoryBound(to: Float.self)
             var w2c = [[Double]]()
             for (v, k) in views.enumerated() {
-                let im = resizeArea(try Image8.read("\(sessionDir)/tex/\(images[k].name)"), PW, PH), base = v * 3 * PH * PW
+                let im = resizeArea(try Image8.read("\(files.sessionTexDir)/\(images[k].name)"), PW, PH), base = v * 3 * PH * PW
                 for i in 0..<(PH * PW) { for c in 0..<3 { imagesP[base + c * PH * PW + i] = (Float(im.px[3 * i + 2 - c]) / 255 - mean[c]) / std[c] } }
                 w2c.append(invertRigid4x4(images[k].c2w).map { Double(Float($0)) })           // like np.linalg.inv(...).astype(float32)
                 let kk: [Float] = [K[0] * sx, 0, K[2] * sx, 0, K[1] * sy, K[3] * sy, 0, 0, 1]
@@ -262,7 +262,7 @@ enum Depth {
                     defer { writeGroup.leave() }
                     let dz = resizeLinear(d, PW, PH, W, H)
                     let (fused, fit) = pts.isEmpty ? (dz, nil) : fuse(dz, W, H, pts)
-                    let mask = (try? Image8.read("\(sessionDir)/masks/\(name.dropLast(4)).png", channels: 1))?.px ?? [UInt8](repeating: 255, count: W * H)
+                    let mask = (try? Image8.read(files.sessionMask(name.dropLast(4)), channels: 1))?.px ?? [UInt8](repeating: 255, count: W * H)
                     var outData = Data(count: W * H * 3)
                     outData.withUnsafeMutableBytes { b in
                         let depthMM = b.bindMemory(to: UInt16.self), sourceByte = b.baseAddress!.advanced(by: W * H * 2).assumingMemoryBound(to: UInt8.self)

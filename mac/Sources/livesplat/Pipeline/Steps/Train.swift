@@ -1,10 +1,10 @@
-// Train step: splat training (recipe rsP3) on the GPU. Starts from the seed splat <D>/splat/init.ply (init step; deleted before the result is saved), STEPS steps at 1280×960,
+// Train step: splat training (recipe rsP3) on the GPU. Starts from the seed splat <place>/splat/init.ply (init step; deleted before the result is saved), STEPS steps at 1280×960,
 // one frame per step (SplitMix64 permutations). Loss: photo 0.8·L1 + 0.2·(1 - SSIM) outside the mask, XYZ anchor to the depth
 // prior, pixel depth range, free space (FREE), needles - with gradients computed by hand in the kernels. Backward pass:
 // raster bwd4 -> opacity (sigmoid), features (color to the projection, position directly to the means), projection pbwd. Adam (eps 1e-15), position lr
 // decaying exponentially, quaternion normalization, thickness in [1e-4, longest axis]. Densification on the GPU (DensifyGPU.swift):
 // clone small / split large ones with mean gradient > GRAD_THR, prune transparent and oversized ones; SplitMix64 noise.
-// Saves <D>/splat/<place name>.ply (steps from the frame count) or splat_<step>.ply (steps given). Lens vignetting G(r) = 1 + a r² + b r⁴ (2 parameters shared by the recording, Adam on the
+// Saves <place>/splat/<place name>.ply (steps from the frame count) or splat_<step>.ply (steps given). Lens vignetting G(r) = 1 + a r² + b r⁴ (2 parameters shared by the recording, Adam on the
 // CPU) and the per-frame GX×GY gain map (gradient-free fit) multiply the render before the loss - the model keeps colors without vignetting
 // and without per-frame exposure; a, b in <out>/train.json, maps in gainmap.f32. Flatness (PLANE_*) evens out smooth surfaces where the DA3 prior undulates.
 import Foundation
@@ -423,7 +423,7 @@ final class Trainer {
 
     let gpu = GPU.shared
     var model: Gaussians
-    let S: String, cams: [[Double]], names: [String], train: [Int], K: [Float]
+    let files: PlaceFiles, cams: [[Double]], names: [String], train: [Int], K: [Float]
     var mBufs: [String: MTLBuffer] = [:], vBufs: [String: MTLBuffer] = [:]
     var gacc: MTLBuffer, gcnt: MTLBuffer
     var photoStream: PhotoStream? = nil
@@ -438,16 +438,16 @@ final class Trainer {
     }
 
     let seedPath: String
-    init(D: String) throws {
-        S = "\(D)/session"
-        let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(S)/index.json")))
+    init(placeDir: String) throws {
+        files = PlaceFiles(placeDir)
+        let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionIndex)))
         cams = idx.images.map { $0.c2w }; names = idx.images.map { String($0.name.dropLast(4)) }
-        train = (try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(S)/split.json"))) as! [String: Any])["train"] as! [Int]
-        if let v = try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))) as? [String: Any], let w = v["width"] as? Int {
+        train = (try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: files.splitJSON))) as! [String: Any])["train"] as! [Int]
+        if let w = (try? Frames.Video.load(files.videoJSON))?.width {
             Trainer.W = min(1280, w); Trainer.H = Trainer.W * 3 / 4
         }
         K = idx.K.map { Float($0 * Double(Trainer.W) / Double(idx.tex[0])) }
-        seedPath = "\(D)/splat/init.ply"; model = try Gaussians(ply: seedPath)   // seed splat from the init step
+        seedPath = files.initPLY; model = try Gaussians(ply: seedPath)   // seed splat from the init step
         try gpu.load(Trainer.src); try gpu.load(Trainer.densSrc); try Render.kernels()
         // backward projection with compact gradients (row i = i-th visible instead of g): a patch of the pbwd kernel from Kernels/project.metal
         var ps = try Paths.kernel("project")
@@ -648,7 +648,7 @@ final class Trainer {
             if order.isEmpty { order = rng.permutation(train) }
             schedule.append(order.removeLast())
         }
-        photoStream = PhotoStream(S: S, names: names, schedule: schedule, W: Trainer.W, H: Trainer.H, rsm: Trainer.RANGE_SMOOTH,
+        photoStream = PhotoStream(files: files, names: names, schedule: schedule, W: Trainer.W, H: Trainer.H, rsm: Trainer.RANGE_SMOOTH,
                                   win: max(3, Int(Double(Trainer.RANGE_WIN) * Double(Trainer.W) / 640) | 1))
         print("training frames \(train.count); frame data prepared in the background")
         gmap = [Float](repeating: 0, count: cams.count * Trainer.GX * Trainer.GY * Trainer.GC)
@@ -675,8 +675,8 @@ final class Trainer {
         try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
         let file = name ?? "splat_\(String(format: "%05d", steps))"
         if name != nil { try? FileManager.default.removeItem(atPath: seedPath) }   // pipeline run (result <place name>.ply): seed splat no longer needed - saves disk space
-        try model.save(ply: "\(out)/\(file).ply", comments: comments.isEmpty ? [] : comments + Library.eyeComment(Library.eye(model, D: String(S.dropLast("/session".count)))))
-        if name == nil {                                                        // diagnostics (train <D> <steps>); not needed in a pipeline run - nobody reads them
+        try model.save(ply: "\(out)/\(file).ply", comments: comments.isEmpty ? [] : comments + Library.eyeComment(Library.eye(model, placeDir: files.dir)))
+        if name == nil {                                                        // diagnostics (train <place> <steps>); not needed in a pipeline run - nobody reads them
             try "{\"vignette\": [\(vig[0]), \(vig[1])], \"gainmap\": [\(Trainer.GX), \(Trainer.GY), \(Trainer.GC)]}\n".write(toFile: "\(out)/train.json", atomically: true, encoding: .utf8)
             try gmap.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(out)/gainmap.f32")) }   // frame × GY·GX × channel log multiplier (diagnostics)
         }

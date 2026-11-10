@@ -3,7 +3,7 @@
 // width 1920, black padding bands to 4:3 (1920×1440); valid.png = image area (255). Frame sharpness = variance of the
 // grayscale Laplacian (640 px, without bands) - for keyframe selection in step 2.
 // Instead of a video there can be a photo directory (runPhotos): each photo is a frame, ordered by name.
-// Writes <D>/video/f_<n>.jpg, <D>/valid.png, <D>/video.json (frames: file, time, sharpness; up_cam = image “up” direction in the camera frame).
+// Writes <place>/video/f_<n>.jpg, <place>/valid.png, <place>/video.json (frames: file, time, sharpness; up_cam = image “up” direction in the camera frame).
 import Accelerate
 import AVFoundation
 import CoreVideo
@@ -25,11 +25,15 @@ enum Frames {
     struct Video: Codable {
         let source: String; let fps: Double; let width: Int; let height: Int; let valid_rows: [Int]; let up_cam: [Double]
         let f: Double; let cx: Double; let cy: Double; let frames: [FrameRec]
+        /// video.json at the given path (PlaceFiles.videoJSON).
+        static func load(_ path: String) throws -> Video { try JSONDecoder().decode(Video.self, from: Data(contentsOf: URL(fileURLWithPath: path))) }
     }
+    /// Frame crop and “up”: view.json, or the same keys in video.json.
+    struct View: Codable { var valid_rows: [Int]? = nil; var up_cam: [Double]? = nil }
 
-    /// Frame crop and “up” right at step start (<D>/view.json): the window preview shows frames upright before video.json exists.
-    static func writeView(_ D: String, rows: [Int], up: [Double]) throws {
-        try JSONSerialization.data(withJSONObject: ["valid_rows": rows, "up_cam": up]).write(to: URL(fileURLWithPath: "\(D)/view.json"))
+    /// Frame crop and “up” right at step start (<place>/view.json): the window preview shows frames upright before video.json exists.
+    static func writeView(_ files: PlaceFiles, rows: [Int], up: [Double]) throws {
+        try JSONSerialization.data(withJSONObject: ["valid_rows": rows, "up_cam": up]).write(to: URL(fileURLWithPath: files.viewJSON))
     }
 
     /// Rotate a frame clockwise by a multiple of 90° (BGR).
@@ -72,18 +76,18 @@ enum Frames {
         return o
     }
 
-    /// Empty <D>/video (created if missing).
-    static func clearVideoDir(_ D: String) throws {
+    /// Empty <place>/video (created if missing).
+    static func clearVideoDir(_ files: PlaceFiles) throws {
         let fm = FileManager.default
-        try fm.createDirectory(atPath: "\(D)/video", withIntermediateDirectories: true)
-        for f in try fm.contentsOfDirectory(atPath: "\(D)/video") { try fm.removeItem(atPath: "\(D)/video/\(f)") }
+        try fm.createDirectory(atPath: files.framesDir, withIntermediateDirectories: true)
+        for f in try fm.contentsOfDirectory(atPath: files.framesDir) { try fm.removeItem(atPath: files.frame(f)) }
     }
 
-    /// <D>/valid.png: 255 in rows top..<top + imageH (the image), 0 in the padding bands.
-    static func writeValid(_ D: String, W: Int, H: Int, top: Int, imageH: Int) throws {
+    /// <place>/valid.png: 255 in rows top..<top + imageH (the image), 0 in the padding bands.
+    static func writeValid(_ files: PlaceFiles, W: Int, H: Int, top: Int, imageH: Int) throws {
         var valid = Image8(w: W, h: H, c: 1)
         for y in top..<(top + imageH) { for x in 0..<W { valid.px[y * W + x] = 255 } }
-        try valid.write("\(D)/valid.png")
+        try valid.write(files.validPNG)
     }
 
     /// Image (W wide) placed in a black W × H frame from row top.
@@ -96,11 +100,11 @@ enum Frames {
     /// Initial focal length in pixels for frame width W (from HFOV).
     static func initialFocal(_ W: Int) -> Double { Double(W) / 2 / tan(HFOV * .pi / 180 / 2) }
 
-    static func run(src: String, D: String) async throws {
-        let fm = FileManager.default
+    static func run(src: String, placeDir: String) async throws {
+        let fm = FileManager.default, files = PlaceFiles(placeDir)
         var isDir: ObjCBool = false
-        if fm.fileExists(atPath: src, isDirectory: &isDir), isDir.boolValue { try runPhotos(dir: src, D: D); return }
-        try clearVideoDir(D)
+        if fm.fileExists(atPath: src, isDirectory: &isDir), isDir.boolValue { try runPhotos(dir: src, placeDir: placeDir); return }
+        try clearVideoDir(files)
         let asset = AVURLAsset(url: URL(fileURLWithPath: src))
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Fail("no video track in \(src)") }
         let (transform, size, fpsF) = try await track.load(.preferredTransform, .naturalSize, .nominalFrameRate)
@@ -124,8 +128,8 @@ enum Frames {
         out.alwaysCopiesSampleData = false
         reader.add(out)
         guard reader.startReading() else { throw Fail("decoding failed: \(String(describing: reader.error))") }
-        try writeValid(D, W: W, H: H, top: top, imageH: imageH)
-        try writeView(D, rows: [top, top + imageH], up: upCam)
+        try writeValid(files, W: W, H: H, top: top, imageH: imageH)
+        try writeView(files, rows: [top, top + imageH], up: upCam)
         var recs = [FrameRec?](); let lock = NSLock(); let group = DispatchGroup(); let jpegQueue = DispatchQueue(label: "jpeg", attributes: .concurrent)
         let inFlight = DispatchSemaphore(value: 8)                              // at most 8 frames being encoded
         var videoFrame = 0, saved = 0; var t0: Double? = nil
@@ -148,7 +152,7 @@ enum Frames {
                 let img = resize(rotate(raw, cw: rot), W, imageH)
                 let full = padToFrame(img, W: W, H: H, top: top)
                 let name = String(format: "f_%05d.jpg", idx)
-                do { try full.writeJPEG("\(D)/video/\(name)") } catch { fatalError("\(error)") }
+                do { try full.writeJPEG(files.frame(name)) } catch { fatalError("\(error)") }
                 let sharp = (img.shrink(W / 640).laplacianVar() * 10).rounded() / 10
                 lock.lock(); recs[idx] = FrameRec(file: name, time: time, sharp: sharp); lock.unlock()
             }
@@ -158,8 +162,8 @@ enum Frames {
         let absSource = (src as NSString).standardizingPath.hasPrefix("/") ? src : fm.currentDirectoryPath + "/" + src
         let v = Video(source: absSource, fps: fps, width: W, height: H, valid_rows: [top, top + imageH], up_cam: upCam,
                       f: initialFocal(W), cx: Double(W) / 2, cy: Double(H) / 2, frames: recs.map { $0! })
-        try JSONEncoder().encode(v).write(to: URL(fileURLWithPath: "\(D)/video.json"))
-        print("DONE: \(saved) frames \(W)×\(H) (image \(W)×\(imageH), bands \(top) px; video \(lw)×\(lh)\(W > lw ? ", upscaled" : "")), \(String(format: "%.2f", fps)) fps -> \(D)")
+        try JSONEncoder().encode(v).write(to: URL(fileURLWithPath: files.videoJSON))
+        print("DONE: \(saved) frames \(W)×\(H) (image \(W)×\(imageH), bands \(top) px; video \(lw)×\(lh)\(W > lw ? ", upscaled" : "")), \(String(format: "%.2f", fps)) fps -> \(placeDir)")
     }
 
     // MARK: photo directory (e.g. an unpacked Zip-NeRF dataset instead of a video)
@@ -192,41 +196,42 @@ enum Frames {
 
     /// Step 1 for a photo directory: each photo = a frame (like a video), the same bands/rotation/width as for a video, based on the first photo;
     /// time of the i-th photo = i / Masks.KEYFRAME_RATE, so step 2 takes all photos (no picking of the sharpest in a window).
-    static func runPhotos(dir: String, D: String) throws {
-        try clearVideoDir(D)
-        let files = photos(dir)
-        guard files.count >= 10 else { throw Fail("too few photos in \(dir): \(files.count)") }
-        let first = try loadPhoto(files[0], maxSide: 100_000)                 // photo size and orientation from the first one
+    static func runPhotos(dir: String, placeDir: String) throws {
+        let files = PlaceFiles(placeDir)
+        try clearVideoDir(files)
+        let photoPaths = photos(dir)
+        guard photoPaths.count >= 10 else { throw Fail("too few photos in \(dir): \(photoPaths.count)") }
+        let first = try loadPhoto(photoPaths[0], maxSide: 100_000)            // photo size and orientation from the first one
         let portrait = first.h > first.w
         let (lw, lh) = portrait ? (first.h, first.w) : (first.w, first.h)
         let W = Frames.width(lw), H = W * 3 / 4
         let imageH = min(H, Int((Double(lh) * Double(W) / Double(lw) / 2).rounded()) * 2), top = (H - imageH) / 2
         let upCam: [Double] = portrait ? [-1, 0, 0] : [0, -1, 0]
-        try writeValid(D, W: W, H: H, top: top, imageH: imageH)
-        try writeView(D, rows: [top, top + imageH], up: upCam)
-        var recs = [FrameRec?](repeating: nil, count: files.count), bad = [String]()
+        try writeValid(files, W: W, H: H, top: top, imageH: imageH)
+        try writeView(files, rows: [top, top + imageH], up: upCam)
+        var recs = [FrameRec?](repeating: nil, count: photoPaths.count), bad = [String]()
         let lock = NSLock(), rate = Masks.KEYFRAME_RATE
-        DispatchQueue.concurrentPerform(iterations: files.count) { i in
+        DispatchQueue.concurrentPerform(iterations: photoPaths.count) { i in
             do {
-                var im = try loadPhoto(files[i], maxSide: 2 * W)
+                var im = try loadPhoto(photoPaths[i], maxSide: 2 * W)
                 if (im.h > im.w) != portrait { throw Fail("orientation differs from the first photo") }
                 if portrait { im = rotate(im, cw: -90) }
                 if abs(Double(im.h) / Double(im.w) - Double(lh) / Double(lw)) > 0.01 { throw Fail("aspect ratio differs from the first photo") }
                 let img = resize(im, W, imageH)
                 let full = padToFrame(img, W: W, H: H, top: top)
                 let name = String(format: "f_%05d.jpg", i)
-                try full.writeJPEG("\(D)/video/\(name)")
+                try full.writeJPEG(files.frame(name))
                 let sharp = (img.shrink(W / 640).laplacianVar() * 10).rounded() / 10
                 lock.lock(); recs[i] = FrameRec(file: name, time: Double(i) / rate, sharp: sharp); lock.unlock()
             } catch {
-                lock.lock(); bad.append("\((files[i] as NSString).lastPathComponent): \(error)"); lock.unlock()
+                lock.lock(); bad.append("\((photoPaths[i] as NSString).lastPathComponent): \(error)"); lock.unlock()
             }
-            if i % 20 == 0 { Progress.report(Double(i) / Double(files.count)) }
+            if i % 20 == 0 { Progress.report(Double(i) / Double(photoPaths.count)) }
         }
         if !bad.isEmpty { throw Fail("\(bad.count) photos don't match or cannot be read, e.g. \(bad.sorted()[0])") }
         let v = Video(source: dir, fps: rate, width: W, height: H, valid_rows: [top, top + imageH], up_cam: upCam, f: initialFocal(W),
                       cx: Double(W) / 2, cy: Double(H) / 2, frames: recs.map { $0! })
-        try JSONEncoder().encode(v).write(to: URL(fileURLWithPath: "\(D)/video.json"))
-        print("DONE: \(files.count) photos -> frames \(W)×\(H) (image \(W)×\(imageH), bands \(top) px; photos \(lw)×\(lh)\(W > lw ? ", upscaled" : "")) -> \(D)")
+        try JSONEncoder().encode(v).write(to: URL(fileURLWithPath: files.videoJSON))
+        print("DONE: \(photoPaths.count) photos -> frames \(W)×\(H) (image \(W)×\(imageH), bands \(top) px; photos \(lw)×\(lh)\(W > lw ? ", upscaled" : "")) -> \(placeDir)")
     }
 }

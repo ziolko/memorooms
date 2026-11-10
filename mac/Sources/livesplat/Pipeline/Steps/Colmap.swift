@@ -5,7 +5,7 @@
 // bundle adjustment and retriangulation (GP.swift, BA.swift, Tri.swift). SQLite database and model in the COLMAP layout (COLMAP tools
 // can still read them). A single OPENCV camera (distortion self-calibration) with the initial focal length from step 1 without the “known” flag,
 // refined from the view graph and in BA. SIFT with a lower PEAK threshold (the default 0.0067 yields too few features on low-texture surfaces such as white walls).
-// Person masks from step 2. Model -> <D>/colmap/model (+ points_colmap.json: image points with depth), focal length and principal point to video.json.
+// Person masks from step 2. Model -> <place>/colmap/model (+ points_colmap.json: image points with depth), focal length and principal point to video.json.
 // Model read directly from the binary files (cameras.bin, images.bin, points3D.bin).
 import Foundation
 import SQLite3
@@ -149,31 +149,30 @@ enum Colmap {
         return out
     }
 
-    static func run(D: String) throws {
-        let colmapDir = "\(D)/colmap", fm = FileManager.default, t0 = Date()
+    static func run(placeDir: String) throws {
+        let files = PlaceFiles(placeDir), fm = FileManager.default, t0 = Date()
         func log(_ s: String) { print("\(s); \(Int(Date().timeIntervalSince(t0))) s") }
-        var video = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))) as! [String: Any]
-        let frames = video["frames"] as! [[String: Any]]
-        let keyframes = try JSONDecoder().decode(Masks.Keyframes.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/keyframes.json"))).key
-        if fm.fileExists(atPath: colmapDir) { try fm.removeItem(atPath: colmapDir) }
-        try fm.createDirectory(atPath: "\(colmapDir)/images", withIntermediateDirectories: true); try fm.createDirectory(atPath: "\(colmapDir)/masks", withIntermediateDirectories: true)
-        let W = video["width"] as! Int, H = video["height"] as! Int
+        let video = try Frames.Video.load(files.videoJSON), frames = video.frames
+        let keyframes = try JSONDecoder().decode(Masks.Keyframes.self, from: Data(contentsOf: URL(fileURLWithPath: files.keyframesJSON))).key
+        if fm.fileExists(atPath: files.colmapDir) { try fm.removeItem(atPath: files.colmapDir) }
+        try fm.createDirectory(atPath: files.colmapImages, withIntermediateDirectories: true); try fm.createDirectory(atPath: files.colmapMasks, withIntermediateDirectories: true)
+        let W = video.width, H = video.height
         for k in keyframes {
-            let file = frames[k]["file"] as! String
-            try fm.createSymbolicLink(atPath: "\(colmapDir)/images/\(file)", withDestinationPath: URL(fileURLWithPath: "\(D)/video/\(file)").standardizedFileURL.path)
-            let mask = try Image8.read("\(D)/masks/\(file.dropLast(4)).png", channels: 1)  // as in COLMAP: black = skip (mask: 0 = person / band)
+            let file = frames[k].file
+            try fm.createSymbolicLink(atPath: "\(files.colmapImages)/\(file)", withDestinationPath: URL(fileURLWithPath: files.frame(file)).standardizedFileURL.path)
+            let mask = try Image8.read(files.mask(file), channels: 1)             // as in COLMAP: black = skip (mask: 0 = person / band)
             var big = Image8(w: W, h: H, c: 1)                                    // nearest neighbor to full resolution
             for y in 0..<H { let sy = y * mask.h / H; for x in 0..<W { big.px[y * W + x] = mask.px[sy * mask.w + x * mask.w / W] } }
-            try big.write("\(colmapDir)/masks/\(file).png")
+            try big.write("\(files.colmapMasks)/\(file).png")
         }
         log("images: \(keyframes.count) of \(frames.count) frames")
-        let db = "\(colmapDir)/database.db"
-        let f0 = video["f"] as! Double, cx0 = video["cx"] as! Double, cy0 = video["cy"] as! Double
+        let db = files.colmapDatabase
+        let f0 = video.f, cx0 = video.cx, cy0 = video.cy
         // database in the COLMAP layout (a single OPENCV camera without the known-focal-length flag) and SIFT features on the GPU (Sift.swift = VLFeat/COLMAP CPU,
         // 99.9 % of the same points); then matching (Match.swift: sequential pairs + loops on the GPU, matching on the GPU) -> matches table
-        let imgNames = keyframes.map { frames[$0]["file"] as! String }.sorted()
+        let imgNames = keyframes.map { frames[$0].file }.sorted()
         try Match.DB.create(db, w: W, h: H, params: [f0, f0, cx0, cy0, 0, 0, 0, 0], prior: false, names: imgNames)
-        try Sift.runDB(db: db, images: "\(colmapDir)/images", masks: "\(colmapDir)/masks", Sift.Opts(peak: Double(PEAK)!, maxFeatures: Int(NFEAT)!), progress: { Progress.report(0.2 * $0) }) { log($0) }
+        try Sift.runDB(db: db, images: files.colmapImages, masks: files.colmapMasks, Sift.Opts(peak: Double(PEAK)!, maxFeatures: Int(NFEAT)!), progress: { Progress.report(0.2 * $0) }) { log($0) }
         try Match.matchDB(db) { Progress.report(0.2 + 0.45 * $0) }
         // focal length from the data, not from a camera assumption (a fixed field-of-view start can converge to a wrong minimum): verification via the F matrix,
         // focal length from the view graph (Fetzer), pair poses, rotation averaging and tracks - our own (Mapper.swift, same as COLMAP's geometric_verifier,
@@ -187,7 +186,7 @@ enum Colmap {
         let pairs = front.1, calibratedLens = front.2
         try database.writeGeometries(pairs); try database.updateCamera(calibratedLens)
         log(String(format: "focal length from the view graph: %.0f px (start %.0f)", calibratedLens.f, f0)); Progress.report(0.72)
-        try fm.createDirectory(atPath: "\(colmapDir)/sparse/0", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: "\(files.colmapSparse)/0", withIntermediateDirectories: true)
         // global positioning, bundle adjustment and retriangulation (GP.swift, BA.swift, Tri.swift - same as global_mapper), written to sparse/0
         guard model.images.count >= MIN_REG else { throw Fail("too few images with rotations: \(model.images.count) of \(keyframes.count) keyframes (required >= \(MIN_REG))") }
         log("model 0: \(model.images.count) images, global positioning"); Progress.report(0.75)
@@ -198,9 +197,9 @@ enum Colmap {
         let usablePairs = pairs.filter { $0.g.config != .degenerate && $0.g.config != .undefined }
         let triMatches = usablePairs.map { (Match.DB.pairId($0.a, $0.b), $0.a, $0.b, $0.g.inliers) }
         try Tri.run(&model, graph: Tri.Graph(model: model, matches: triMatches))
-        try BA.save(model, "\(colmapDir)/sparse/0", rigs: nil)
+        try BA.save(model, "\(files.colmapSparse)/0", rigs: nil)
         Progress.report(1)
-        try finish(D: D, video: &video, nKey: keyframes.count, f0: f0)
+        try finish(placeDir: placeDir, nKey: keyframes.count, f0: f0)
     }
 
     /// Abort the pipeline when the result is unreliable: too few images with a pose (< MIN_REG or < MIN_REG_FRAC of keyframes) or
@@ -224,23 +223,24 @@ enum Colmap {
         }
     }
 
-    /// Pick the largest model, image points, lens to video.json.
-    static func finish(D: String, video: inout [String: Any], nKey: Int, f0: Double) throws {
-        let colmapDir = "\(D)/colmap", fm = FileManager.default
-        let dirs = try fm.contentsOfDirectory(atPath: "\(colmapDir)/sparse").filter { Int($0) != nil }.sorted()
+    /// Pick the largest model, image points, lens to video.json (rewritten as a dictionary: keys other than the lens are kept as they are).
+    static func finish(placeDir: String, nKey: Int, f0: Double) throws {
+        let files = PlaceFiles(placeDir), fm = FileManager.default
+        let dirs = try fm.contentsOfDirectory(atPath: files.colmapSparse).filter { Int($0) != nil }.sorted()
         var best: (Model, String)? = nil
         for d in dirs {
-            let m = try load("\(colmapDir)/sparse/\(d)"); print("model \(d): \(m.images.count) images, \(m.points.count) points")
+            let m = try load("\(files.colmapSparse)/\(d)"); print("model \(d): \(m.images.count) images, \(m.points.count) points")
             if best == nil || m.images.count > best!.0.images.count { best = (m, d) }
         }
         guard let (m, d) = best else { throw Fail("COLMAP did not build a model") }
         try check(m, nKey)
-        if fm.fileExists(atPath: "\(colmapDir)/model") { try fm.removeItem(atPath: "\(colmapDir)/model") }
-        try fm.copyItem(atPath: "\(colmapDir)/sparse/\(d)", toPath: "\(colmapDir)/model")
-        try writePoints(m, "\(colmapDir)/points_colmap.json")
+        if fm.fileExists(atPath: files.colmapModel) { try fm.removeItem(atPath: files.colmapModel) }
+        try fm.copyItem(atPath: "\(files.colmapSparse)/\(d)", toPath: files.colmapModel)
+        try writePoints(m, files.colmapPoints)
         let p = m.cameras.values.first!.params
+        var video = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: files.videoJSON))) as! [String: Any]
         video["f"] = p[0]; video["cx"] = p[1]; video["cy"] = p[2]
-        try JSONSerialization.data(withJSONObject: video).write(to: URL(fileURLWithPath: "\(D)/video.json"))
+        try JSONSerialization.data(withJSONObject: video).write(to: URL(fileURLWithPath: files.videoJSON))
         let distNote = m.cameras.values.first!.dist.map { String(format: " (distortion: fx %.1f fy %.1f, k1 %.4f k2 %.4f p1 %.5f p2 %.5f)", $0[0], $0[1], $0[4], $0[5], $0[6], $0[7]) } ?? ""
         print(String(format: "DONE: model %@, %d/%d images, focal length %.0f -> %.0f px", d, m.images.count, nKey, f0, p[0]) + distNote)
     }

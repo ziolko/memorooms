@@ -1,4 +1,4 @@
-// Step 4, scale sources from an iPhone app recording. Files next to the video (the “source” directory from video.json, usually <D>/capture):
+// Step 4, scale sources from an iPhone app recording. Files next to the video (the “source” directory from video.json, usually <place>/capture):
 //   recording.json (frames t in host clock, intrinsics, lidarToCamera), depth.bin (LiDAR, format in ios/.../RoomRecorder.swift),
 //   motion.json (IMU 100 Hz).
 // Video frame time = t of the first recording frame + frame time from our video.json (Frames: from the first timestamp in the file).
@@ -9,37 +9,52 @@ import Foundation
 
 extension Scale {
     struct CapFrame { let t: Double; let K: [Double]? }
-    struct Capture { let dir: String; var frames: [CapFrame]; var lidarToCam: [Double]?; var rotation: Int? }
+    struct Capture { let dir: String; var frames: [CapFrame]; var lidarToCam: [Double]?; var rotation: Int?; var width: Int?; var height: Int? }
+    /// recording.json from the iPhone app (RecordingInfo in ios/LiveSplatCapture/RoomRecorder.swift). All fields optional (older recordings
+    /// may lack some); numbers the app writes as Float are read as Double, like any JSON number.
+    struct Recording: Codable {
+        struct Frame: Codable { var i: Int?; var t: Double?; var fx: Double?, fy: Double?, cx: Double?, cy: Double?; var exposure: Double? }
+        var camera: String?
+        var width: Int?, height: Int?                                           // frames in sensor orientation
+        var rotation: Int?                                                      // display rotation (°)
+        var gravity: [Double]?
+        var exposure: Double?, iso: Double?, whiteBalance: [Double]?
+        var lidar: String?
+        var lidarToCamera: [Double]?                                            // 4×3 matrix (column-major) LiDAR -> recording camera
+        var lidarToCameraFrom: String?
+        var intrinsics: String?
+        var depthFrames: Int?
+        var frames: [Frame]?                                                    // t: frame time in the host clock (same as in depth.bin)
+    }
     typealias V3 = Mat3.V3
     typealias M3 = Mat3.M3
 
     /// Recording frames from recording.json next to the video.
-    static func capture(_ D: String) -> Capture? {
-        guard let v = try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))) as? [String: Any],
-              let src0 = v["source"] as? String else { return nil }
-        let src = Paths.relocate(src0, D: D)
+    static func capture(_ placeDir: String) -> Capture? {
+        guard let video = try? Frames.Video.load(PlaceFiles(placeDir).videoJSON) else { return nil }
+        let src = Paths.relocate(video.source, placeDir: placeDir)
         var isDir: ObjCBool = false                                             // photo directory: no iPhone recording
         if FileManager.default.fileExists(atPath: src, isDirectory: &isDir), isDir.boolValue { return nil }
         let dir = (src as NSString).deletingLastPathComponent
         for name in ["recording.json"] {
             guard let d = FileManager.default.contents(atPath: "\(dir)/\(name)"), d.count > 0,
-                  let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let fr = j["frames"] as? [[String: Any]], !fr.isEmpty else { continue }
+                  let rec = try? JSONDecoder().decode(Recording.self, from: d), let fr = rec.frames, !fr.isEmpty else { continue }
             let frames = fr.compactMap { f -> CapFrame? in
-                guard let t = f["t"] as? Double else { return nil }
+                guard let t = f.t else { return nil }
                 var K: [Double]? = nil                                          // only when all four intrinsics are present
-                if let fx = f["fx"] as? Double, let fy = f["fy"] as? Double, let cx = f["cx"] as? Double, let cy = f["cy"] as? Double { K = [fx, fy, cx, cy] }
+                if let fx = f.fx, let fy = f.fy, let cx = f.cx, let cy = f.cy { K = [fx, fy, cx, cy] }
                 return CapFrame(t: t, K: K)
             }
-            return Capture(dir: dir, frames: frames, lidarToCam: j["lidarToCamera"] as? [Double], rotation: j["rotation"] as? Int)
+            return Capture(dir: dir, frames: frames, lidarToCam: rec.lidarToCamera, rotation: rec.rotation, width: rec.width, height: rec.height)
         }
         return nil
     }
 
     /// COLMAP: images with time in the recording clock: (time, camera center, rotation world -> camera, name).
-    static func colmapTimes(_ D: String, _ cap: Capture) throws -> [(t: Double, C: V3, R: M3, name: String)] {
-        let video = try JSONDecoder().decode(Frames.Video.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json")))
+    static func colmapTimes(_ files: PlaceFiles, _ cap: Capture) throws -> [(t: Double, C: V3, R: M3, name: String)] {
+        let video = try Frames.Video.load(files.videoJSON)
         var time = [String: Double](); for f in video.frames { time[f.file] = f.time }
-        let m = try Colmap.load("\(D)/colmap/model"), t0 = cap.frames[0].t
+        let m = try Colmap.load(files.colmapModel), t0 = cap.frames[0].t
         return m.images.values.compactMap { im -> (Double, V3, M3, String)? in
             guard let tt = time[im.name] else { return nil }
             let R = Colmap.Model.rot(im.q)
@@ -80,15 +95,14 @@ extension Scale {
 
     /// Scale from LiDAR: image COLMAP point (pixel, depth) -> recording camera ray (frame intrinsics) -> LiDAR frame (rotation
     /// from lidarToCamera; 1-2 cm translation ignored) -> depth map pixel; median over images of the medians of d_LiDAR / z_COLMAP.
-    static func fromLiDAR(_ D: String, _ ims: [(t: Double, C: V3, R: M3, name: String)], _ cap: Capture) -> (Double, String)? {
+    static func fromLiDAR(_ files: PlaceFiles, _ ims: [(t: Double, C: V3, R: M3, name: String)], _ cap: Capture) -> (Double, String)? {
         guard let data = FileManager.default.contents(atPath: "\(cap.dir)/depth.bin") else { return nil }
         let depthFrames = depthIndex(data)
         guard depthFrames.count >= 10 else { return nil }
         if let r = cap.rotation, r != 0 && r != 90 { return nil }                       // Frames frames rotated relative to the sensor (rare)
-        guard let video = try? JSONDecoder().decode(Frames.Video.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))),
-              let pts = try? JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/colmap/points_colmap.json"))),
-              let rec = try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(cap.dir)/recording.json"))) as? [String: Any],
-              let recW = rec["width"] as? Double, let recH = rec["height"] as? Double else { return nil }
+        guard let video = try? Frames.Video.load(files.videoJSON),
+              let pts = try? JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: files.colmapPoints))),
+              let recW = cap.width.map(Double.init), let recH = cap.height.map(Double.init) else { return nil }
         // rotation LiDAR -> camera (columns of a 4×3 matrix; simd: columns of 4 numbers with padding)
         var camFromLidar: M3 = Mat3.I3
         if let e = cap.lidarToCam, e.count == 16 || e.count == 12 {
@@ -98,7 +112,7 @@ extension Scale {
         let lidarFromCam = Mat3.tr(camFromLidar), r0 = Double(video.valid_rows[0]), r1 = Double(video.valid_rows[1]), W = Double(video.width)
         // frames without intrinsics (iOS didn't provide them): COLMAP calibration (f, cx, cy in frame pixels) converted to recording pixels
         var colmapK: [Double]? = nil
-        if let c = (try? Colmap.load("\(D)/colmap/model"))?.cameras.values.first {
+        if let c = (try? Colmap.load(files.colmapModel))?.cameras.values.first {
             let f = c.params[0], cx = c.params[1], cy = c.params[2]
             colmapK = [f * recW / W, f * recH / (r1 - r0), cx * recW / W, (cy - r0) * recH / (r1 - r0)]
         }
@@ -227,10 +241,11 @@ extension Scale {
     }
 
     /// All sources from the recording; returns the chosen scale (the first reliable one in the order LiDAR, IMU) or nil.
-    static func fromRecording(_ D: String) -> (Double, String, [String: Any])? {
-        guard let cap = capture(D), let ims = try? colmapTimes(D, cap), ims.count >= 20 else { return nil }
+    static func fromRecording(_ placeDir: String) -> (Double, String, [String: Any])? {
+        let files = PlaceFiles(placeDir)
+        guard let cap = capture(placeDir), let ims = try? colmapTimes(files, cap), ims.count >= 20 else { return nil }
         var all = [String: Any](), pick: (Double, String)? = nil
-        for (name, f) in [("lidar", { fromLiDAR(D, ims, cap) }), ("imu", { fromIMU(ims, cap) })] as [(String, () -> (Double, String)?)] {
+        for (name, f) in [("lidar", { fromLiDAR(files, ims, cap) }), ("imu", { fromIMU(ims, cap) })] as [(String, () -> (Double, String)?)] {
             guard let (s, note) = f() else { continue }
             print("scale \(name): " + (s > 0 ? String(format: "%.4f m/unit", s) : String(format: "%.4f m/unit (unreliable, skipped)", -s)) + "; " + note)
             all[name] = ["scale": abs(s), "ok": s > 0, "note": note]

@@ -1,0 +1,226 @@
+// Window state: the list of memories and actions on them.
+import AppKit
+import SwiftUI
+import UserNotifications
+
+enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) }
+
+@MainActor final class AppModel: ObservableObject {
+    @Published var screen = Screen.home
+    @Published var places = [Place]()
+    @Published var notice: String? = nil
+    /// Samples removed from the grid by the user (UserDefaults; they don't come back).
+    @Published var hiddenSamples = Set(UserDefaults.standard.stringArray(forKey: "hiddenSamples") ?? []) {
+        didSet { UserDefaults.standard.set(Array(hiddenSamples).sorted(), forKey: "hiddenSamples") }
+    }
+    @Published var copying = false                                         // copying the chosen video into the place folder (start)
+    let job = Job()
+    let peer = PeerReceiver()                                                 // receiving recordings from the iPhone (Peer.swift)
+
+    /// Receiving from the iPhone turned on / off by the user (the “+” tile); always off after relaunch.
+    func receive(_ on: Bool) { if on { peer.start() } else { peer.stop() } }
+
+    init() {
+        reload()
+        peer.onSession = { [weak self] dir, video in                           // session received: place in the list, not started
+            guard let self else { return }
+            self.reload(); let name = dir.lastPathComponent                    // the received place shows as a tile; a dialog only on error
+            if !video { self.notice = "Received “\(name)” from your iPhone, but it has no video, so it cannot be turned into a memory here." }
+            self.notify("Received from iPhone", video ? "“\(name)” is ready to start." : "“\(name)” has no video.")
+        }
+                                                                              // listening only after choosing “From your iPhone” in the “+” tile, never at launch
+        let args = CommandLine.arguments                                      // livesplat gui <folder>: go straight to this place
+        if args.count > 2 && args[1] == "gui" {
+            let p = place(URL(fileURLWithPath: args[2]))
+            if ProcessInfo.processInfo.environment["LIVESPLAT_DEMO"] == "working" { job.demo(p.dir); screen = .working(p) }   // diagnostics: working screen
+            else if p.done { screen = .viewing(p) } else { job.show(p.dir); screen = .working(p) }
+        }
+        job.onFinish = { [weak self] ok in
+            guard let self, case .working(let p) = self.screen else { self?.reload(); return }
+            self.reload()
+            let updated = self.places.first { $0.dir.standardizedFileURL == p.dir.standardizedFileURL } ?? p   // now with its file in the library
+            if ok { self.screen = .viewing(updated); self.notify("Your memory is ready", "\(updated.title) is ready to walk through.") }
+        }
+        watchLibrary()
+    }
+
+    /// Watched library: files added, removed or renamed in Finder - list rebuilt (after 0.5 s of quiet: copying large files).
+    private var watcher: DispatchSourceFileSystemObject? = nil, reloadTask: Task<Void, Never>? = nil
+    private func watchLibrary() {
+        let fd = Darwin.open(Library.dir.path, O_EVTONLY); guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .extend], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.reloadTask?.cancel()                                    // debounce: reload only after 0.5 s without changes
+                self?.reloadTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if !Task.isCancelled { self?.reload() }
+                }
+            }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume(); watcher = source
+    }
+
+    func place(_ dir: URL) -> Place {
+        let info = PlaceInfo.load(dir)
+        let made = (try? FileManager.default.attributesOfItem(atPath: dir.path)[.creationDate] as? Date) ?? Date()
+        return Place(dir: dir, title: info?.title ?? dir.lastPathComponent, created: info?.created ?? made)
+    }
+
+    /// List: library files (ours - with the working folder by id in the header; foreign - state in Imported/), then working folders without a file
+    /// in the library (in progress, unfinished, from older versions not yet moved). A folder with finished training but no result = file deleted by the
+    /// user - skipped.
+    func reload() {
+        let fileManager = FileManager.default
+        var out = [Place](), claimed = Set<String>()                          // claimed: working folders shown through their library file
+        // a working folder belongs to one file with its id: name = title from place.json, otherwise the oldest; copies (e.g. “Flowers copy”) -
+        // separate memories with state in Imported/ (like a file from someone else) and a copy of the thumbnail
+        let files = Library.plys().map { file -> (url: URL, meta: Library.Meta, created: Date) in
+            let meta = Library.readHeaderMeta(file.path)
+            return (file, meta, (try? fileManager.attributesOfItem(atPath: file.path)[.creationDate] as? Date) ?? Date())
+        }.sorted { $0.created < $1.created }
+        var owner = [String: URL]()                                           // working folder id -> the library file that owns it
+        for (file, meta, _) in files {
+            guard let id = meta.id, fileManager.fileExists(atPath: Brand.places.appendingPathComponent(id).path) else { continue }
+            let placeTitle = PlaceInfo.load(Brand.places.appendingPathComponent(id))?.title
+            if owner[id] == nil || file.deletingPathExtension().lastPathComponent == placeTitle { owner[id] = file }
+        }
+        for (file, meta, fileCreated) in files {
+            let title = file.deletingPathExtension().lastPathComponent, made = meta.recorded ?? meta.created ?? fileCreated   // on the tile: recording date
+            if let id = meta.id, owner[id] == file {
+                claimed.insert(id)
+                out.append(Place(dir: Brand.places.appendingPathComponent(id), title: title, created: made, file: file, generated: meta.created, credit: meta.credit))
+            } else {                                                           // a copy, from someone else (no working folder) or from another program
+                let stateDir = Brand.imported.appendingPathComponent(file.lastPathComponent), stateThumb = PlaceFiles(stateDir.path).thumb
+                if let id = meta.id, owner[id] != nil, !fileManager.fileExists(atPath: stateThumb) {
+                    try? fileManager.createDirectory(at: stateDir, withIntermediateDirectories: true)
+                    try? fileManager.copyItem(atPath: PlaceFiles(Brand.places.appendingPathComponent(id).path).thumb, toPath: stateThumb)
+                }
+                out.append(Place(dir: stateDir, title: title, created: made, file: file, generated: meta.created, supported: meta.start != nil, credit: meta.credit))
+            }
+        }
+        for base in [Brand.places, Brand.legacy] {
+            for name in (try? fileManager.contentsOfDirectory(atPath: base.path)) ?? [] where !(base == Brand.places && claimed.contains(name)) {
+                let dir = base.appendingPathComponent(name), files = PlaceFiles(dir.path)
+                if fileManager.fileExists(atPath: files.marker(.train)) && Result.find(dir.path) == nil { continue }
+                if fileManager.fileExists(atPath: files.placeJSON) || fileManager.fileExists(atPath: files.runLog) {
+                    let p = place(dir); out.append(p)
+                    if !fileManager.fileExists(atPath: p.thumb.path), let video = p.video, fileManager.fileExists(atPath: video) {   // no thumbnail: from the video, then refresh
+                        Thumbs.save(URL(fileURLWithPath: video), to: p.thumb) { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
+                    }
+                }
+            }
+        }
+        places = out.sorted { $0.created > $1.created }
+    }
+
+    /// A video or a photo directory (at least 10); otherwise a message.
+    func choose(_ u: URL) {
+        if Thumbs.isFolder(u) && Frames.photos(u.path).count < 10 { notice = "“\(u.lastPathComponent)” has no photos to use. Choose a video or a folder with at least 10 photos."; return }
+        screen = .chosen(u)
+    }
+
+    /// New place from a video: folder, thumbnail, description; processing starts. The video (or photo folder) is copied to <place>/capture
+    /// (sandbox: access to the chosen file expires when the app quits, and pipeline steps are separate processes; on the same
+    /// APFS volume the copy is a clone - takes no space). It stays, like iPhone recordings (for reprocessing).
+    func start(_ video: URL) {
+        if busy("start this one") { return }
+        let title = Thumbs.title(video), fileManager = FileManager.default
+        var placeDir = Brand.places.appendingPathComponent(title), number = 2         // first free name: “title”, “title 2”, …
+        while fileManager.fileExists(atPath: placeDir.path) { placeDir = Brand.places.appendingPathComponent("\(title) \(number)"); number += 1 }
+        let files = PlaceFiles(placeDir.path)
+        let captureDir = URL(fileURLWithPath: files.capture, isDirectory: true), local = captureDir.appendingPathComponent(video.lastPathComponent)
+        try? fileManager.createDirectory(at: captureDir, withIntermediateDirectories: true)
+        let info = PlaceInfo(title: title, video: local.path, created: Date(), allFrames: Thumbs.isFolder(video) ? true : nil)
+        try? JSONEncoder().encode(info).write(to: URL(fileURLWithPath: files.placeJSON))
+        Thumbs.save(video, to: URL(fileURLWithPath: files.thumb))
+        let p = place(placeDir); reload()
+        screen = .working(p); copying = true
+        Task.detached {
+            let ok = (try? FileManager.default.copyItem(at: video, to: local)) != nil
+            await MainActor.run {
+                self.copying = false
+                if ok { self.job.start(video: local, dir: placeDir) } else { self.job.failedStep = .step(.frames) }
+            }
+        }
+    }
+
+    /// New place from a Zip-NeRF sample: folder with place.json ("sample") and a thumbnail; the first pipeline step downloads the video (Samples.run).
+    /// Processing in progress (here or in another copy of the app): a message instead of a second one at once.
+    func busy(_ what: String) -> Bool {
+        guard job.running || Pipeline.busy() else { return false }
+        notice = "Another memory is being created right now. You can \(what) when it's done."; return true
+    }
+
+    func startSample(_ sample: Samples.Item) {
+        if busy("try the sample") { return }
+        let fileManager = FileManager.default, title = "\(sample.title) (sample)"
+        var placeDir = Brand.places.appendingPathComponent("sample-\(sample.id)"), number = 2
+        while fileManager.fileExists(atPath: placeDir.path) { placeDir = Brand.places.appendingPathComponent("sample-\(sample.id) \(number)"); number += 1 }
+        let files = PlaceFiles(placeDir.path), video = URL(fileURLWithPath: files.sampleVideo, isDirectory: false)
+        try? fileManager.createDirectory(atPath: files.capture, withIntermediateDirectories: true)
+        let info = PlaceInfo(title: title, video: video.path, created: Date(), sample: sample.id, allFrames: true)
+        try? JSONEncoder().encode(info).write(to: URL(fileURLWithPath: files.placeJSON))
+        if let thumb = Samples.thumb(sample.id) { try? fileManager.copyItem(at: thumb, to: URL(fileURLWithPath: files.thumb)) }
+        let p = place(placeDir); reload()
+        screen = .working(p); job.start(video: video, dir: placeDir)
+    }
+
+    /// Finishing an interrupted place (completed steps are skipped).
+    func resume(_ p: Place) {
+        if busy("continue “\(p.title)”") { return }
+        // sample: the video may be missing - the "sample" step downloads it
+        guard let video = p.video, FileManager.default.fileExists(atPath: video) || p.sample != nil else {
+            job.failedStep = .step(.frames); screen = .working(p); return
+        }
+        screen = .working(p); job.start(video: URL(fileURLWithPath: video), dir: p.dir)
+    }
+
+    func open(_ p: Place) {
+        if !p.supported { notice = "“\(p.title)” wasn't made with Memorooms, so it can't be opened here."; return }
+        if p.done {
+            screen = .viewing(p)
+        } else if job.running {
+            if job.isFor(p) { screen = .working(p) } else { notice = "Another memory is being created right now. You can continue “\(p.title)” when it's done." }
+        } else {
+            job.show(p.dir); screen = .working(p)                             // not started: “Continue” / “Try again” on the place screen
+        }
+    }
+
+    /// Rename: the file in the library (file name = memory name; foreign splat - also its state folder) and title in the working folder's
+    /// place.json (the result's name on publishing, when the memory is still processing). The working folder is unchanged.
+    func rename(_ p: Place, to name: String) {
+        let newTitle = name.trimmingCharacters(in: .whitespacesAndNewlines), fileManager = FileManager.default
+        guard !newTitle.isEmpty, newTitle != p.title else { return }
+        if let file = p.file {
+            let newFile = Library.freeURL(newTitle, except: file)
+            guard (try? fileManager.moveItem(at: file, to: newFile)) != nil else { notice = "Could not rename “\(p.title)”."; return }
+            let isImported = p.dir.deletingLastPathComponent().standardizedFileURL == Brand.imported.standardizedFileURL
+            if isImported, fileManager.fileExists(atPath: p.dir.path) {
+                try? fileManager.moveItem(at: p.dir, to: Brand.imported.appendingPathComponent(newFile.lastPathComponent))
+            }
+        }
+        if fileManager.fileExists(atPath: p.files.placeJSON) {
+            let placeJSON = URL(fileURLWithPath: p.files.placeJSON)           // only the name; the rest (sample, allFrames) unchanged
+            var info = PlaceInfo.load(p.dir) ?? PlaceInfo(title: newTitle, video: p.video ?? "", created: p.created)
+            info.title = newTitle
+            try? JSONEncoder().encode(info).write(to: placeJSON)
+        }
+        reload()
+    }
+
+    /// To the Trash: the library file and the working folder (or a foreign splat's state folder).
+    func trash(_ p: Place) {
+        let fileManager = FileManager.default
+        if let file = p.file { try? fileManager.trashItem(at: file, resultingItemURL: nil) }
+        if fileManager.fileExists(atPath: p.dir.path) { try? fileManager.trashItem(at: p.dir, resultingItemURL: nil) }
+        reload()
+    }
+
+    func notify(_ title: String, _ body: String) {
+        guard Bundle.main.bundleIdentifier != nil, !NSApp.isActive else { return }
+        let content = UNMutableNotificationContent(); content.title = title; content.body = body; content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+    }
+}

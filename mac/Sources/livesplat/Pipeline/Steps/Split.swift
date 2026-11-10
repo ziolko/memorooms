@@ -3,7 +3,7 @@
 // matches the neighbor's depth within 5 %. Good frame: agreement >= THR or no frames to compare with. Training on all good ones.
 // Outlier poses: a frame farther than max(OUT_K × median, OUT_M m) from the median of camera positions in a symmetric window ±OUT_S s
 // (at least OUT_N frames on each side) is a wrong SfM registration (sudden jumps) and is excluded.
-// Writes <D>/session/good_frames.json, <D>/session/split.json ({"train": [...]}). Computation in Float32.
+// Writes <place>/session/good_frames.json, <place>/session/split.json ({"train": [...]}). Computation in Float32.
 import Foundation
 
 enum Split {
@@ -35,12 +35,12 @@ enum Split {
         return d.withUnsafeBytes { b in (0..<n).map { Float(b.loadUnaligned(fromByteOffset: 2 * $0, as: UInt16.self)) / 1000 } }
     }
 
-    static func run(D: String) throws {
-        let sessionDir = "\(D)/session"
-        let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(sessionDir)/index.json")))
+    static func run(placeDir: String) throws {
+        let files = PlaceFiles(placeDir)
+        let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionIndex)))
         let W = index.tex[0], H = index.tex[1], N = index.images.count
         let fx = Float(index.K[0]), fy = Float(index.K[1]), cx = Float(index.K[2]), cy = Float(index.K[3])
-        let Z = try index.images.map { try readDepth("\(sessionDir)/depth/da3p/\($0.name.dropLast(4)).bin", W * H) }
+        let Z = try index.images.map { try readDepth(files.depthDA3PFile($0.name.dropLast(4)), W * H) }
         let M = index.images.map { $0.c2w.map { Float($0) } }                     // c2w by rows (4×4)
         let Mi: [[Float]] = M.map { m in                                         // inverse: [Rᵀ | -Rᵀ c]
             let R = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], c = [m[3], m[7], m[11]]
@@ -80,8 +80,8 @@ enum Split {
         let outliers = Set(poseOutliers(index.images))
         let good = (0..<N).filter { (agreement[$0] == nil || agreement[$0]! >= THR) && !outliers.contains($0) }
         var agreementByName = [String: Double?](); for k in 0..<N { agreementByName[index.images[k].name] = agreement[k] }
-        try JSONEncoder().encode(GoodFrames(good: good.map { index.images[$0].name }, agree: agreementByName, thr: THR)).write(to: URL(fileURLWithPath: "\(sessionDir)/good_frames.json"))
-        try JSONSerialization.data(withJSONObject: ["train": good]).write(to: URL(fileURLWithPath: "\(sessionDir)/split.json"))
+        try JSONEncoder().encode(GoodFrames(good: good.map { index.images[$0].name }, agree: agreementByName, thr: THR)).write(to: URL(fileURLWithPath: files.goodFrames))
+        try JSONSerialization.data(withJSONObject: ["train": good]).write(to: URL(fileURLWithPath: files.splitJSON))
         let a = agreement.compactMap { $0 }.sorted(); let percentile = { (p: Double) in a.isEmpty ? .nan : a[Int(p * Double(a.count - 1))] }
         print(String(format: "DONE: agreement p10/p50/p90 %.2f/%.2f/%.2f; without comparison %d; outlier poses %d%@; good frames (>= %.1f): %d/%d", percentile(0.1), percentile(0.5), percentile(0.9),
                      N - a.count, outliers.count, outliers.isEmpty ? "" : " (" + outliers.sorted().map { index.images[$0].name } .joined(separator: ", ") + ")", THR, good.count, N))

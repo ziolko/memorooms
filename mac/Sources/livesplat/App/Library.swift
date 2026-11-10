@@ -63,13 +63,13 @@ enum Library {
         return meta
     }
 
-    /// Header comments for the memory from working folder D (from session/index.json); created - date the splat was generated.
-    static func comments(D: String, created: Date = Date()) -> [String] {
+    /// Header comments for the memory from its working folder (from session/index.json); created - date the splat was generated.
+    static func comments(placeDir: String, created: Date = Date()) -> [String] {
         let iso = ISO8601DateFormatter()
-        var lines = ["memorooms.id \(URL(fileURLWithPath: D).lastPathComponent)", "memorooms.created \(iso.string(from: created))"]
-        if let recordedDate = recorded(D: D) { lines.append("memorooms.recorded \(iso.string(from: recordedDate))") }
-        if Samples.of(D) != nil { lines.append("memorooms.credit Sample, not recorded by Memorooms: \(Samples.credit), CC BY 4.0, \(Samples.projectURL.absoluteString)") }
-        if let indexData = try? Data(contentsOf: URL(fileURLWithPath: "\(D)/session/index.json")),
+        var lines = ["memorooms.id \(URL(fileURLWithPath: placeDir).lastPathComponent)", "memorooms.created \(iso.string(from: created))"]
+        if let recordedDate = recorded(placeDir: placeDir) { lines.append("memorooms.recorded \(iso.string(from: recordedDate))") }
+        if Samples.of(placeDir) != nil { lines.append("memorooms.credit Sample, not recorded by Memorooms: \(Samples.credit), CC BY 4.0, \(Samples.projectURL.absoluteString)") }
+        if let indexData = try? Data(contentsOf: URL(fileURLWithPath: PlaceFiles(placeDir).sessionIndex)),
            let index = try? JSONDecoder().decode(Session.Index.self, from: indexData),
            let firstImage = index.images.first {
             lines.append("memorooms.start " + firstImage.c2w.prefix(12).map { String(format: "%.6f", $0) }.joined(separator: " "))
@@ -78,11 +78,10 @@ enum Library {
         return lines
     }
 
-    /// Recording date of the memory from working folder D (order: date in the video, iPhone session name, photo EXIF, place.json).
-    static func recorded(D: String) -> Date? {
-        let placeJSON = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/place.json")))) as? [String: Any]
-        let videoJSON = { (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json")))) as? [String: Any] }
-        let video = (placeJSON?["video"] as? String ?? videoJSON()?["source"] as? String).map { Paths.relocate($0, D: D) }
+    /// Recording date of the memory from its working folder (order: date in the video, iPhone session name, photo EXIF, place.json).
+    static func recorded(placeDir: String) -> Date? {
+        let placeInfo = PlaceInfo.load(placeDir)
+        let video = (placeInfo?.video ?? (try? Frames.Video.load(PlaceFiles(placeDir).videoJSON))?.source).map { Paths.relocate($0, placeDir: placeDir) }
         var isDir: ObjCBool = false
         if let video, FileManager.default.fileExists(atPath: video, isDirectory: &isDir) {
             if isDir.boolValue {                                                  // photo directory: EXIF of the first one
@@ -95,12 +94,12 @@ enum Library {
                 }
             } else if let date = movieDate(URL(fileURLWithPath: video)) { return date }
         }
-        let folderName = URL(fileURLWithPath: D).lastPathComponent              // recording from the app: ios-YYYYMMDD-HHMM (recording start)
+        let folderName = URL(fileURLWithPath: placeDir).lastPathComponent       // recording from the app: ios-YYYYMMDD-HHMM (recording start)
         if folderName.hasPrefix("ios-") {
             let formatter = DateFormatter(); formatter.dateFormat = "yyyyMMdd-HHmm"; formatter.locale = Locale(identifier: "en_US_POSIX")
             if let date = formatter.date(from: String(folderName.dropFirst(4).prefix(13))) { return date }
         }
-        if let created = placeJSON?["created"] as? Double { return Date(timeIntervalSinceReferenceDate: created) }   // PlaceInfo.created (JSONEncoder: seconds since 2001)
+        if let created = placeInfo?.created { return created }
         return nil
     }
 
@@ -116,9 +115,9 @@ enum Library {
         return out
     }
 
-    /// Eye height (world units) for splat m from the cameras of recording D (session/index.json): Walker.calibrate; nil without cameras.
-    static func eye(_ model: Gaussians, D: String) -> Double? {
-        guard let indexData = try? Data(contentsOf: URL(fileURLWithPath: "\(D)/session/index.json")),
+    /// Eye height (world units) for splat m from the cameras of the recording (session/index.json): Walker.calibrate; nil without cameras.
+    static func eye(_ model: Gaussians, placeDir: String) -> Double? {
+        guard let indexData = try? Data(contentsOf: URL(fileURLWithPath: PlaceFiles(placeDir).sessionIndex)),
               let index = try? JSONDecoder().decode(Session.Index.self, from: indexData),
               !index.images.isEmpty else { return nil }
         return Walker(means: model.meansHost(), opac: model.opacHost(), ls: model.lsHost()).calibrate(poses: index.images.map { $0.c2w })
@@ -135,9 +134,9 @@ enum Library {
         return url
     }
 
-    /// Library file of the memory from working folder D (by id in the header), nil = none.
-    static func file(for D: String) -> URL? {
-        let id = URL(fileURLWithPath: D).lastPathComponent
+    /// Library file of the memory from its working folder (by id in the header), nil = none.
+    static func file(for placeDir: String) -> URL? {
+        let id = URL(fileURLWithPath: placeDir).lastPathComponent
         return plys().first { readHeaderMeta($0.path).id == id }
     }
 
@@ -146,15 +145,15 @@ enum Library {
             .filter { $0.pathExtension.lowercased() == "ply" && !$0.lastPathComponent.hasPrefix(".") }
     }
 
-    /// Training result from D/splat into the library: header with metadata already present (training) - move; result without metadata (written by
+    /// Training result from <place>/splat into the library: header with metadata already present (training) - move; result without metadata (written by
     /// older versions) - copy with appended comments (streamed), then delete the original. Name: title from place.json (Result.name).
-    @discardableResult static func publish(D: String) throws -> URL? {
-        guard let src = Result.find(D) else { return nil }
-        let fileManager = FileManager.default, dst = freeURL(Result.name(D))
-        if readHeaderMeta(src).id == URL(fileURLWithPath: D).lastPathComponent { try fileManager.moveItem(atPath: src, toPath: dst.path); return dst }
+    @discardableResult static func publish(placeDir: String) throws -> URL? {
+        guard let src = Result.find(placeDir) else { return nil }
+        let fileManager = FileManager.default, dst = freeURL(Result.name(placeDir))
+        if readHeaderMeta(src).id == URL(fileURLWithPath: placeDir).lastPathComponent { try fileManager.moveItem(atPath: src, toPath: dst.path); return dst }
         let made = (try? fileManager.attributesOfItem(atPath: src)[.modificationDate] as? Date) ?? Date()   // result without metadata: file modification date
-        let eyeHeight = (try? Gaussians(ply: src)).flatMap { eye($0, D: D) }        // result without metadata: eye height from the loaded splat
-        try addComments(src: src, dst: dst.path, comments(D: D, created: made) + eyeComment(eyeHeight))
+        let eyeHeight = (try? Gaussians(ply: src)).flatMap { eye($0, placeDir: placeDir) } // result without metadata: eye height from the loaded splat
+        try addComments(src: src, dst: dst.path, comments(placeDir: placeDir, created: made) + eyeComment(eyeHeight))
         try fileManager.removeItem(atPath: src)
         return dst
     }

@@ -5,7 +5,7 @@
 //     pairs: temporal neighbors (±4, ±12) and from other loops (position < PAIR_D m, direction < PAIR_A°, gap > 60 frames);
 //   - grid smoothness (W_SM) and a weak prior c = 0 (W_0).
 // Pixel and point samples drawn with SplitMix64; gradients computed by hand (exact analytic gradients, including the path
-// through the position of the hit pixel in frame j). Writes <D>/session/depth/da3c/<frame>.bin (uint16 mm + source byte: 2 = COLMAP point
+// through the position of the hit pixel in frame j). Writes <place>/session/depth/da3c/<frame>.bin (uint16 mm + source byte: 2 = COLMAP point
 // within radius SRC_R px, 1 = interpolated depth).
 import Foundation
 import Metal
@@ -127,16 +127,16 @@ enum DepthCons {
 
     struct Params { var W, H, GW, GH: Int32; var fx, fy, cx, cy, sc, sp, gate: Float }
 
-    static func run(D: String) throws {
-        let sessionDir = "\(D)/session", inDir = "\(sessionDir)/depth/da3p", outDir = "\(sessionDir)/depth/da3c", t0 = Date()
-        let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(sessionDir)/index.json")))
-        let good = Set(try JSONDecoder().decode(Split.GoodFrames.self, from: Data(contentsOf: URL(fileURLWithPath: "\(sessionDir)/good_frames.json"))).good)
-        let pointsByName = try JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: "\(sessionDir)/points.json")))
+    static func run(placeDir: String) throws {
+        let files = PlaceFiles(placeDir), outDir = files.depthDA3C, t0 = Date()
+        let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionIndex)))
+        let good = Set(try JSONDecoder().decode(Split.GoodFrames.self, from: Data(contentsOf: URL(fileURLWithPath: files.goodFrames))).good)
+        let pointsByName = try JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionPoints)))
         let images = index.images.filter { good.contains($0.name) }, N = images.count
         let W0 = index.tex[0], H0 = index.tex[1], W = W0 / DS, H = H0 / DS
         var Z = [Float](repeating: 0, count: N * W * H)
         for (i, im) in images.enumerated() {
-            let z = try Split.readDepth("\(inDir)/\(im.name.dropLast(4)).bin", W0 * H0)
+            let z = try Split.readDepth(files.depthDA3PFile(im.name.dropLast(4)), W0 * H0)
             for y in 0..<H { for x in 0..<W { Z[i * W * H + y * W + x] = z[(y * DS + DS / 2) * W0 + x * DS + DS / 2] } }   // center of the DS×DS block
         }
         let M = images.map { $0.c2w }
@@ -226,7 +226,7 @@ enum DepthCons {
         let grid = G.floats(nG)
         for (i, im) in images.enumerated() {
             let base = im.name.dropLast(4)
-            let z = try Split.readDepth("\(inDir)/\(base).bin", W0 * H0)
+            let z = try Split.readDepth(files.depthDA3PFile(base), W0 * H0)
             var nearPoint = [Bool](repeating: false, count: W0 * H0)
             for p in pointsByName[im.name] ?? [] { nearPoint[min(max(Int(p[1]), 0), H0 - 1) * W0 + min(max(Int(p[0]), 0), W0 - 1)] = true }
             nearPoint = Masks.dilate(nearPoint, W0, H0, 2 * SRC_R + 1)
@@ -245,7 +245,7 @@ enum DepthCons {
                     }
                 }
             }
-            try out.write(to: URL(fileURLWithPath: "\(outDir)/\(base).bin"))
+            try out.write(to: URL(fileURLWithPath: files.depthDA3CFile(base)))
         }
         print(String(format: "DONE: %@: %d frames; %.0f s", outDir, N, Date().timeIntervalSince(t0)))
     }

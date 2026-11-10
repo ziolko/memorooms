@@ -18,7 +18,7 @@ final class PhotoStream {
     let free = DispatchSemaphore(value: PhotoStream.SLOTS), ready = DispatchSemaphore(value: 0)
     var thread: Thread? = nil
 
-    init(S: String, names: [String], schedule: [Int], W: Int, H: Int, rsm: Float, win: Int) {
+    init(files: PlaceFiles, names: [String], schedule: [Int], W: Int, H: Int, rsm: Float, win: Int) {
         self.W = W; self.H = H; let gpu = GPU.shared
         let targetPixels = PhotoStream.TARGET_W * PhotoStream.TARGET_H
         slots = (0..<PhotoStream.SLOTS).map { _ in
@@ -30,7 +30,7 @@ final class PhotoStream {
             for (step, frame) in schedule.enumerated() {
                 self.free.wait()
                 let slot = step % PhotoStream.SLOTS
-                self.slots[slot].hasX = PhotoStream.prepare(S, names[frame], self.slots[slot], W, H, rsm, win)
+                self.slots[slot].hasX = PhotoStream.prepare(files, names[frame], self.slots[slot], W, H, rsm, win)
                 self.ready.signal()
             }
         }
@@ -42,16 +42,16 @@ final class PhotoStream {
     func release() { free.signal() }
 
     /// Prepares a frame into a set; returns whether there is an XYZ target.
-    static func prepare(_ sessionDir: String, _ name: String, _ slot: Slot, _ W: Int, _ H: Int, _ rangeSmooth: Float, _ win: Int) -> Bool {
+    static func prepare(_ files: PlaceFiles, _ name: String, _ slot: Slot, _ W: Int, _ H: Int, _ rangeSmooth: Float, _ win: Int) -> Bool {
         let n = W * H
         let rgb = slot.photo.ptr(UInt8.self)
-        loadPhoto("\(sessionDir)/frames/\(name).jpg", into: rgb, W, H)
-        loadMask("\(sessionDir)/masks/\(name).png", into: slot.mask.ptr(UInt8.self), W, H)
+        loadPhoto(files.sessionFrame(name), into: rgb, W, H)
+        loadMask(files.sessionMask(name), into: slot.mask.ptr(UInt8.self), W, H)
         var weights = smoothnessWeights(rgb, W, H, rangeSmooth)
         let freeDepth = slot.freeSpaceDepth.ptr(Float.self); memset(freeDepth, 0, TARGET_W * TARGET_H * 4)
         // da3c file: DEPTH_W×DEPTH_H UInt16 depth in mm, then DEPTH_W×DEPTH_H bytes (1 = interpolated pixel)
         let depthPixels = DEPTH_W * DEPTH_H
-        if let da3c = FileManager.default.contents(atPath: "\(sessionDir)/depth/da3c/\(name).bin"), da3c.count >= depthPixels * 3 {
+        if let da3c = FileManager.default.contents(atPath: files.depthDA3CFile(name)), da3c.count >= depthPixels * 3 {
             da3c.withUnsafeBytes { bytes in                                     // da3c depth (including uncertain) for the free-space penalty, 320×240
                 for y in 0..<TARGET_H { for x in 0..<TARGET_W {
                     let src = (y * 2) * DEPTH_W + x * 2
@@ -70,9 +70,9 @@ final class PhotoStream {
         }
         weights.withUnsafeBytes { _ = memcpy(slot.rangeWeights.contents(), $0.baseAddress!, $0.count) }
         // XYZ target: prior depth + confidence (16-bit PNG alpha), depth edges excluded, 320×240
-        guard let prior = FileManager.default.contents(atPath: "\(sessionDir)/depth/prior/\(name).bin") else { return false }
+        guard let prior = FileManager.default.contents(atPath: files.depthPriorFile(name)) else { return false }
         let z = prior.withUnsafeBytes { b in (0..<depthPixels).map { Float(b.loadUnaligned(fromByteOffset: 2 * $0, as: UInt16.self)) / 1000 } }
-        let confidence = loadConfidence("\(sessionDir)/depth/prior_conf/\(name).png")
+        let confidence = loadConfidence(files.depthPriorConfFile(name))
         let edge = depthEdges(z)
         let targetZ = slot.targetDepth.ptr(Float16.self), targetConf = slot.targetConfidence.ptr(Float16.self)
         for y in 0..<TARGET_H { for x in 0..<TARGET_W {

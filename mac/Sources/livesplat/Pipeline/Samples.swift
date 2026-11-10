@@ -22,10 +22,9 @@ enum Samples {
     static var all: [Item] { SampleManifest.samples }
     static func item(_ id: String) -> Item? { all.first { $0.id == id } }
 
-    /// The sample place D is made from (place.json "sample"), otherwise nil.
-    static func of(_ D: String) -> Item? {
-        let placeJSON = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/place.json")))) as? [String: Any]
-        return (placeJSON?["sample"] as? String).flatMap(item)
+    /// The sample the place is made from (place.json "sample"), otherwise nil.
+    static func of(_ placeDir: String) -> Item? {
+        PlaceInfo.load(placeDir)?.sample.flatMap(item)
     }
     /// Sample thumbnail (in the app bundle; from the command line - from the source tree).
     static func thumb(_ id: String) -> URL? {
@@ -34,12 +33,12 @@ enum Samples {
         return FileManager.default.fileExists(atPath: u.path) ? u : nil
     }
 
-    /// "sample" step: the sample video to <D>/capture/video.mov (progress by bytes). Parts in <D>/capture/.download are kept after their
+    /// "sample" step: the sample video to <place>/capture/video.mov (progress by bytes). Parts in <place>/capture/.download are kept after their
     /// sum is verified, so an interrupted download resumes from the first missing one.
-    static func run(D: String) throws {
-        guard let sample = of(D) else { print("not a sample: \(D)"); return }
-        let fileManager = FileManager.default, captureDir = "\(D)/capture", partsDir = "\(captureDir)/.download"
-        let out = URL(fileURLWithPath: "\(captureDir)/video.mov")
+    static func run(placeDir: String) throws {
+        guard let sample = of(placeDir) else { print("not a sample: \(placeDir)"); return }
+        let files = PlaceFiles(placeDir), fileManager = FileManager.default, partsDir = "\(files.capture)/.download"
+        let out = URL(fileURLWithPath: files.sampleVideo)
         if fileManager.fileExists(atPath: out.path) { print("video exists: \(out.path)"); return }
         try fileManager.createDirectory(atPath: partsDir, withIntermediateDirectories: true)
         func isDownloaded(_ part: ModelManifest.Part) -> Bool {

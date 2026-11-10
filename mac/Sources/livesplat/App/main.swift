@@ -42,14 +42,14 @@ do {
             return receiver
         }
         withExtendedLifetime(receiver) { RunLoop.main.run() }
-    case "run" where args.count == 4: try Pipeline.run(src: args[2], D: args[3])
+    case "run" where args.count == 4: try Pipeline.run(src: args[2], placeDir: args[3])
     case "library-recorded" where args.count == 2:                             // one-off: recording date in library file headers
         let iso = ISO8601DateFormatter()
         for file in Library.plys() {
             let meta = Library.readHeaderMeta(file.path)
             guard meta.recorded == nil, let id = meta.id else { continue }
-            let D = Brand.places.appendingPathComponent(id).path
-            guard FileManager.default.fileExists(atPath: D), let recorded = Library.recorded(D: D) else {
+            let placeDir = Brand.places.appendingPathComponent(id).path
+            guard FileManager.default.fileExists(atPath: placeDir), let recorded = Library.recorded(placeDir: placeDir) else {
                 print("skipped: \(file.lastPathComponent)")
                 continue
             }
@@ -57,29 +57,29 @@ do {
             print("\(file.lastPathComponent): recorded \(recorded)")
         }
     case "cleanup" where args.count >= 3:                                     // clean up places (as after pipeline steps; Pipeline.swift Cleanup)
-        for D in args.dropFirst(2) { print(String(format: "%@: %.2f GB", D, Double(Cleanup.run(D)) / 1e9)) }
-    case "models" where args.count == 2: try ModelStore.run()               // download missing CoreML models
-    case "sample" where args.count == 3: try Samples.run(D: args[2])        // Zip-NeRF sample video into <D>/capture (Samples.swift)
-    case "frames" where args.count == 4: try await Frames.run(src: args[2], D: args[3])
-    case "masks" where args.count == 3: try Masks.run(D: args[2])
-    case "colmap" where args.count == 3: try Colmap.run(D: args[2])
-    case "scale" where args.count == 3: try Scale.run(D: args[2])
-    case "session" where args.count == 3: try Session.run(D: args[2])
-    case "split" where args.count == 3: try Split.run(D: args[2])
-    case "depth" where args.count == 3: try Depth.run(D: args[2])
-    case "init" where args.count == 3: try Init.run(D: args[2])
-    case "train" where args.count >= 3:                                         // train <D> [steps [output dir]]
+        for placeDir in args.dropFirst(2) { print(String(format: "%@: %.2f GB", placeDir, Double(Cleanup.run(placeDir)) / 1e9)) }
+    case Pipeline.Step.models.command where args.count == 2: try ModelStore.run()               // download missing CoreML models
+    case Pipeline.Step.sample.command where args.count == 3: try Samples.run(placeDir: args[2])        // Zip-NeRF sample video into <D>/capture (Samples.swift)
+    case Pipeline.Step.frames.command where args.count == 4: try await Frames.run(src: args[2], placeDir: args[3])
+    case Pipeline.Step.masks.command where args.count == 3: try Masks.run(placeDir: args[2])
+    case Pipeline.Step.colmap.command where args.count == 3: try Colmap.run(placeDir: args[2])
+    case Pipeline.Step.scale.command where args.count == 3: try Scale.run(placeDir: args[2])
+    case Pipeline.Step.session.command where args.count == 3: try Session.run(placeDir: args[2])
+    case Pipeline.Step.split.command where args.count == 3: try Split.run(placeDir: args[2])
+    case Pipeline.Step.depth.command where args.count == 3: try Depth.run(placeDir: args[2])
+    case Pipeline.Step.initSplat.command where args.count == 3: try Init.run(placeDir: args[2])
+    case Pipeline.Step.train.command where args.count >= 3:                                         // train <D> [steps [output dir]]
         // without a step count: derived from the frame count (Trainer.steps), result <place name>.ply
-        let D = args[2]
+        let placeDir = args[2]
         let hasStepCount = args.count > 3
-        let trainer = try Trainer(D: D)
+        let trainer = try Trainer(placeDir: placeDir)
         let frameCount = trainer.train.count
         let steps = hasStepCount ? Int(args[3])! : Trainer.steps(frames: frameCount)
         print("\(steps) steps (\(String(format: "%.1f", Double(steps) / Double(frameCount))) passes per frame)")
-        let outDir = args.count > 4 ? args[4] : "\(D)/splat"
-        let resultName = hasStepCount ? nil : Result.name(D)
-        try trainer.run(steps: steps, out: outDir, name: resultName, comments: Library.comments(D: D))
-    case "depth-cons" where args.count == 3: try DepthCons.run(D: args[2])
+        let outDir = args.count > 4 ? args[4] : PlaceFiles(placeDir).splatDir
+        let resultName = hasStepCount ? nil : Result.name(placeDir)
+        try trainer.run(steps: steps, out: outDir, name: resultName, comments: Library.comments(placeDir: placeDir))
+    case Pipeline.Step.depthCons.command where args.count == 3: try DepthCons.run(placeDir: args[2])
     case "debug-colmap-points" where args.count == 4:                           // COLMAP model -> points_colmap.json (reader check)
         try Colmap.writePoints(try Colmap.load(args[2]), args[3])
     case "compare-poses" where args.count == 4: try Compare.poses(args[2], args[3])   // camera poses of two COLMAP models (regression test)
@@ -149,10 +149,10 @@ do {
             print(report.text.split(separator: "\n").prefix(22).joined(separator: "\n"))   // first 22 lines
         }
     case "colmap-finish" where args.count == 3:                                // model in <D>/colmap/sparse/* -> model, points_colmap.json, lens in video.json (end of the colmap step)
-        let D = args[2]
-        var video = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))) as! [String: Any]
-        let keyframes = try JSONDecoder().decode(Masks.Keyframes.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/keyframes.json")))
-        try Colmap.finish(D: D, video: &video, nKey: keyframes.key.count, f0: video["f"] as! Double)
+        let placeDir = args[2]
+        let video = try Frames.Video.load(PlaceFiles(placeDir).videoJSON)
+        let keyframes = try JSONDecoder().decode(Masks.Keyframes.self, from: Data(contentsOf: URL(fileURLWithPath: PlaceFiles(placeDir).keyframesJSON)))
+        try Colmap.finish(placeDir: placeDir, nKey: keyframes.key.count, f0: video.f)
     case "mapper" where args.count >= 4: try Mapper.run(db: args[2], out: args[3], f0: args.count > 4 ? Double(args[4]) : nil)   // database with features and matches -> model
     case "sift-db" where args.count >= 4:                                       // sift-db <db> <images> [masks]: SIFT features on the GPU -> database
         let masks = args.count > 4 ? args[4] : nil

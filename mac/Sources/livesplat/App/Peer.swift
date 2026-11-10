@@ -162,7 +162,7 @@ final class PeerSession: @unchecked Sendable {
             let id = URL(fileURLWithPath: header.session).lastPathComponent
             guard !id.isEmpty, !id.hasPrefix(".") else { drop("bad session name “\(header.session)”"); return }
             session = id
-            let captureDir = base.appendingPathComponent(id).appendingPathComponent("capture")
+            let captureDir = URL(fileURLWithPath: PlaceFiles(base.appendingPathComponent(id).path).capture, isDirectory: true)
             try? FileManager.default.createDirectory(at: captureDir, withIntermediateDirectories: true); dir = captureDir
         }
         guard let dir else { return }
@@ -218,7 +218,7 @@ final class PeerSession: @unchecked Sendable {
         let videoName = ["video.mov", "back.mov"].first { names.contains($0) }
             ?? names.first { ["mov", "mp4"].contains(($0 as NSString).pathExtension.lowercased()) }
         guard let videoName else { return false }
-        let placeJSON = place.appendingPathComponent("place.json")
+        let placeJSON = URL(fileURLWithPath: PlaceFiles(place.path).placeJSON, isDirectory: false)
         if !FileManager.default.fileExists(atPath: placeJSON.path) {
             try? JSONEncoder().encode(PlaceInfo(title: session, video: dir.appendingPathComponent(videoName).path, created: Date())).write(to: placeJSON)
         }

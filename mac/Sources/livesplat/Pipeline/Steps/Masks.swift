@@ -4,7 +4,7 @@
 // - person mask: Mask2Former COCO panoptic swin-tiny in CoreML (mac/convert/mask2former.py; input: 640×480 bicubic,
 //   384×384 bilinear, ImageNet normalization), “person” class share > 0.5 or person = top-scoring class, dilated by a DIL px ellipse;
 //   padding bands are cut out too. Mirrors are not cut out.
-// Writes <D>/keyframes.json ({"key": [...]}), <D>/masks/f_<n>.png (640×480, 255 = pixel used).
+// Writes <place>/keyframes.json ({"key": [...]}), <place>/masks/f_<n>.png (640×480, 255 = pixel used).
 import CoreML
 import Foundation
 
@@ -19,11 +19,10 @@ enum Masks {
     static let THR = 0.5, DIL = 19
     /// All frames are keyframes, no selection: explicitly in place.json ("allFrames": Zip-NeRF examples, photo folders) or the source
     /// is a photo folder - instead of relying on the frame rate (5 fps gives step 1 only by accident; a video made from photos at 8 fps would lose half).
-    static func allFrames(_ D: String, _ video: Frames.Video) -> Bool {
-        let j = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/place.json")))) as? [String: Any]
-        if j?["allFrames"] as? Bool == true { return true }
+    static func allFrames(_ placeDir: String, _ video: Frames.Video) -> Bool {
+        if PlaceInfo.load(placeDir)?.allFrames == true { return true }
         var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: Paths.relocate(video.source, D: D), isDirectory: &isDir) && isDir.boolValue
+        return FileManager.default.fileExists(atPath: Paths.relocate(video.source, placeDir: placeDir), isDirectory: &isDir) && isDir.boolValue
     }
 
     struct Keyframes: Codable { let key: [Int] }
@@ -89,14 +88,14 @@ enum Masks {
         return try MLModel(contentsOf: compiled, configuration: cfg)
     }
 
-    static func run(D: String) throws {
-        let data = try Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))
-        let video = try JSONDecoder().decode(Frames.Video.self, from: data); let frames = video.frames
-        let all = allFrames(D, video), (step, win) = all ? (1, 1) : steps(frames), key = select(frames.map { $0.sharp }, step: step, win: win)
-        try JSONEncoder().encode(Keyframes(key: key)).write(to: URL(fileURLWithPath: "\(D)/keyframes.json"))
+    static func run(placeDir: String) throws {
+        let files = PlaceFiles(placeDir)
+        let video = try Frames.Video.load(files.videoJSON); let frames = video.frames
+        let all = allFrames(placeDir, video), (step, win) = all ? (1, 1) : steps(frames), key = select(frames.map { $0.sharp }, step: step, win: win)
+        try JSONEncoder().encode(Keyframes(key: key)).write(to: URL(fileURLWithPath: files.keyframesJSON))
         print("keyframes: \(key.count) of \(frames.count)" + (all ? " (all: example or photos)" : ""))
-        try FileManager.default.createDirectory(atPath: "\(D)/masks", withIntermediateDirectories: true)
-        let valid = try Image8.read("\(D)/valid.png", channels: 1)
+        try FileManager.default.createDirectory(atPath: files.masksDir, withIntermediateDirectories: true)
+        let valid = try Image8.read(files.validPNG, channels: 1)
         var isBand = [Bool](repeating: false, count: 640 * 480)                 // nearest neighbor: pixel (3x, 3y)
         for y in 0..<480 { for x in 0..<640 { isBand[y * 640 + x] = valid.px[(y * valid.h / 480) * valid.w + x * valid.w / 640] < 128 } }
         let model = try loadModel("Mask2FormerPerson")
@@ -104,14 +103,14 @@ enum Masks {
         let t0 = Date(); var maskedShareSum = 0.0
         let input = try MLMultiArray(shape: [1, 3, 384, 384], dataType: .float32)
         for (n, k) in key.enumerated() {
-            let im = try Image8.read("\(D)/video/\(frames[k].file)")
+            let im = try Image8.read(files.frame(frames[k].file))
             let x = Resample.resize(Resample.resize(im, 640, 480, .bicubic), 384, 384, .bilinear)
             let p = input.dataPointer.assumingMemoryBound(to: Float.self)
             for i in 0..<(384 * 384) {
                 for c in 0..<3 { p[c * 384 * 384 + i] = (Float(x.px[3 * i + 2 - c]) / 255 - mean[c]) / std[c] }   // BGR -> RGB
             }
             if let dump = ProcessInfo.processInfo.environment["LIVESPLAT_DUMP"], frames[k].file.hasPrefix(dump) {   // diagnostics: network input
-                try Data(bytes: p, count: 3 * 384 * 384 * 4).write(to: URL(fileURLWithPath: "\(D)/dump_\(dump).f32"))
+                try Data(bytes: p, count: 3 * 384 * 384 * 4).write(to: URL(fileURLWithPath: files.path("dump_\(dump).f32")))
             }
             let person: [Bool] = try autoreleasepool {                         // network output (IOSurface) released immediately, not at process end
                 let out = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["pixels": input]))
@@ -128,14 +127,14 @@ enum Masks {
             for i in 0..<(640 * 480) where isBand[i] { masked[i] = true }
             var o = Image8(w: 640, h: 480, c: 1)
             for i in 0..<(640 * 480) { o.px[i] = masked[i] ? 0 : 255 }
-            try o.write("\(D)/masks/\(frames[k].file.dropLast(4)).png")
+            try o.write(files.mask(frames[k].file))
             maskedShareSum += Double(masked.filter { $0 }.count) / Double(640 * 480)
             if n % 20 == 0 { Progress.report(Double(n) / Double(key.count)) }
             if n % 500 == 0 { print("\(n)/\(key.count); \(Int(Date().timeIntervalSince(t0))) s") }
         }
         // non-key frames are not needed in later steps (COLMAP, session, depth, training, slideshow) - deleted (disk space)
         let keep = Set(key.map { frames[$0].file }); var freed = 0
-        for f in frames where !keep.contains(f.file) { if (try? FileManager.default.removeItem(atPath: "\(D)/video/\(f.file)")) != nil { freed += 1 } }
+        for f in frames where !keep.contains(f.file) { if (try? FileManager.default.removeItem(atPath: files.frame(f.file))) != nil { freed += 1 } }
         print(String(format: "DONE: mask (person + bands) on average %.1f %% of frame; deleted non-key frames: %d; %.0f s", maskedShareSum / Double(key.count) * 100,
                      freed, Date().timeIntervalSince(t0)))
     }

@@ -1,8 +1,8 @@
 // Inter-process communication: only through dedicated files, never through logs or stdout (those are for humans only
 // and may contain anything):
-// - step process -> run: <D>/.steps/<step>.json - a separate file per step (path in LIVESPLAT_STEP_FILE, set by Pipeline): step
+// - step process -> run: <place>/.steps/<step>.json - a separate file per step (path in LIVESPLAT_STEP_FILE, set by Pipeline): step
 //   progress and error message (Progress); kept after the run (last state of the step);
-// - run -> window: <D>/status.json (RunStatus): run state, step states and times, progress of the current step, error.
+// - run -> window: <place>/status.json (RunStatus): run state, step states and times, progress of the current step, error.
 // Each file has exactly one writing process; writes are always atomic (temporary file + swap), so a reader never sees half a file.
 import Foundation
 
@@ -34,7 +34,7 @@ enum Progress {
     private static func write(_ step: Step, _ path: String) { try? JSONEncoder().encode(step).write(to: URL(fileURLWithPath: path), options: .atomic) }
 }
 
-/// Run state in <D>/status.json: written only by Pipeline.run, read by the window (Job, RunReport). Times of finished steps carry over to later
+/// Run state in <place>/status.json: written only by Pipeline.run, read by the window (Job, RunReport). Times of finished steps carry over to later
 /// runs (resuming skips them). pid: the run process - the window ignores a file from a previous run until the new one overwrites it.
 struct RunStatus: Codable {
     enum State: String, Codable { case running, done, skipped, failed, stopped }
@@ -43,14 +43,20 @@ struct RunStatus: Codable {
     var state = State.running
     var step: String? = nil                                                   // current, interrupted or failed step
     var progress = 0.0                                                        // fraction of the current step
-    var steps = [String: Step]()
+    var steps = [String: Step]()                                             // keyed by Pipeline.Step.rawValue
     var code: Int32? = nil, signal: Int32? = nil, message: String? = nil       // failed step: exit code or signal, step message
-    static func path(_ D: String) -> String { "\(D)/status.json" }
-    static func load(_ D: String) -> RunStatus? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path(D))) else { return nil }
+    /// State of a step (steps keyed by its rawValue).
+    subscript(step: Pipeline.Step) -> Step? {
+        get { steps[step.rawValue] }
+        set { steps[step.rawValue] = newValue }
+    }
+    /// The step named by `step`, nil when none or unknown.
+    var currentStep: Pipeline.Step? { step.flatMap(Pipeline.Step.init(rawValue:)) }
+    static func load(_ placeDir: String) -> RunStatus? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: PlaceFiles(placeDir).statusJSON)) else { return nil }
         return try? JSONDecoder().decode(RunStatus.self, from: data)
     }
-    func save(_ D: String) { try? JSONEncoder().encode(self).write(to: URL(fileURLWithPath: RunStatus.path(D)), options: .atomic) }
+    func save(_ placeDir: String) { try? JSONEncoder().encode(self).write(to: URL(fileURLWithPath: PlaceFiles(placeDir).statusJSON), options: .atomic) }
 }
 
 /// Resources: embedded kernels (EmbedKernels plugin); models outside the program for now: environment variable, then the current directory (project root), then the source tree
@@ -62,13 +68,13 @@ enum Paths {
         return FileManager.default.homeDirectoryForCurrentUser
     }()
     /// A path saved in place.json / video.json, but the place folder has moved (e.g. Application Support moved into the sandbox
-    /// container): the same path relative to the place folder D.
-    static func relocate(_ path: String, D: String) -> String {
+    /// container): the same path relative to the place folder.
+    static func relocate(_ path: String, placeDir: String) -> String {
         if FileManager.default.fileExists(atPath: path) { return path }
-        // ".../old/location/<place folder name>/rest" -> "<D>/rest"
-        let placeFolder = "/" + (D as NSString).lastPathComponent + "/"
+        // ".../old/location/<place folder name>/rest" -> "<placeDir>/rest"
+        let placeFolder = "/" + (placeDir as NSString).lastPathComponent + "/"
         guard let match = path.range(of: placeFolder, options: .backwards) else { return path }
-        let relocated = D + "/" + path[match.upperBound...]
+        let relocated = placeDir + "/" + path[match.upperBound...]
         return FileManager.default.fileExists(atPath: relocated) ? relocated : path
     }
     /// Project root: this file is <root>/mac/Sources/livesplat/Progress.swift.

@@ -1,0 +1,90 @@
+// Program window (livesplat without arguments) for non-technical people, in English, without jargon: start screen (choosing a video, recording
+// tips, saved places), video chosen (thumbnail, estimated time), working (4 stages instead of 10 steps, video frames on screen,
+// time remaining, details hidden), done (walking through the place, Preview.swift). Processing: `livesplat run` as a child process
+// (the same executable; state and progress from <place>/status.json - RunStatus, Progress.swift; process output only for the log view). The window is created by AppKit (a SwiftUI WindowGroup
+// in a program outside a .app bundle sometimes doesn't open a window).
+import AppKit
+import SwiftUI
+import UserNotifications
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var window: NSWindow!
+    var app: AppModel!
+    func applicationDidFinishLaunching(_ n: Notification) {
+        MainActor.assumeIsolated {
+            app = AppModel()
+            window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+            window.title = Brand.name; window.titleVisibility = .hidden; window.toolbarStyle = .unified; window.minSize = NSSize(width: 900, height: 640)
+            let host = NSHostingView(rootView: RootView().environmentObject(app).environmentObject(app.job).environmentObject(app.peer))
+            host.sceneBridgingOptions = [.toolbars]                              // SwiftUI .toolbar buttons (HomeView) in the window's title bar
+            window.contentView = host
+            window.center(); window.setFrameAutosaveName("main")
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
+            if let shotPath = ProcessInfo.processInfo.environment["LIVESPLAT_SHOT"] {   // diagnostics: window snapshot (without Metal layers) after 4 s
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [app, window] in
+                    guard let app, let size = window?.contentView?.bounds.size else { return }
+                    let screenView: AnyView = app.screen == .home ? AnyView(HomeView(scroll: false)) : AnyView(RootView())
+                    let content = screenView.environmentObject(app).environmentObject(app.job).environmentObject(app.peer)
+                        .frame(width: size.width).background(Color(nsColor: .windowBackgroundColor))
+                    let renderer = ImageRenderer(content: content); renderer.scale = 2
+                    if let image = renderer.nsImage, let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) {
+                        try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shotPath))
+                    }
+                }
+            }
+        }
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
+
+    /// Quitting during processing: a prompt; “Quit” stops the run cleanly (like Pause - finished steps are kept,
+    /// “Continue” after relaunch finishes the rest) and only then quits the app (after 10 s at most).
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            guard let app, app.job.running else { return .terminateNow }
+            let alert = NSAlert()
+            alert.messageText = "A memory is being created"
+            alert.informativeText = "If you quit now, “\(app.job.title)” stops. Everything finished so far is kept, and you can continue it the next time you open Memorooms."
+            alert.addButton(withTitle: "Keep Working"); alert.addButton(withTitle: "Quit")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            var replied = false
+            func reply() { if !replied { replied = true; NSApp.reply(toApplicationShouldTerminate: true) } }   // whichever comes first: run stopped or 10 s
+            app.job.afterStop = { reply() }
+            app.job.stop()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { reply() }
+            return .terminateLater
+        }
+    }
+    func applicationWillTerminate(_ n: Notification) { MainActor.assumeIsolated { app?.job.stop() } }
+}
+
+/// Launches the window (from main.swift).
+@MainActor func runGUI() -> Never {
+    let application = NSApplication.shared, delegate = AppDelegate()
+    application.setActivationPolicy(.regular); application.delegate = delegate
+    let menu = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()          // app menu: Hide (⌘H), Quit (⌘Q)
+    appMenu.addItem(withTitle: "Hide \(Brand.name)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+    appMenu.addItem(withTitle: "Quit \(Brand.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    appItem.submenu = appMenu; menu.addItem(appItem); application.mainMenu = menu
+    withExtendedLifetime(delegate) { application.run() }
+    exit(0)
+}
+
+struct RootView: View {
+    @EnvironmentObject var app: AppModel
+    var body: some View {
+        Group {
+            switch app.screen {
+            case .home: HomeView()
+            case .chosen(let u): ChosenView(video: u)
+            case .working(let p): WorkingView(place: p)
+            case .viewing(let p): PlaceViewer(place: p) { app.reload(); app.screen = .home }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .animation(.easeInOut(duration: 0.25), value: app.screen)
+    }
+}
