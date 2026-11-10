@@ -9,6 +9,8 @@ func usage() -> Never {
     usage:  Memorooms [gui [<D>]]         window: video selection, progress, splat preview (<D>: existing results folder)
             Memorooms run <video> <D>      whole pipeline (steps with a <D>/.done_<step> marker are skipped)
             Memorooms receive              receive recordings from an iPhone without a window (diagnostics; always active in the window)
+            Memorooms import <file>        add a .memorooms recording as a new place (like a network receive), print its folder
+                                           (MEMOROOMS_PLACES=<folder>: places elsewhere, for tests)
             Memorooms <step> ...
       cleanup <D>...        remove intermediate data of finished steps (MEMOROOMS_KEEP=1 disables cleanup)
       models                step 0: download missing CoreML models (ModelStore.swift)
@@ -39,6 +41,8 @@ do {
         }
         receiver.start()
         withExtendedLifetime(receiver) { RunLoop.main.run() }
+    case "import" where args.count == 3:                                      // .memorooms file -> new place, not started (Import.swift)
+        print(try RecordingImport.run(URL(fileURLWithPath: args[2])).path)
     case "run" where args.count == 4: try Pipeline.run(src: args[2], placeDir: args[3])
     case "library-recorded" where args.count == 2:                             // one-off: recording date in library file headers
         let iso = ISO8601DateFormatter()

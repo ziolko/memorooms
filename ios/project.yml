@@ -39,3 +39,9 @@ targets:
       properties:
         NSBonjourServices: [_memorooms._tcp]      # finding Memorooms on the Mac (Peer.swift); = PeerProtocol.service in shared/
         ITSAppUsesNonExemptEncryption: false      # system encryption only: no export compliance question on every TestFlight build
+        UTExportedTypeDeclarations:               # “Share…” in the send sheet: <session>.memorooms (RecordingPackage in shared/; also declared, with its icon, in mac/make_app.sh)
+          - UTTypeIdentifier: com.memorooms.recording
+            UTTypeDescription: Memorooms Recording
+            UTTypeConformsTo: [public.zip-archive, public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [memorooms]

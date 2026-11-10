@@ -341,7 +341,7 @@ struct PlaceViewer: View {
             if hint {
                 HStack(spacing: 26) {
                     HintItem(symbol: "hand.draw", text: "Drag to look around")
-                    HintItem(symbol: "keyboard", text: "W A S D to walk")
+                    HintItem(symbol: "keyboard", text: "W A S D or arrows to walk")
                     HintItem(symbol: "shift", text: "Hold Shift to go faster")
                     HintItem(symbol: "space", text: "Space to walk or fly")
                 }
@@ -396,7 +396,9 @@ struct InputCatcher: NSViewRepresentable {
                 guard let view = self, let window = view.window, event.window == window, let preview = view.preview,
                       !event.modifierFlags.contains(.command) else { return event }
                 let down = event.type == .keyDown, shift = event.modifierFlags.contains(.shift)
-                if let key = event.charactersIgnoringModifiers?.lowercased().first, "wsadqe".contains(key) {
+                // arrow keys act as W S A D (forward, back, step left, step right)
+                let arrow: Character? = [126: "w", 125: "s", 123: "a", 124: "d"][event.keyCode]
+                if let key = arrow ?? event.charactersIgnoringModifiers?.lowercased().first, "wsadqe".contains(key) {
                     MainActor.assumeIsolated { preview.press(key, down: down, shift: shift) }; view.onInput?(); return nil
                 }
                 guard down, !event.isARepeat else { return event }

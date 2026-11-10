@@ -3,32 +3,34 @@ import SwiftUI
 
 @main
 struct MemoroomsCaptureApp: App {
-    var body: some Scene { WindowGroup { ContentView().preferredColorScheme(.dark) } }
+    var body: some Scene { WindowGroup { ContentView() } }
 }
 
-/// One flow: Mac with Memorooms -> room recording -> sending -> done.
+/// Main screen: record a room, then send the saved recordings to Memorooms on the Mac. Recordings stay on this iPhone until the user
+/// sends them (send sheet) or deletes them. The send sheet opens by itself after a recording is saved; no Mac is searched for outside
+/// the sheet, and nothing is sent until the user taps a Mac in it.
 struct ContentView: View {
     @StateObject private var recorder = RoomRecorder()
     @StateObject private var finder = MacFinder()
-    @AppStorage("mac") private var chosen = ""
-    @AppStorage("welcomed") private var welcomed = false                     // welcome screen completed (connect or “Not now”)
     @State private var showingTips = false
-    @State private var showingMacPicker = false
+    @State private var showingCameraInfo = false                   // one-time 1× camera notice before the first recording
+    @AppStorage("cameraNoticeShown") private var cameraNoticeShown = false
+    @State private var sending: SavedRecording?                    // send sheet, open while set
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirmCancel = false                       // “Cancel” while recording: confirmation (the recording is lost)
     @State private var cameraDenied = false                        // no camera permission: ask to enable it in Settings
-
-    /// Send target: the chosen computer (only that one, even when temporarily not visible); with no choice - the first one found.
-    private var mac: MacFinder.Mac? {
-        if chosen.isEmpty { return finder.macs.first }
-        return finder.macs.first { $0.name == chosen }
-    }
+    @State private var recordingToDelete: SavedRecording?          // “Delete” on a saved recording: confirmation
 
     private var isCameraOnScreen: Bool { recorder.phase == .preparing || recorder.phase == .recording }
 
     /// Alert binding: shown while there is a start error; dismissing it clears the error.
     private var startErrorShown: Binding<Bool> {
         Binding(get: { recorder.startError != nil }, set: { if !$0 { recorder.startError = nil } })
+    }
+
+    /// Alert binding: shown while there is a save error; dismissing it clears the error.
+    private var saveErrorShown: Binding<Bool> {
+        Binding(get: { recorder.saveError != nil }, set: { if !$0 { recorder.saveError = nil } })
     }
 
     var body: some View {
@@ -40,21 +42,20 @@ struct ContentView: View {
                 .opacity(isCameraOnScreen ? 1 : 0)
                 .allowsHitTesting(false)
             switch recorder.phase {
-            case .idle where !welcomed: WelcomeView(finder: finder, chosen: $chosen, done: $welcomed)
-            case .idle: startScreen
+            case .idle: mainScreen
             case .preparing, .recording: recordingScreen
-            case .waitingForMac, .sending, .sent, .failed: sendScreen
+            case .saving: savingScreen
             }
         }
-        .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
-            recorder.finder = finder
-            if MacFinder.asked { finder.start() }                                  // local network permission: only after “Connect” or when sending
+        .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+        .onChange(of: scenePhase) {
+            if scenePhase == .active { recorder.refreshSaved() }
         }
-        .onChange(of: chosen) { recorder.preferredMac = chosen }
-        .onChange(of: scenePhase) { if scenePhase == .active { finder.refresh() } }   // after returning from the background: refresh the Mac state
+        .onChange(of: recorder.saved) {                                       // a recording just saved: offer to send it
+            if let id = recorder.justSaved, let recording = recorder.saved.first(where: { $0.id == id }) { openSend(recording) }
+        }
         .sheet(isPresented: $showingTips) { TipsSheet() }
-        .sheet(isPresented: $showingMacPicker) { MacPicker(finder: finder, chosen: $chosen) }
+        .sheet(item: $sending) { recording in SendSheet(recording: recording, recorder: recorder, finder: finder) }
         .alert("Camera access is off", isPresented: $cameraDenied) {
             Button("Open Settings") { openSettings() }
             Button("Cancel", role: .cancel) {}
@@ -62,97 +63,137 @@ struct ContentView: View {
         .alert("Could not start the camera", isPresented: startErrorShown) {
             Button("OK") {}
         } message: { Text(recorder.startError ?? "") }
+        .alert("Could not save the recording", isPresented: saveErrorShown) {
+            Button("OK") {}
+        } message: { Text(recorder.saveError ?? "") }
     }
 
     /// Recording after checking camera permission (first time: system prompt; denied: message pointing to Settings).
     private func record() {
-        recorder.preferredMac = chosen
         switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized: recorder.start()
+        case .authorized: startRecording()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { granted in
                 DispatchQueue.main.async {
-                    if granted { recorder.start() } else { cameraDenied = true }
+                    if granted { startRecording() } else { cameraDenied = true }
                 }
             }
         default: cameraDenied = true                                           // denied or restricted (Screen Time)
         }
     }
 
-    // MARK: start
+    /// Starts recording; on a phone without the 0.5× camera, first explains once (ever) that the 1× camera is used.
+    private func startRecording() {
+        if RoomRecorder.cameraWarning != nil && !cameraNoticeShown {
+            showingCameraInfo = true
+        } else {
+            recorder.start()
+        }
+    }
 
-    private var startScreen: some View {
-        VStack(spacing: 28) {
-            Spacer()
-            AppLogo()
-            VStack(spacing: 10) {
-                Text("Memorooms").font(.largeTitle.bold())
-                Text("Record a room and send it to Memorooms on your Mac.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+    // MARK: main screen
+
+    private var mainScreen: some View {
+        NavigationStack {
+            List {
+                Section { header }
+                Section { recordCard }
+                if !recorder.saved.isEmpty {                           // only recordings still to send; sent ones are on the Mac
+                    Section {
+                        ForEach(recorder.saved) { recordingRow($0) }
+                    } header: {
+                        Text("Ready to send")
+                    }
+                }
             }
-            macRow
-            VStack(spacing: 8) {                                              // no 0.5× = warning; LiDAR only when present
-                if let warning = RoomRecorder.cameraWarning {
-                    Label(warning, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.yellow)
-                        .padding(12).background(Color.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-                }
-                if RoomRecorder.lidarWithUltraWide {                          // no LiDAR: no mention
-                    Label("LiDAR depth is recorded too.", systemImage: "dot.radiowaves.forward").font(.caption).foregroundStyle(.secondary)
-                }
+            .listSectionSpacing(.compact)
+            .contentMargins(.top, 0, for: .scrollContent)
+            .toolbar(.hidden, for: .navigationBar)
+            .confirmationDialog("Delete this recording?", isPresented: deleteConfirmationShown, titleVisibility: .visible,
+                                presenting: recordingToDelete) { recording in
+                Button("Delete Recording", role: .destructive) { recorder.delete(recording) }
+                Button("Keep", role: .cancel) {}
+            } message: { _ in
+                Text("It hasn't been sent to your Mac yet and will be removed from this iPhone.")
+            }
+            .alert("1× camera", isPresented: $showingCameraInfo) {
+                Button("Start recording") { cameraNoticeShown = true; recorder.start() }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text(RoomRecorder.cameraWarning ?? "") }
+        }
+    }
+
+    /// App name and the “How to record” button on one line.
+    private var header: some View {
+        HStack(alignment: .center) {
+            Text("Memorooms").font(.largeTitle.bold())
+            Spacer()
+            Button { showingTips = true } label: { Image(systemName: "questionmark.circle").font(.title2) }
+                .buttonStyle(.borderless).accessibilityLabel("How to record")
+        }
+        .listRowBackground(Color.clear)
+        .listRowInsets(EdgeInsets(top: 8, leading: 4, bottom: 0, trailing: 4))
+    }
+
+    /// The primary action: what to do, the record button and which camera (and LiDAR) this iPhone records with.
+    private var recordCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "video.fill")
+                .font(.title2).foregroundStyle(.white)
+                .frame(width: 56, height: 56).background(Color.accentColor, in: Circle())
+            VStack(spacing: 4) {
+                Text("Record a room").font(.title3.bold())
+                Text("Walk slowly along the walls. Two to five minutes is enough.")
+                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             Button { record() } label: {
-                Label("Record a room", systemImage: "record.circle").font(.title3.bold()).frame(maxWidth: .infinity).padding(.vertical, 10)
+                HStack(spacing: 8) { Image(systemName: "record.circle"); Text("Start recording") }.font(.headline).frame(maxWidth: .infinity).padding(.vertical, 4)
             }
-            .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
-            Button("How to record") { showingTips = true }
-            Spacer()
+            .buttonStyle(.borderedProminent).controlSize(.large)
         }
-        .padding(28)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
     }
 
-    /// Target computer; tapping opens the list of nearby computers (change before recording).
-    @ViewBuilder private var macRow: some View {
-        Button(action: macRowTapped) {
-            VStack(spacing: 6) {
-                HStack(spacing: 8) {
-                    if finder.denied {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
-                        Text("Can't look for your Mac")
-                    } else if !finder.searching {
-                        Image(systemName: "laptopcomputer")
-                        Text("Connect to your Mac")
-                    } else if let mac {
-                        Image(systemName: "laptopcomputer")
-                        Text("Sends to \(mac.name)")
-                    } else if !chosen.isEmpty {
-                        ProgressView()
-                        Text("Waiting for \(chosen)…")
-                    } else {
-                        ProgressView()
-                        Text("Looking for your Mac…")
-                    }
-                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                }
-                if finder.denied {
-                    Text(NetworkDenied.text + " You can also record now and send later.")
-                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                } else if mac == nil {
-                    Text("On the Mac, open Memorooms and click “Receive from iPhone”. You can also record now and send later.")
-                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                }
+    /// The whole row opens the send sheet.
+    private func recordingRow(_ recording: SavedRecording) -> some View {
+        Button { openSend(recording) } label: { recordingLabel(recording) }
+            .foregroundStyle(.primary)
+            .swipeActions {
+                Button { recordingToDelete = recording } label: { Label("Delete", systemImage: "trash") }.tint(.red)
             }
-            .font(.callout).padding(.horizontal, 14).padding(.vertical, 10)
-            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-        }
-        .buttonStyle(.plain)
+            .contextMenu {
+                Button { openSend(recording) } label: { Label("Send", systemImage: "paperplane") }
+                Button(role: .destructive) { recordingToDelete = recording } label: { Label("Delete", systemImage: "trash") }
+            }
     }
 
-    private func macRowTapped() {
-        if finder.denied {
-            openSettings()
-        } else {
-            finder.start()
-            showingMacPicker = true
+    private func recordingLabel(_ recording: SavedRecording) -> some View {
+        HStack(spacing: 12) {
+            RecordingThumbnail(folder: recording.folder)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(recording.date, format: .dateTime.month().day().hour().minute()).font(.body.weight(.medium))
+                Text(recording.details).font(.subheadline).foregroundStyle(.secondary)
+                if !recording.complete {
+                    (Text(Image(systemName: "exclamationmark.triangle.fill")) + Text(" Interrupted – the last seconds may be missing"))
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
         }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+    }
+
+    /// Dialog binding: shown while a recording waits for delete confirmation.
+    private var deleteConfirmationShown: Binding<Bool> {
+        Binding(get: { recordingToDelete != nil }, set: { if !$0 { recordingToDelete = nil } })
+    }
+
+    private func openSend(_ recording: SavedRecording) {
+        recorder.justSaved = nil
+        sending = recording
     }
 
     // MARK: recording
@@ -198,161 +239,288 @@ struct ContentView: View {
         if recorder.phase == .recording { confirmCancel = true } else { recorder.cancel() }
     }
 
-    // MARK: sending
-
-    private var sendScreen: some View {
+    private var savingScreen: some View {
         VStack(spacing: 22) {
-            Spacer()
-            switch recorder.phase {
-            case .waitingForMac where finder.denied:
-                NetworkDenied(detail: "The recording is kept on this iPhone and is sent as soon as access is on.")
-                Button("Discard recording", role: .destructive) { recorder.discard() }
-            case .waitingForMac:
-                ProgressView().controlSize(.large)
-                Text("Waiting for your Mac").font(.title2.bold())
-                Text("On the Mac, open Memorooms and click “Receive from iPhone”. The recording is kept on this iPhone until it is sent.")
-                    .foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button("Discard recording", role: .destructive) { recorder.discard() }
-            case .sending:
-                Text("Sending to \(recorder.macName)").font(.title2.bold())
-                ProgressView(value: recorder.progress).frame(maxWidth: 280)
-                Text("\(Int(recorder.progress * 100)) %").monospacedDigit().foregroundStyle(.secondary)
-            case .sent:
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 64)).foregroundStyle(.green)
-                Text("Sent").font(.title2.bold())
-                Text(recorder.message).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button("Record another room") { recorder.phase = .idle }.buttonStyle(.borderedProminent)
-            default:
-                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 56)).foregroundStyle(.yellow)
-                Text("Could not send").font(.title2.bold())
-                Text(recorder.message).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                Button("Try again") { Task { await recorder.send() } }.buttonStyle(.borderedProminent)
-                Button("Discard recording", role: .destructive) { recorder.discard() }
-            }
-            Spacer()
+            ProgressView().controlSize(.large)
+            Text("Saving the recording…").font(.title2.bold())
         }
         .padding(28)
     }
 }
 
-/// First launch: what is needed and connecting to the Mac. The system's local network access prompt appears only after
-/// “Connect to my Mac” (searching for the Mac); “Not now” - straight to recording (prompt on the first send).
-struct WelcomeView: View {
-    @ObservedObject var finder: MacFinder
-    @Binding var chosen: String
-    @Binding var done: Bool
-    var body: some View {
-        VStack(spacing: 26) {
-            Spacer()
-            AppLogo()
-            VStack(spacing: 10) {
-                Text("Welcome to Memorooms").font(.largeTitle.bold()).multilineTextAlignment(.center)
-                Text("Record the rooms you love with this iPhone. Your Mac turns them into memories you can walk through again.")
-                    .foregroundStyle(.secondary).multilineTextAlignment(.center)
-            }
-            if !finder.searching {
-                VStack(alignment: .leading, spacing: 14) {
-                    step(1, "Open Memorooms on your Mac.")
-                    step(2, "Click “Receive from iPhone” there.")
-                    step(3, "Connect below. Your iPhone will ask to find devices nearby – allow it.")
-                }
-                .padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
-                Button { finder.start() } label: {
-                    Label("Connect to my Mac", systemImage: "laptopcomputer").font(.title3.bold()).frame(maxWidth: .infinity).padding(.vertical, 10)
-                }
-                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
-            } else if finder.denied {
-                NetworkDenied(detail: nil).padding(16).frame(maxWidth: .infinity)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
-            } else if finder.macs.isEmpty {
-                VStack(spacing: 10) {
-                    ProgressView()
-                    Text("Looking for your Mac…").font(.headline)
-                    Text("Make sure Memorooms is open on the Mac and “Receive from iPhone” is clicked. Wi‑Fi and Bluetooth must be on.")
-                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                }
-                .padding(16).frame(maxWidth: .infinity)
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(finder.macs) { mac in
-                        Button { chosen = mac.name; done = true } label: {
-                            HStack {
-                                Image(systemName: "laptopcomputer").foregroundStyle(.tint)
-                                Text(mac.name).foregroundStyle(.primary)
-                                Spacer()
-                                Text("Connect").bold()
-                            }
-                            .padding(.horizontal, 16).padding(.vertical, 14)
-                        }
-                        if mac != finder.macs.last { Divider().padding(.leading, 16) }
-                    }
-                }
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
-            }
-            Button("Not now – I'll record first") { done = true }.font(.callout)
-            Spacer()
-        }
-        .padding(28)
-    }
-    private func step(_ number: Int, _ text: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text("\(number)").font(.callout.bold()).frame(width: 26, height: 26).background(Circle().fill(Color.accentColor.opacity(0.25)))
-            Text(text)
-        }
+extension SavedRecording {
+    /// “1:23 · 456 MB” (duration only when known).
+    var details: String {
+        let sizeText = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+        guard let duration else { return sizeText }
+        let seconds = Int(duration.rounded())
+        return String(format: "%d:%02d", seconds / 60, seconds % 60) + " · " + sizeText
     }
 }
 
-/// The app icon (Assets: Logo = AppIcon) as shown on the welcome and start screens.
-struct AppLogo: View {
-    var body: some View {
-        Image("Logo").resizable().frame(width: 104, height: 104)
-            .clipShape(RoundedRectangle(cornerRadius: 23, style: .continuous)).shadow(color: .black.opacity(0.25), radius: 12, y: 6)
-    }
-}
-
-/// Choosing a nearby computer with Memorooms (the list updates live). The choice is remembered.
-struct MacPicker: View {
+/// Sending a saved recording to a Mac. The Mac search runs only while this sheet is open (the first time, the system asks about
+/// the local network). Sending starts only when the user taps a Mac; the last Mac used is listed first. A sent recording is deleted
+/// from the iPhone; on failure (or when the sheet is closed) it stays in the list.
+struct SendSheet: View {
+    let recording: SavedRecording
+    @ObservedObject var recorder: RoomRecorder
     @ObservedObject var finder: MacFinder
-    @Binding var chosen: String
+    @AppStorage("mac") private var lastMac = ""                    // name of the Mac the user last sent to
+    /// The user has tapped “Find my Mac” once: from then on the search starts with the sheet (the system local network
+    /// prompt has been shown, so starting it no longer surprises anyone).
+    @AppStorage("networkAsked") private var networkAsked = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+
+    private enum Stage { case choosing, sending, sent, failed }
+    @State private var stage = Stage.choosing
+    @State private var target: MacFinder.Mac?                      // the Mac being sent to (kept for “Try again”)
+    @State private var progress = 0.0                              // 0…1
+    @State private var message = ""                                // the Mac's reply after a send, or the error
+    @State private var task: Task<Void, Never>?
+    @State private var preparing = false                           // building the .memorooms file for “Share…”
+    @State private var shareTask: Task<Void, Never>?
+    @State private var shareError: String?
+
+    /// Found Macs, the last one used first.
+    private var macs: [MacFinder.Mac] {
+        finder.macs.filter { $0.name == lastMac } + finder.macs.filter { $0.name != lastMac }
+    }
+
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    row("Any Mac nearby", detail: "The first one found", selected: chosen.isEmpty) { chosen = "" }
-                    ForEach(finder.macs) { mac in
-                        row(mac.name, detail: "Memorooms is waiting", selected: chosen == mac.name) { chosen = mac.name }
+            content
+                .navigationTitle("Send to your Mac")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    switch stage {
+                    case .sent: ToolbarItem(placement: .confirmationAction) { EmptyView() }   // the big “Done” button below
+                    case .sending: ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                    default: ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
                     }
-                    // keep showing the remembered Mac even while it is not found
-                    if !chosen.isEmpty && !finder.macs.contains(where: { $0.name == chosen }) {
-                        row(chosen, detail: "Not visible right now", selected: true) {}
-                    }
-                } footer: {
-                    Text("A computer shows up here when Memorooms is open on it and “Receive from iPhone” is clicked. Wi‑Fi and Bluetooth must be on; the same Wi‑Fi network is not needed.")
                 }
-                if finder.denied {
-                    NetworkDenied(detail: nil).frame(maxWidth: .infinity).padding(.vertical, 8)
-                } else if finder.macs.isEmpty {
-                    HStack { ProgressView(); Text("Looking…").foregroundStyle(.secondary) }
-                }
-            }
-            .navigationTitle("Send to")
-            .toolbar { Button("Done") { dismiss() } }
+        }
+        .interactiveDismissDisabled(stage == .sending)
+        .onAppear { if networkAsked { finder.start() } }
+        .onDisappear {
+            task?.cancel()                                         // closing while sending: the recording stays on the iPhone
+            shareTask?.cancel()                                    // closing while preparing: the file is deleted once ready
+            finder.stop()
+        }
+        .onChange(of: scenePhase) {                                // back from Settings or the permission prompt: look again
+            if scenePhase == .active { finder.refresh() }
         }
     }
-    private func row(_ title: String, detail: String, selected: Bool, _ onPick: @escaping () -> Void) -> some View {
-        Button { onPick(); dismiss() } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).foregroundStyle(.primary)
-                    Text(detail).font(.caption).foregroundStyle(.secondary)
+
+    @ViewBuilder private var content: some View {
+        switch stage {
+        case .choosing: chooser
+        case .sending: sendingView
+        case .sent: sentView
+        case .failed: failedView
+        }
+    }
+
+    // MARK: choosing a Mac
+
+    private var chooser: some View {
+        List {
+            Section { summary }
+            if !networkAsked {
+                Section { findIntro }
+            } else if finder.denied {
+                Section {
+                    NetworkDenied(detail: nil)
+                        .frame(maxWidth: .infinity).padding(.vertical, 12)
                 }
-                Spacer()
-                if selected { Image(systemName: "checkmark").foregroundStyle(.tint) }
+            } else {
+                Section {
+                    if macs.isEmpty {
+                        HStack(spacing: 12) {
+                            ProgressView().frame(width: 36)
+                            Text("Looking for your Mac…").foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 6)
+                    }
+                    ForEach(macs) { macRow($0) }
+                } header: {
+                    Text(macs.isEmpty ? "Your Mac" : "Choose your Mac")
+                } footer: {
+                    Text(Self.receiveHint)
+                }
+            }
+            shareSection
+        }
+        .listSectionSpacing(.compact)
+        .contentMargins(.top, 8, for: .scrollContent)
+        .alert("Could not prepare the file", isPresented: Binding(get: { shareError != nil }, set: { if !$0 { shareError = nil } })) {
+            Button("OK") {}
+        } message: { Text(shareError ?? "") }
+    }
+
+    static let receiveHint = "On your Mac, open Memorooms, click + and choose “From your iPhone”. Wi‑Fi must be on on both devices."
+
+    /// Before the first search: what is needed on the Mac, and a button that starts looking (and so triggers the system
+    /// local network prompt only when the user actually wants to send).
+    private var findIntro: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "iphone")
+                Image(systemName: "arrow.right").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
+                Image(systemName: "laptopcomputer")
+            }
+            .font(.system(size: 34)).foregroundStyle(.tint)
+            .padding(.top, 4)
+            VStack(spacing: 6) {
+                Text("Send straight to your Mac").font(.title3.bold())
+                Text("On your Mac, open Memorooms, click + and choose “From your iPhone”.").font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            Button { networkAsked = true; finder.start() } label: {
+                HStack(spacing: 8) { Image(systemName: "magnifyingglass"); Text("Find my Mac") }
+                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            Text("Wi‑Fi must be on on both devices. Your iPhone will ask to find devices on your local network.")
+                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+    }
+
+    // MARK: sharing as a file
+
+    /// “Share…”: the recording as one .memorooms file (AirDrop, Files, …), opened by Memorooms on the Mac. The recording stays on the iPhone.
+    private var shareSection: some View {
+            Section {
+                Button { share(recording) } label: {
+                    HStack(spacing: 10) {
+                        if preparing { ProgressView() } else { Image(systemName: "square.and.arrow.up") }
+                        Text(preparing ? "Preparing…" : "Share…")
+                    }
+                }
+                .disabled(preparing)
+            } header: {
+                Text("Or share as a file")
+            } footer: {
+                Text("Send it with AirDrop, then open it in Memorooms on your Mac.")
+            }
+    }
+
+    /// Builds the package off the main thread, then shows the system share sheet; the package is deleted when that sheet closes.
+    private func share(_ recording: SavedRecording) {
+        preparing = true
+        shareTask = Task {
+            RecordingStore.removeAllPackages()                     // leftovers from an earlier share (app quit meanwhile)
+            let folder = recording.folder
+            let result = await Task.detached(priority: .userInitiated) { Result { try RecordingStore.makePackage(of: folder) } }.value
+            preparing = false
+            switch result {
+            case .success(let package):
+                if Task.isCancelled || !presentShareSheet(package) { RecordingStore.removePackage(package) }
+            case .failure(let error):
+                if !Task.isCancelled { shareError = error.localizedDescription }
             }
         }
+    }
+
+    /// UIActivityViewController over the topmost screen (this sheet); false when there is nothing to present it from.
+    private func presentShareSheet(_ package: URL) -> Bool {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive }
+        guard var top = scene?.keyWindow?.rootViewController else { return false }
+        while let presented = top.presentedViewController, !presented.isBeingDismissed { top = presented }
+        let activity = UIActivityViewController(activityItems: [package], applicationActivities: nil)
+        activity.completionWithItemsHandler = { _, _, _, _ in RecordingStore.removePackage(package) }
+        activity.popoverPresentationController?.sourceView = top.view
+        top.present(activity, animated: true)
+        return true
+    }
+
+    /// What is about to be sent.
+    private var summary: some View {
+        HStack(spacing: 12) {
+            RecordingThumbnail(folder: recording.folder)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(recording.date, format: .dateTime.month().day().hour().minute()).font(.body.weight(.medium))
+                Text(recording.details).font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func macRow(_ mac: MacFinder.Mac) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "laptopcomputer").font(.title3).foregroundStyle(.tint).frame(width: 36)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(mac.name).font(.body.weight(.medium))
+                if mac.name == lastMac { Text("Last used").font(.caption).foregroundStyle(.secondary) }
+            }
+            Spacer()
+            Button("Send") { send(to: mac) }.buttonStyle(.borderedProminent).controlSize(.small)
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: sending
+
+    private func send(to mac: MacFinder.Mac) {
+        lastMac = mac.name; target = mac; message = ""; progress = 0
+        stage = .sending
+        task = Task {
+            do {
+                message = try await recorder.send(recording.folder, to: mac) { progress = $0 }
+                stage = .sent
+            } catch {
+                if Task.isCancelled { return }
+                message = error.localizedDescription; stage = .failed
+            }
+        }
+    }
+
+    /// Same Mac again when it is still there; otherwise back to the list of Macs.
+    private func retry() {
+        if let target, let mac = finder.macs.first(where: { $0.name == target.name }) { send(to: mac) } else { stage = .choosing }
+    }
+
+    private var sendingView: some View {
+        VStack(spacing: 18) {
+            Spacer()
+            Text("Sending to \(target?.name ?? "your Mac")").font(.title2.bold()).multilineTextAlignment(.center)
+            Text(recording.date, format: .dateTime.month().day().hour().minute()).foregroundStyle(.secondary)
+            ProgressView(value: progress).frame(maxWidth: 280)
+            Text("\(Int(progress * 100)) %").monospacedDigit().foregroundStyle(.secondary)
+            Spacer()
+            Text("Keep this screen open until it's done.").font(.footnote).foregroundStyle(.secondary)
+        }
+        .padding(28)
+    }
+
+    private var sentView: some View {
+        VStack(spacing: 18) {
+            Spacer()
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 64)).foregroundStyle(.green)
+            Text("Sent").font(.title2.bold())
+            Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Spacer()
+            Button { dismiss() } label: { Text("Done").frame(maxWidth: .infinity).padding(.vertical, 6) }
+                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+        }
+        .padding(28)
+    }
+
+    private var failedView: some View {
+        VStack(spacing: 18) {
+            Spacer()
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 56)).foregroundStyle(.orange)
+            Text("Could not send").font(.title2.bold())
+            Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Text("Nothing is lost: the recording stays on this iPhone.")
+                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Spacer()
+            Button { retry() } label: { Text("Try again").frame(maxWidth: .infinity).padding(.vertical, 6) }
+                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+            Button("Choose another Mac") { stage = .choosing }
+        }
+        .padding(28)
     }
 }
 
@@ -361,15 +529,15 @@ struct MacPicker: View {
     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
 }
 
-/// No local network permission: the iPhone can't look for the Mac. Once enabled in Settings, browsing starts by itself (on return to the app).
+/// No local network permission: the iPhone can't look for the Mac. Once enabled in Settings, the search picks it up on return to the app.
 struct NetworkDenied: View {
     static let text = "Memorooms needs access to your local network to find your Mac. Turn on Local Network for Memorooms in Settings."
     let detail: String?
     var body: some View {
         VStack(spacing: 12) {
-            Image(systemName: "wifi.exclamationmark").font(.system(size: 40)).foregroundStyle(.yellow)
+            Image(systemName: "wifi.exclamationmark").font(.system(size: 40)).foregroundStyle(.orange)
             Text("Local network access is off").font(.title3.bold())
-            Text(Self.text + (detail.map { " " + $0 } ?? "")).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Text(Self.text + (detail.map { " " + $0 } ?? "")).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             Button("Open Settings") { openSettings() }.buttonStyle(.borderedProminent)
         }
     }
@@ -377,13 +545,17 @@ struct NetworkDenied: View {
 
 struct TipsSheet: View {
     @Environment(\.dismiss) private var dismiss
-    let tips: [(icon: String, title: String, text: String)] = [
+    typealias Tip = (icon: String, title: String, text: String)
+    /// Phones without the 0.5× camera record with 1×: one extra tip.
+    static let wideTip: Tip = ("camera.aperture", "Step back a little", "This iPhone has no 0.5× camera, so the 1× camera is used. It sees less at once: keep a bit further from the walls and film more slowly.")
+    let tips: [Tip] = (RoomRecorder.ultraWide == nil ? [Self.wideTip] : []) + [
                 ("lightbulb", "Switch on the lights", "Bright rooms come out sharp."),
                 ("scope", "Start facing the room", "Point the phone at something about 2 m away when you start: focus is set then and kept for the whole recording."),
                 ("figure.walk", "Walk slowly", "Small steps, turn gently. The app tells you when the picture gets blurry."),
                 ("arrow.triangle.2.circlepath", "Go all the way around", "Follow the walls about 1 m away and film every corner and doorway."),
                 ("arrow.up.and.down", "Look up and down", "Tilt the phone now and then to catch the floor and the ceiling."),
-                ("clock", "1–3 minutes per room", "Longer is fine; there is no need to film the same spot twice.")]
+                ("arrow.triangle.swap", "Film spots from several angles", "Pass the same places again from a different side or height: more viewpoints give a sharper 3D room."),
+                ("clock", "2–5 minutes per room", "Longer is fine, but the Mac then takes longer to process it.")]
     var body: some View {
         NavigationStack {
             List(tips, id: \.title) { tip in
@@ -423,4 +595,31 @@ struct CameraView: UIViewRepresentable {
         return host
     }
     func updateUIView(_ host: Host, context: Context) {}
+}
+
+/// First frame of a recording's video, cached as thumb.jpg in the recording folder (not part of what is sent or shared).
+struct RecordingThumbnail: View {
+    let folder: URL
+    @State private var image: UIImage? = nil
+    var body: some View {
+        ZStack {
+            Color(.tertiarySystemFill)
+            if let image { Image(uiImage: image).resizable().scaledToFill() } else { Image(systemName: "video").foregroundStyle(.secondary) }
+        }
+        .frame(width: 48, height: 64)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .task(id: folder) { image = await Self.load(folder) }
+    }
+
+    static func load(_ folder: URL) async -> UIImage? {
+        let cached = folder.appendingPathComponent("thumb.jpg")
+        if let image = UIImage(contentsOfFile: cached.path) { return image }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: folder.appendingPathComponent("video.mov")))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 240, height: 240)
+        guard let frame = try? await generator.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)).image else { return nil }
+        let image = UIImage(cgImage: frame)
+        try? image.jpegData(compressionQuality: 0.8)?.write(to: cached)          // best effort: regenerated next time if missing
+        return image
+    }
 }

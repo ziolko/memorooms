@@ -14,6 +14,8 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         didSet { UserDefaults.standard.set(Array(hiddenSamples).sorted(), forKey: "hiddenSamples") }
     }
     @Published var copying = false                                         // copying the chosen video into the place folder (start)
+    @Published var importing: String? = nil                                // .memorooms file being unpacked (its name)
+    private var importQueue = [URL]()
     let job = Job()
     let peer = PeerReceiver()                                                 // receiving recordings from the iPhone (Peer.swift)
 
@@ -26,7 +28,7 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
             guard let self else { return }
             self.reload(); let name = dir.lastPathComponent                    // the received place shows as a tile; a dialog only on error
             if !video { self.notice = "Received “\(name)” from your iPhone, but it has no video, so it cannot be turned into a memory here." }
-            self.notify("Received from iPhone", video ? "“\(name)” is ready to start." : "“\(name)” has no video.")
+            self.notify("Received from iPhone", video ? "Open “\(name)” and click Start to create the 3D memory." : "“\(name)” has no video.")
         }
                                                                               // listening only after choosing “From your iPhone” in the “+” tile, never at launch
         let args = CommandLine.arguments                                      // Memorooms gui <folder>: go straight to this place
@@ -65,7 +67,8 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
     func place(_ dir: URL) -> Place {
         let info = PlaceInfo.load(dir)
         let made = (try? FileManager.default.attributesOfItem(atPath: dir.path)[.creationDate] as? Date) ?? Date()
-        return Place(dir: dir, title: info?.title ?? dir.lastPathComponent, created: info?.created ?? made)
+        let thumbDate = try? FileManager.default.attributesOfItem(atPath: PlaceFiles(dir.path).thumb)[.modificationDate] as? Date
+        return Place(dir: dir, title: info?.title ?? dir.lastPathComponent, created: info?.created ?? made, thumbDate: thumbDate)
     }
 
     /// List: library files (ours - with the working folder by id in the header; foreign - state in Imported/), then working folders without a file
@@ -108,12 +111,42 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
                 if fileManager.fileExists(atPath: files.placeJSON) || fileManager.fileExists(atPath: files.runLog) {
                     let p = place(dir); out.append(p)
                     if !fileManager.fileExists(atPath: p.thumb.path), let video = p.video, fileManager.fileExists(atPath: video) {   // no thumbnail: from the video, then refresh
-                        Thumbs.save(URL(fileURLWithPath: video), to: p.thumb) { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
+                        let thumb = p.thumb                                   // reload only once it exists (a failed write would loop)
+                        Thumbs.save(URL(fileURLWithPath: video), to: thumb) { [weak self] in
+                            if FileManager.default.fileExists(atPath: thumb.path) { Task { @MainActor in self?.reload() } }
+                        }
                     }
                 }
             }
         }
         places = out.sorted { $0.created > $1.created }
+    }
+
+    /// A file chosen, dropped or opened from Finder: a .memorooms recording is imported, anything else goes to choose().
+    func add(_ u: URL) {
+        if RecordingImport.isPackage(u) { importRecordings([u]) } else { choose(u) }
+    }
+
+    /// .memorooms files (shared from the iPhone) become places like recordings received over the network: a tile, not started.
+    /// One after another, off the main thread; a failure shows a notice.
+    func importRecordings(_ urls: [URL]) {
+        importQueue += urls
+        guard importing == nil, let next = importQueue.first else { return }
+        importQueue.removeFirst()
+        importing = next.lastPathComponent
+        Task.detached {
+            let result = Swift.Result { try RecordingImport.run(next) }
+            await MainActor.run {
+                self.importing = nil; self.reload()
+                switch result {
+                case .success(let dir): print("imported \(next.path) -> \(dir.path)")
+                case .failure(let error):
+                    logError("could not import \(next.path): \(error)")
+                    self.notice = error.localizedDescription
+                }
+                self.importRecordings([])                                     // the next file, if any
+            }
+        }
     }
 
     /// A video or a photo directory (at least 10); otherwise a message.
@@ -198,7 +231,7 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         } else if job.running {
             if job.isFor(p) { screen = .working(p) } else { notice = "Another memory is being created right now. You can continue “\(p.title)” when it's done." }
         } else {
-            job.show(p.dir); screen = .working(p)                             // not started: “Continue” / “Try again” on the place screen
+            job.show(p.dir); screen = .working(p)                             // not running: “Start” / “Continue” / “Try again” on the place screen
         }
     }
 

@@ -10,9 +10,19 @@ import UserNotifications
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
     var app: AppModel!
+    private var openedBeforeLaunch = [URL]()                                  // files opened from Finder before the window exists
+    /// Double-click / Open With in Finder: a .memorooms recording is imported (a video or photo folder is chosen as from the dialog).
+    func application(_ sender: NSApplication, open urls: [URL]) {
+        MainActor.assumeIsolated {
+            guard let app else { openedBeforeLaunch += urls; return }
+            let packages = urls.filter(RecordingImport.isPackage)
+            if !packages.isEmpty { app.importRecordings(packages) } else if let first = urls.first { app.add(first) }
+        }
+    }
     func applicationDidFinishLaunching(_ n: Notification) {
         MainActor.assumeIsolated {
             app = AppModel()
+            if !openedBeforeLaunch.isEmpty { application(NSApp, open: openedBeforeLaunch); openedBeforeLaunch = [] }
             window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
             window.title = Brand.name; window.titleVisibility = .hidden; window.toolbarStyle = .unified; window.minSize = NSSize(width: 900, height: 640)

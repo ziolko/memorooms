@@ -2,13 +2,14 @@ import Foundation
 import MemoroomsShared
 import Network
 
-/// Nearby Macs with Memorooms open (“Receive from iPhone”): Bonjour “_memorooms._tcp” with includePeerToPeer (AWDL, like AirDrop) -
-/// works without a shared Wi‑Fi network, Wi‑Fi and Bluetooth on at both ends is enough; also over a shared network.
+/// Nearby Macs with Memorooms receiving (“+” › “From your iPhone”): Bonjour “_memorooms._tcp” with includePeerToPeer (AWDL, like AirDrop) -
+/// works without a shared Wi‑Fi network, Wi‑Fi on at both ends is enough; also over a shared network.
 /// The Bonjour list can keep a Mac long after it disappears (app closed, sleep, out of range - without a goodbye the entry
 /// lives until its TTL ends), so only Macs that accept a connection within PROBE_TIMEOUT s every PROBE_EVERY s are shown.
 /// To keep the connection state reliable: a Mac disappears only after PROBE_FAILS failed checks in a row (AWDL takes varying
 /// time to set up the link), .waiting is not a failure (transient during setup; refusal - via the timeout), checks don't overlap (an older
 /// result doesn't overwrite a newer one), browsing restarts after an error and when the app returns from the background (refresh).
+/// Searching runs only while the send sheet is open (start / stop); the first start shows the system local network prompt.
 @MainActor final class MacFinder: ObservableObject {
     struct Mac: Identifiable, Equatable {
         let name: String, endpoint: NWEndpoint
@@ -23,8 +24,6 @@ import Network
     private var browser: NWBrowser? = nil
     private var probing = false, probeAgain = false, probeLoop: Task<Void, Never>? = nil
 
-    /// Browsing has been started once (the system asked about the local network) - from then on it starts by itself when the app opens.
-    static var asked: Bool { UserDefaults.standard.bool(forKey: "peerAsked") }
     @Published private(set) var searching = false
     /// No local network permission (Settings › Memorooms › Local Network): browsing waits with error kDNSServiceErr_PolicyDenied.
     @Published private(set) var denied = false
@@ -36,7 +35,7 @@ import Network
 
     func start() {
         guard browser == nil else { return }
-        UserDefaults.standard.set(true, forKey: "peerAsked"); searching = true
+        searching = true
         browse()
         probeLoop = Task { [weak self] in
             while !Task.isCancelled {
@@ -44,6 +43,16 @@ import Network
                 await self?.probe()
             }
         }
+    }
+
+    /// Stops searching and forgets what was found (the next start looks again from scratch).
+    func stop() {
+        guard searching else { return }
+        searching = false
+        probeLoop?.cancel(); probeLoop = nil
+        browser?.cancel(); browser = nil
+        found = []; alive = []; fails = [:]; publish()
+        denied = false                                                     // checked again on the next start (may have changed in Settings)
     }
 
     /// App back on screen: restart browsing (the system may have stopped it in the background) and check right away.
@@ -56,13 +65,13 @@ import Network
     private func browse() {
         let params = NWParameters(); params.includePeerToPeer = true
         let newBrowser = NWBrowser(for: .bonjour(type: PeerUploader.service, domain: nil), using: params)
-        newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
+        newBrowser.browseResultsChangedHandler = { [weak self, weak newBrowser] results, _ in
             let list = results.compactMap { result -> Mac? in
                 if case .service(let name, _, _, _) = result.endpoint { return Mac(name: name, endpoint: result.endpoint) }
                 return nil
             }.sorted { $0.name < $1.name }
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.browser === newBrowser else { return }    // stopped or replaced meanwhile
                 self.found = list; self.publish(); await self.probe()
             }
         }
@@ -107,6 +116,7 @@ import Network
                 for await (name, isReachable) in group { results[name] = isReachable }
                 return results
             }
+            guard searching else { return }                                // stopped during the check
             for (name, isReachable) in reachableByName {
                 if isReachable {
                     alive.insert(name); fails[name] = 0
@@ -197,10 +207,15 @@ actor PeerUploader {
 
     func close() { conn?.cancel(); conn = nil }
 
+    /// Stops the transfer for good: closes the connection and refuses to open a new one.
+    func cancel() { cancelled = true; close() }
+    private var cancelled = false
+
     // MARK: connection
 
     /// The open connection, or a new one (waits until it is ready).
     private func connection() async throws -> NWConnection {
+        if cancelled { throw CancellationError() }
         if let existing = conn, existing.state == .ready { return existing }
         conn?.cancel()
         let params = NWParameters.tcp; params.includePeerToPeer = true

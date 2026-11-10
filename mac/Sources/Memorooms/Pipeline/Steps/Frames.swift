@@ -132,7 +132,11 @@ enum Frames {
         try writeView(files, rows: [top, top + imageH], up: upCam)
         let recs = decodeFrames(out, total: total, every: EVERY, rot: rot, W: W, H: H, imageH: imageH, top: top, files: files)
         let saved = recs.count
-        if reader.status == .failed { throw Fail("decoding interrupted: \(String(describing: reader.error))") }
+        if reader.status == .failed {
+            // a recording interrupted on the iPhone ends in a partly written movie fragment: keep the frames read before it
+            guard saved >= MIN_FRAMES_IF_CUT else { throw Fail("decoding interrupted: \(String(describing: reader.error))") }
+            print("warning: the video ends early (interrupted recording?), using the first \(saved) frames: \(String(describing: reader.error))")
+        }
         let absSource = (src as NSString).standardizingPath.hasPrefix("/") ? src : fm.currentDirectoryPath + "/" + src
         let v = Video(source: absSource, fps: fps, width: W, height: H, valid_rows: [top, top + imageH], up_cam: upCam,
                       f: initialFocal(W), cx: Double(W) / 2, cy: Double(H) / 2, frames: recs)
@@ -142,6 +146,8 @@ enum Frames {
 
     /// Decodes every `every`-th video frame and writes the JPEGs (encoded on a concurrent queue, at most 8 frames in flight).
     /// Synchronous on purpose: the reader, the in-flight semaphore and the final wait all block.
+    /// Fewest frames worth keeping from a video whose end can't be decoded.
+    static let MIN_FRAMES_IF_CUT = 30
     private static func decodeFrames(_ out: AVAssetReaderTrackOutput, total: Int, every EVERY: Int, rot: Int, W: Int, H: Int, imageH: Int, top: Int,
                                      files: PlaceFiles) -> [FrameRec] {
         var recs = [FrameRec?](); let lock = NSLock(); let group = DispatchGroup(); let jpegQueue = DispatchQueue(label: "jpeg", attributes: .concurrent)

@@ -4,9 +4,9 @@ import Foundation
 enum Brand {
     static let name = "Memorooms"
     static let tagline = "Keep the places you've lived in. Walk through them again, years from now."
-    /// Places: ~/Library/Application Support/Memorooms/Places/<name> (inside the sandbox container).
-    static let places: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent(name).appendingPathComponent("Places")
+    /// Places: ~/Library/Application Support/Memorooms/Places/<name> (inside the sandbox container); MEMOROOMS_PLACES=<folder> for tests.
+    static let places: URL = ProcessInfo.processInfo.environment["MEMOROOMS_PLACES"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent(name).appendingPathComponent("Places")
     /// Preview state of memories without a working folder on this Mac (a file from someone else; settings, thumbnail): Application Support/Memorooms/Imported/<file>.
     static var imported: URL { places.deletingLastPathComponent().appendingPathComponent("Imported") }
 }
@@ -22,6 +22,7 @@ struct Place: Identifiable, Equatable {
     var generated: Date? = nil                                                // splat generation (memorooms.created; tile: recording date)
     var supported = true                                                      // library file with Memorooms metadata (splats from other programs: no)
     var credit: String? = nil                                                 // memorooms.credit from the header (sample, also a copy from someone else)
+    var thumbDate: Date? = nil                                                // thumbnail's modification time: a new thumbnail changes the place, so its tile redraws
     var done: Bool { file != nil || Result.find(dir.path) != nil }
     /// Splat: the library file; places from older versions not yet moved - splat/<name>.ply in the folder (Result).
     var splat: String { file?.path ?? Result.find(dir.path) ?? Result.path(dir.path) }

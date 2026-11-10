@@ -5,14 +5,15 @@ import MemoroomsShared
 import UIKit
 
 /// The app's only mode: a video of the room with the 0.5× camera (if missing, 1× with a warning) with locked exposure, white balance
-/// and focus, plus LiDAR depth (when the phone has it and allows combining it with 0.5×), then sent to Memorooms on the Mac (Peer.swift):
-/// recording.json, depth.bin, video.mov, done. No ARKit (ARKit only uses the 1× camera); vertical from CoreMotion gravity -> rotation in the file.
+/// and focus, plus LiDAR depth (when the phone has it and allows combining it with 0.5×), saved on the iPhone and sent to Memorooms on the
+/// Mac when the user taps Send (Peer.swift): recording.json, motion.json, depth.bin, video.mov, done. No ARKit (ARKit only uses the 1× camera); vertical from CoreMotion gravity -> rotation in the file.
+/// Each recording is a folder in RecordingStore (Application Support), kept on the iPhone until it is sent or deleted.
 /// Phone without 0.5×: 1× camera (same AVFoundation path). Scale comes from LiDAR or the IMU (resolved in Memorooms).
 /// motion.json: always, 100 Hz IMU in the host clock (same as the frames). depth.bin: LiDAR depth per depth frame, when recorded.
 /// File formats (RecordingInfo, MotionFile, DepthFile) and the peer protocol live in shared/ (MemoroomsShared), also used by the Mac.
 final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate,
                           @unchecked Sendable {
-    enum Phase: Equatable { case idle, preparing, recording, waitingForMac, sending, sent, failed }
+    enum Phase: Equatable { case idle, preparing, recording, saving }
 
     static let exposure = CMTime(value: 1, timescale: 500)        // short: the phone is constantly moving
     static let darkExposure = CMTime(value: 1, timescale: 250)    // when ISO is insufficient at 1/500
@@ -20,6 +21,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     static let minSeconds = 10.0
     static let maxWidth: Int32 = 1920
     static let bitRate = 25_000_000
+    static let snapshotEvery = 2.0                               // [s] recording.json and motion.json rewritten while recording
 
     // hardware (constant for the phone)
     static let ultraWide = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
@@ -32,7 +34,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             deviceSet.contains { $0.deviceType == .builtInUltraWideCamera } && deviceSet.contains { $0.deviceType == .builtInLiDARDepthCamera }
         }
     }
-    /// Warning (no 0.5×) and LiDAR note for the start screen.
+    /// Why the 1× camera is used (phone without 0.5×); shown once before the first recording.
     static var cameraWarning: String? {
         guard ultraWide == nil else { return nil }
         return "This iPhone has no 0.5× (ultra wide) camera, so the 1× camera is used. It sees less of the room at once: keep a bit further from the walls and film more slowly."
@@ -46,14 +48,12 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     @Published var phase = Phase.idle
     @Published var hint = ""
     @Published var clock = "0:00"
-    @Published var progress = 0.0
-    @Published var message = ""
-    @Published var macName = ""
     @Published var badge = ""                                     // “0.5× · LiDAR” etc. on the recording screen
     @Published var startError: String? = nil                      // camera failed to start (message on the start screen)
+    @Published var saveError: String? = nil                       // finishing the recording failed (message on the main screen)
+    @Published var saved: [SavedRecording] = []                   // recordings on this iPhone, not sent yet (main screen)
+    @Published var justSaved: String? = nil                       // id of the recording just finished (the send sheet opens for it)
 
-    weak var finder: MacFinder?
-    var preferredMac = ""
     let preview = AVCaptureVideoPreviewLayer()
     private var motionSamples: [[Double]] = []
 
@@ -65,6 +65,9 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private let sessionQ = DispatchQueue(label: "session")
     private let motion = CMMotionManager()
     private let lock = NSLock()
+    private let storeQ = DispatchQueue(label: "store", qos: .utility)   // scanning the saved recordings (in order)
+    private let snapshotQ = DispatchQueue(label: "snapshot", qos: .utility)
+    private var snapshotTimer: DispatchSourceTimer?                // main thread; writes on snapshotQ while recording
     // under the lock (main thread, video, depth and motion queues). The writer and its input are only used (created, appended to,
     // finished, cancelled) on the video queue; the lock only hands the references over. A writer is installed only while `recording`.
     private var recording = false
@@ -79,28 +82,35 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private var lastBuzz = 0.0
     private var lastUIUpdate = 0.0
     // result
-    private var dir: URL?
-    private var info: RecordingInfo?
+    private var dir: URL?                                         // folder of the recording being recorded, saved or sent
     private var settings: (exposure: Double, iso: Float, wb: [Float]) = (0, 0, [])
     private var sessionId = ""
     private var width = 0, height = 0
     private var intrinsicsNote = ""
+
+    override init() {
+        super.init()
+        refreshSaved()
+    }
 
     // MARK: flow
 
     func start() {
         let formatter = DateFormatter(); formatter.dateFormat = "yyyyMMdd-HHmm"
         sessionId = "ios-" + formatter.string(from: Date())
-        let recordingDir = FileManager.default.temporaryDirectory.appendingPathComponent(sessionId + "-" + UUID().uuidString.prefix(6))
-        do { try FileManager.default.createDirectory(at: recordingDir, withIntermediateDirectories: true) } catch {
-            print("RoomRecorder: could not create \(recordingDir.path): \(error)")
+        let recordingDir: URL
+        do { recordingDir = try RecordingStore.makeFolder(sessionId: sessionId) } catch {
+            print("RoomRecorder: could not create the recording folder: \(error)")
             startError = "Could not prepare the recording: \(error.localizedDescription)"; return
         }
         dir = recordingDir
-        info = nil; clock = "0:00"; progress = 0; message = ""
+        clock = "0:00"; justSaved = nil
         locked = nil; offFrames = 0; relocks = 0; lastRelock = 0; lockTries = 0
         lock.withLock { frames = []; firstFrameTime = nil; depthCount = 0; writer = nil; input = nil; videoURL = nil; recording = false; motionSamples = [] }
-        do { try configure() } catch { startError = "Could not start the camera: \(error.localizedDescription)"; return }
+        do { try configure() } catch {
+            try? FileManager.default.removeItem(at: recordingDir); dir = nil
+            startError = "Could not start the camera: \(error.localizedDescription)"; return
+        }
         phase = .preparing
         hint = "Point at the room, about 2 m away, and hold still…"
         motion.deviceMotionUpdateInterval = 1 / 100
@@ -123,6 +133,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     func cancel() {
+        stopSnapshots()
         stopCapture()
         let cancelledWriter = lock.withLock { () -> AVAssetWriter? in
             recording = false; try? depthFile?.close(); depthFile = nil
@@ -132,7 +143,8 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         // on the video queue: after a frame append that may be in progress (the writer must not be cancelled during one)
         if let cancelledWriter { videoQ.sync { cancelledWriter.cancelWriting() } }
         if let dir { try? FileManager.default.removeItem(at: dir) }
-        phase = .idle; hint = ""
+        dir = nil; phase = .idle; hint = ""
+        refreshSaved()
     }
 
     /// The recording is at least `minSeconds` long.
@@ -145,16 +157,15 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     func stop() {
-        guard phase == .recording else { return }
-        phase = .sending; message = ""; progress = 0
+        guard phase == .recording, let folder = dir else { return }
+        phase = .saving
         let (finishedWriter, finishedInput, recordedFrames, depthFrameCount, rotation, startGravity, samples) =
             lock.withLock { () -> (AVAssetWriter?, AVAssetWriterInput?, [RecordingInfo.Frame], Int, Int, [Double], [[Double]]) in
                 recording = false; try? depthFile?.close(); depthFile = nil
                 return (writer, input, frames, depthCount, rotationDeg, gravity, motionSamples)
             }
-        if let dir {
-            writeMotionFile(samples, to: dir.appendingPathComponent(MotionFile.fileName))
-        }
+        stopSnapshots()
+        writeMotionFile(samples, to: folder.appendingPathComponent(MotionFile.fileName))
         stopCapture()
         Task {
             if let finishedWriter, let finishedInput {
@@ -170,16 +181,73 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             if hasLidar {
                 (lidarToCamera, lidarToCameraFrom) = self.lidarToCameraExtrinsics()
             }
-            let framesWithIntrinsics = recordedFrames.filter { $0.fx != nil }.count
-            let intrinsicsStatus = framesWithIntrinsics > 0
-                ? "delivered (\(framesWithIntrinsics)/\(recordedFrames.count) frames)"
-                : "missing (connection: \(self.intrinsicsNote))"
-            self.info = RecordingInfo(camera: Self.ultraWide != nil ? "ultrawide" : "wide", width: self.width, height: self.height, rotation: rotation,
-                                      gravity: startGravity, exposure: self.settings.exposure, iso: self.settings.iso, whiteBalance: self.settings.wb,
-                                      lidar: hasLidar ? "recorded" : Self.lidarNote, lidarToCamera: lidarToCamera, lidarToCameraFrom: lidarToCameraFrom,
-                                      intrinsics: intrinsicsStatus, depthFrames: depthFrameCount, frames: recordedFrames)
-            await self.send()
+            let info = self.makeInfo(base: self.infoBase(lidarToCamera: lidarToCamera, lidarToCameraFrom: lidarToCameraFrom), rotation: rotation,
+                                     gravity: startGravity, depthFrames: depthFrameCount, frames: recordedFrames)
+            // saved on this iPhone; sent only when the user taps Send
+            let failure: String?
+            do { try RecordingStore.finish(folder, info: JSONEncoder().encode(info)); failure = nil } catch {
+                print("RoomRecorder: could not save \(RecordingInfo.fileName): \(error)")
+                failure = "Could not finish saving the recording: \(error.localizedDescription). What was recorded is kept and listed as interrupted."
+            }
+            await MainActor.run {
+                self.dir = nil; self.phase = .idle
+                if let failure { self.saveError = failure } else { self.justSaved = folder.lastPathComponent }
+            }
+            self.refreshSaved()
         }
+    }
+
+    /// Recording description fields that stay the same during a recording (captured on the main thread).
+    private struct InfoBase: Sendable {
+        let width: Int, height: Int, exposure: Double, iso: Float, wb: [Float], hasLidar: Bool, intrinsicsNote: String
+        let lidarToCamera: [Float]?, lidarToCameraFrom: String?
+    }
+
+    private func infoBase(lidarToCamera: [Float]?, lidarToCameraFrom: String?) -> InfoBase {
+        InfoBase(width: width, height: height, exposure: settings.exposure, iso: settings.iso, wb: settings.wb, hasLidar: lidar != nil,
+                 intrinsicsNote: intrinsicsNote, lidarToCamera: lidarToCamera, lidarToCameraFrom: lidarToCameraFrom)
+    }
+
+    private func makeInfo(base: InfoBase, rotation: Int, gravity: [Double], depthFrames: Int, frames: [RecordingInfo.Frame]) -> RecordingInfo {
+        let framesWithIntrinsics = frames.filter { $0.fx != nil }.count
+        let intrinsicsStatus = framesWithIntrinsics > 0
+            ? "delivered (\(framesWithIntrinsics)/\(frames.count) frames)"
+            : "missing (connection: \(base.intrinsicsNote))"
+        return RecordingInfo(camera: Self.ultraWide != nil ? "ultrawide" : "wide", width: base.width, height: base.height, rotation: rotation,
+                             gravity: gravity, exposure: base.exposure, iso: base.iso, whiteBalance: base.wb,
+                             lidar: base.hasLidar ? "recorded" : Self.lidarNote, lidarToCamera: base.lidarToCamera,
+                             lidarToCameraFrom: base.lidarToCameraFrom, intrinsics: intrinsicsStatus, depthFrames: depthFrames, frames: frames)
+    }
+
+    /// While recording: every `snapshotEvery` s, recording.json and motion.json up to now (atomic replace), so a recording
+    /// interrupted by an app kill keeps its metadata up to about the same point as its video (movie fragments, see makeWriter).
+    private func startSnapshots(_ folder: URL) {
+        let extrinsics = lidar != nil ? lidarToCameraExtrinsics() : (matrix: nil, source: nil)
+        let base = infoBase(lidarToCamera: extrinsics.matrix, lidarToCameraFrom: extrinsics.source)
+        let timer = DispatchSource.makeTimerSource(queue: snapshotQ)
+        timer.schedule(deadline: .now() + Self.snapshotEvery, repeating: Self.snapshotEvery)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let snapshot = self.lock.withLock { () -> (Bool, Int, [Double], Int, [RecordingInfo.Frame], [[Double]]) in
+                (self.recording, self.rotationDeg, self.gravity, self.depthCount, self.frames, self.motionSamples)
+            }
+            let (isRecording, rotation, startGravity, depthFrames, recordedFrames, samples) = snapshot
+            guard isRecording else { return }
+            self.writeMotionFile(samples, to: folder.appendingPathComponent(MotionFile.fileName))
+            let info = self.makeInfo(base: base, rotation: rotation, gravity: startGravity, depthFrames: depthFrames, frames: recordedFrames)
+            do { try JSONEncoder().encode(info).write(to: folder.appendingPathComponent(RecordingInfo.fileName), options: .atomic) } catch {
+                print("RoomRecorder: could not write the \(RecordingInfo.fileName) snapshot: \(error)")
+            }
+        }
+        snapshotTimer = timer
+        timer.resume()
+    }
+
+    /// Ends the snapshots and waits for one in progress, so it cannot overwrite the final files or write into a deleted folder.
+    private func stopSnapshots() {
+        guard let timer = snapshotTimer else { return }
+        timer.cancel(); snapshotTimer = nil
+        snapshotQ.sync {}
     }
 
     /// The stopped recording's writer, handed to the video queue to be finished there (nothing else uses it after stop()).
@@ -187,7 +255,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     private func writeMotionFile(_ samples: [[Double]], to url: URL) {
         let json: [String: Any] = [MotionFile.columnsKey: MotionFile.columns, MotionFile.unitsKey: MotionFile.units, MotionFile.samplesKey: samples]
-        do { try JSONSerialization.data(withJSONObject: json).write(to: url) } catch {
+        do { try JSONSerialization.data(withJSONObject: json).write(to: url, options: .atomic) } catch {
             print("RoomRecorder: could not write \(url.lastPathComponent), the recording is sent without it: \(error)")
         }
     }
@@ -205,60 +273,65 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         return (nil, "unavailable")
     }
 
-    /// Sending (also a retry after an error): waits for a Mac with Memorooms, then description, depth, video, done. Files are deleted on success.
-    func send() async {
-        guard let dir, let info else { return }
-        await MainActor.run { self.finder?.start() }                         // “Not now” on the welcome screen: search (and the network prompt) only now
-        var mac: MacFinder.Mac? = nil
-        while mac == nil {
-            mac = await MainActor.run { () -> MacFinder.Mac? in
-                let macs = self.finder?.macs ?? []
-                if self.preferredMac.isEmpty { return macs.first }
-                return macs.first { $0.name == self.preferredMac }                  // chosen one: only that one
-            }
-            if mac == nil {
-                await MainActor.run { if self.phase != .waitingForMac { self.phase = .waitingForMac } }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if await MainActor.run(body: { self.phase }) != .waitingForMac { return }   // abandoned
-            }
-        }
-        guard let mac else { return }
-        await MainActor.run { self.phase = .sending; self.macName = mac.name; self.progress = 0 }
-        let uploader = PeerUploader(endpoint: mac.endpoint, session: sessionId)
-        let video = dir.appendingPathComponent("video.mov"), depth = dir.appendingPathComponent(DepthFile.fileName)
-        let hasDepth = FileManager.default.fileExists(atPath: depth.path), motionFile = dir.appendingPathComponent(MotionFile.fileName)
-        // overall progress: depth.bin is sent first, then video.mov; each counts in proportion to its size
+    /// Sends a recording folder (finished or interrupted) to `mac`: description, motion, depth, video, done. Returns the Mac's reply
+    /// message. The folder is deleted on success; on failure (or when the calling task is cancelled) it stays among the saved recordings.
+    /// `progress` (0…1, by file size: depth.bin first, then video.mov) is called on the main thread.
+    func send(_ folder: URL, to mac: MacFinder.Mac, progress: @escaping @MainActor @Sendable (Double) -> Void) async throws -> String {
+        defer { refreshSaved() }
+        let uploader = PeerUploader(endpoint: mac.endpoint, session: RecordingStore.sessionId(of: folder))
+        let video = folder.appendingPathComponent("video.mov"), depth = folder.appendingPathComponent(DepthFile.fileName)
+        let hasDepth = FileManager.default.fileExists(atPath: depth.path), motionFile = folder.appendingPathComponent(MotionFile.fileName)
         let videoSize = Double(Self.fileSize(video) ?? 1)
         let depthSize = hasDepth ? Double(Self.fileSize(depth) ?? 0) : 0
         let totalSize = videoSize + depthSize
-        do {
-            try await uploader.post(path: RecordingInfo.fileName, body: try JSONEncoder().encode(info))
-            if let motionData = try? Data(contentsOf: motionFile) { try await uploader.post(path: MotionFile.fileName, body: motionData) }
-            if hasDepth {
-                try await uploader.postFile(path: DepthFile.fileName, file: depth) { fraction in
-                    DispatchQueue.main.async { self.progress = fraction * depthSize / totalSize }
+        return try await withTaskCancellationHandler {
+            do {
+                let infoData = try Data(contentsOf: folder.appendingPathComponent(RecordingInfo.fileName))
+                try await uploader.post(path: RecordingInfo.fileName, body: infoData)
+                if let motionData = try? Data(contentsOf: motionFile) { try await uploader.post(path: MotionFile.fileName, body: motionData) }
+                if hasDepth {
+                    try await uploader.postFile(path: DepthFile.fileName, file: depth) { fraction in
+                        Task { @MainActor in progress(fraction * depthSize / totalSize) }
+                    }
                 }
+                try await uploader.postFile(path: "video.mov", file: video) { fraction in
+                    Task { @MainActor in progress((depthSize + fraction * videoSize) / totalSize) }
+                }
+                try Task.checkCancellation()
+                let status = try await uploader.post(path: PeerProtocol.doneName, body: Data())
+                await uploader.close()
+                try? FileManager.default.removeItem(at: folder)
+                return status.stage
+            } catch {
+                await uploader.close()
+                throw error
             }
-            try await uploader.postFile(path: "video.mov", file: video) { fraction in
-                DispatchQueue.main.async { self.progress = (depthSize + fraction * videoSize) / totalSize }
+        } onCancel: {
+            Task { await uploader.cancel() }                               // closes the connection: the pending step fails right away
+        }
+    }
+
+    /// Deletes a saved recording (after the user confirmed).
+    func delete(_ recording: SavedRecording) {
+        try? FileManager.default.removeItem(at: recording.folder)
+        refreshSaved()
+    }
+
+    /// Re-reads the saved recordings from disk (on a background queue) and publishes them on the main thread. The folder of a
+    /// recording still in progress is left out.
+    func refreshSaved() {
+        storeQ.async { [weak self] in
+            let list = RecordingStore.scan()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let current = self.dir?.lastPathComponent
+                self.saved = list.filter { $0.complete || $0.folder.lastPathComponent != current }
             }
-            let status = try await uploader.post(path: PeerProtocol.doneName, body: Data())
-            await uploader.close()
-            try? FileManager.default.removeItem(at: dir)
-            await MainActor.run { self.dir = nil; self.message = status.stage; self.phase = .sent }
-        } catch {
-            await uploader.close()
-            await MainActor.run { self.message = error.localizedDescription; self.phase = .failed }
         }
     }
 
     private static func fileSize(_ url: URL) -> Int? {
         try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int
-    }
-
-    func discard() {
-        if let dir { try? FileManager.default.removeItem(at: dir) }
-        dir = nil; info = nil; phase = .idle
     }
 
     // MARK: cameras
@@ -497,6 +570,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             recording = true
         }
         phase = .recording
+        startSnapshots(dir)
         haptic.prepare()
         hint = dark ? "The room is dark: switch on the lights for a sharper result." : "Walk slowly along the walls."
     }
@@ -529,6 +603,9 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let creationDate = AVMutableMetadataItem()                             // recording date in the file (Mac: memory date on the tile)
         creationDate.identifier = .commonIdentifierCreationDate; creationDate.value = ISO8601DateFormatter().string(from: Date()) as NSString
         newWriter.metadata = [creationDate]
+        // movie fragments: the index is written as the recording goes, so a recording interrupted by an app kill stays readable up
+        // to the last fragment; finishWriting still completes the movie as usual
+        newWriter.movieFragmentInterval = CMTime(seconds: Self.snapshotEvery, preferredTimescale: 600)
         guard newWriter.startWriting() else {
             print("RoomRecorder: could not start writing the video: \(String(describing: newWriter.error))"); return nil
         }

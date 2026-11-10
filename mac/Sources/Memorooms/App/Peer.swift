@@ -2,7 +2,7 @@
 // link as AirDrop; also over a shared Wi-Fi network) and Bonjour “_memorooms._tcp” (this Mac advertises itself under its own name). Protocol v1 over TCP
 // (PeerProtocol in shared/: message = 4 BE bytes of header length, JSON header {v, session, name, size}, size bytes of content; reply = 4 BE bytes + JSON
 // {ok, photos, state, stage, lines} - a common status shape for all receivers, so the iPhone app doesn't distinguish
-// the target). Special names: "status" (state query, size 0) and "done" (end of session). Files land in Places/<session>/capture/; after “done”
+// the target). Special names: "status" (state query, size 0) and "done" (end of session). Files land in Places/<session>/capture/ (“<session> 2”, … when a memory with that name exists); after “done”
 // place.json is created with the video (video.mov, back.mov or the first .mov/.mp4). No automatic processing start: the user
 // starts the place in the window (rule: nothing starts on its own). In the window, listening is toggled by the “+” tile; always off after launch.
 import AppKit
@@ -159,8 +159,14 @@ final class PeerSession: @unchecked Sendable {
         if dir == nil {                                                       // first message: the session's capture folder
             let id = URL(fileURLWithPath: header.session).lastPathComponent
             guard !id.isEmpty, !id.hasPrefix(".") else { drop("bad session name “\(header.session)”"); return }
-            session = id
-            let captureDir = URL(fileURLWithPath: PlaceFiles(base.appendingPathComponent(id).path).capture, isDirectory: true)
+            // A finished memory with this name is never written into: the session gets the first free name (“id 2”, …), like a file import.
+            // A folder without place.json is an earlier receive of this session that broke off: continue in it.
+            var placeDir = base.appendingPathComponent(id), number = 2
+            while FileManager.default.fileExists(atPath: PlaceFiles(placeDir.path).placeJSON) {
+                placeDir = base.appendingPathComponent("\(id) \(number)"); number += 1
+            }
+            session = placeDir.lastPathComponent
+            let captureDir = URL(fileURLWithPath: PlaceFiles(placeDir.path).capture, isDirectory: true)
             do { try FileManager.default.createDirectory(at: captureDir, withIntermediateDirectories: true) } catch {
                 drop("can't create \(captureDir.path): \(error)"); return
             }
@@ -219,20 +225,12 @@ final class PeerSession: @unchecked Sendable {
     /// place.json with the session's video (if any); the place appears in the window, started manually. Throws if place.json can't be written.
     private func makePlace() throws -> Bool {
         guard let dir else { return false }
-        let place = dir.deletingLastPathComponent(), names = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
-        let videoName = ["video.mov", "back.mov"].first { names.contains($0) }
-            ?? names.first { ["mov", "mp4"].contains(($0 as NSString).pathExtension.lowercased()) }
-        guard let videoName else { return false }
-        let placeJSON = URL(fileURLWithPath: PlaceFiles(place.path).placeJSON, isDirectory: false)
-        if !FileManager.default.fileExists(atPath: placeJSON.path) {
-            try JSONEncoder().encode(PlaceInfo(title: session, video: dir.appendingPathComponent(videoName).path, created: Date())).write(to: placeJSON)
-        }
-        return true
+        return try RecordingImport.makePlace(capture: dir, title: session)
     }
 
     private func replyDone(video: Bool) {
         let fileCount = ((try? FileManager.default.contentsOfDirectory(atPath: dir?.path ?? "")) ?? []).filter { !$0.hasPrefix(".") }.count
-        reply(state: "done", stage: video ? "Received by Memorooms on \(mac). Open the memory there to start."
+        reply(state: "done", stage: video ? "Received by Memorooms on \(mac). Open it there and click Start to create the 3D memory."
                                            : "Received by Memorooms on \(mac), but there is no video in this session.",
               lines: ["\(fileCount) files", "Saved in \(dir?.deletingLastPathComponent().path ?? "")"])
     }

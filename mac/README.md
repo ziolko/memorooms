@@ -13,6 +13,11 @@ Models on the first run (`models` step, `ModelStore.swift`): compiled `.mlmodelc
 `./package_models.sh <url>` -> `dist/models/*.partNN` + `Sources/Memorooms/Pipeline/ModelManifest.swift` (URL, sizes, checksums); upload all parts
 to `<url>/` (Cloudflare R2, the dashboard accepts up to 300 MB), then `./make_app.sh`. `MEMOROOMS_MODELS_URL` changes the URL without rebuilding.
 
+Recording files from the iPhone (`<session>.memorooms`, a ZIP of the recording folder): `App/Import.swift` unpacks one with `ditto` into
+`Places/<session>/capture` + `place.json` - the same as a network receive (`RecordingImport.makePlace`, also used by `App/Peer.swift`); an existing
+place is never overwritten (“<session> 2”). From the window: double-click / Open With (document type in `make_app.sh`), drop, or “From a file…”.
+Command line: `Memorooms import <file.memorooms>` prints the new place folder; `MEMOROOMS_PLACES=<folder>` puts places elsewhere (tests).
+
 Window: `./make_app.sh` -> `Memorooms.app` (development build; double-click: video selection, step progress, splat preview); `Memorooms gui [<D>]` from the terminal.
 Release: `./release.sh` builds the sandboxed app, signs it for the App Store and uploads it to App Store Connect (TestFlight); `--no-upload` only exports.
 
@@ -31,7 +36,7 @@ and `Session.swift`). Change those formats only there; its tests (`../shared/tes
 
 | folder | contents |
 |---|---|
-| `App/` | the window and viewer: `main.swift` (entry point, command line), `AppWindow.swift` (window, root view), `Place.swift` (a memory, `place.json`), `AppModel.swift` (list of memories, start, rename, delete), `Job.swift` (running the pipeline, progress), `HomeView.swift` (memories grid), `WorkingView.swift` (chosen video, working screen), `RunReport.swift` (details, report), `AppHelpers.swift` (thumbnails, frame display, durations), `Preview.swift` + `Walk.swift` (walking through a splat), `Live.swift`, `Peer.swift` (receiving recordings from the iPhone), `Library.swift` (finished memories in `~/Movies/Memorooms`) |
+| `App/` | the window and viewer: `main.swift` (entry point, command line), `AppWindow.swift` (window, root view), `Place.swift` (a memory, `place.json`), `AppModel.swift` (list of memories, start, rename, delete), `Job.swift` (running the pipeline, progress), `HomeView.swift` (memories grid), `WorkingView.swift` (chosen video, working screen), `RunReport.swift` (details, report), `AppHelpers.swift` (thumbnails, frame display, durations), `Preview.swift` + `Walk.swift` (walking through a splat), `Live.swift`, `Peer.swift` (receiving recordings from the iPhone), `Import.swift` (`.memorooms` files from the iPhone), `Library.swift` (finished memories in `~/Movies/Memorooms`) |
 | `Pipeline/` | running the steps: `Pipeline.swift` (steps as child processes, locks, cleanup), `Step.swift` (step names, commands, markers), `PlaceFiles.swift` (paths inside a place folder), `Progress.swift` (status files for the window), `ModelStore.swift` + `ModelManifest.swift` (model download), `Samples.swift` + `SampleManifest.swift` (sample videos), `PhotoStream.swift` (training frames prepared in the background) |
 | `Pipeline/Steps/` | one file per step (table below) |
 | `Pipeline/CameraTracking/` | structure from motion for the `colmap` step: `Sift.swift` (features on the GPU), `Match.swift` (matching, COLMAP database), `Geom.swift` + `Ransac.swift` (two-view geometry), `Mapper.swift` (focal length, rotation averaging, tracks), `GP.swift` (global positions), `BA.swift` (bundle adjustment), `Tri.swift` (triangulation) |

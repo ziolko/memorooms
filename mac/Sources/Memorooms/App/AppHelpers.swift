@@ -68,10 +68,10 @@ func formatDuration(_ seconds: Double) -> String {
     return "\(total / 3600) h \(total / 60 % 60) min"
 }
 
-/// Choosing a video or a photo directory (system dialog).
+/// Choosing a video, a photo directory or a .memorooms recording shared from the iPhone (system dialog).
 @MainActor func pickVideo() -> URL? {
-    let p = NSOpenPanel(); p.allowedContentTypes = [.movie, .folder]; p.canChooseDirectories = true
-    p.message = "Choose a video of a room, or a folder of photos taken in order"; p.prompt = "Choose"
+    let p = NSOpenPanel(); p.allowedContentTypes = [.movie, .folder] + RecordingImport.types; p.canChooseDirectories = true
+    p.message = "Choose a video of a room, a folder of photos taken in order, or a .memorooms recording from your iPhone"; p.prompt = "Choose"
     return p.runModal() == .OK ? p.url : nil
 }
 

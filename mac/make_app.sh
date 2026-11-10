@@ -33,6 +33,23 @@ cat > "$APP/Contents/Info.plist" <<PL
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSLocalNetworkUsageDescription</key><string>Memorooms receives recordings from your iPhone, over Wi‑Fi or directly between the devices.</string>
   <key>NSBonjourServices</key><array><string>_memorooms._tcp</string></array>
+  <!-- <session>.memorooms shared from the iPhone (RecordingPackage in shared/, exported by the iPhone app): double-click / Open With imports it -->
+  <key>CFBundleDocumentTypes</key><array><dict>
+    <key>CFBundleTypeName</key><string>Memorooms Recording</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>Owner</string>
+    <key>LSItemContentTypes</key><array><string>com.memorooms.recording</string></array>
+  </dict></array>
+  <key>UTExportedTypeDeclarations</key><array><dict>
+    <key>UTTypeIdentifier</key><string>com.memorooms.recording</string>
+    <key>UTTypeDescription</key><string>Memorooms Recording</string>
+    <key>UTTypeConformsTo</key><array><string>public.zip-archive</string><string>public.data</string></array>
+    <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>memorooms</string></array></dict>
+    <key>UTTypeIcons</key><dict>
+      <key>UTTypeIconBadgeName</key><string>AppIcon</string>
+      <key>UTTypeIconText</key><string>memorooms</string>
+    </dict>
+  </dict></array>
 </dict></plist>
 PL
 if [[ -n $ID ]]; then

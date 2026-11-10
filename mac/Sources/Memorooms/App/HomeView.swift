@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Main screen: window title bar (“How to Record”),
-/// full-width grid of places (Zip-NeRF samples at the end, SampleCard); a video can be dropped anywhere on the window.
+/// full-width grid of places (Zip-NeRF samples at the end, SampleCard); a video, photo folder or .memorooms file can be dropped anywhere on the window.
 struct HomeView: View {
     @EnvironmentObject var app: AppModel
     @EnvironmentObject var peer: PeerReceiver
@@ -18,13 +18,22 @@ struct HomeView: View {
         .overlay {
             if dropping {
                 RoundedRectangle(cornerRadius: 14).strokeBorder(Color.accentColor, lineWidth: 3).background(Color.accentColor.opacity(0.06))
-                    .overlay { Label("Drop a video or a folder of photos to make a memory", systemImage: "film").font(.title3.weight(.semibold)).foregroundStyle(.tint) }
+                    .overlay { Label("Drop a video, a folder of photos or a Memorooms recording", systemImage: "film").font(.title3.weight(.semibold)).foregroundStyle(.tint) }
                     .padding(10).allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let name = app.importing {
+                HStack(spacing: 10) { ProgressView().controlSize(.small); Text("Adding “\(name)”…") }
+                    .padding(.horizontal, 16).padding(.vertical, 10).background(.regularMaterial, in: Capsule()).padding(20)
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $dropping) { items in
             _ = items.first?.loadObject(ofClass: URL.self) { u, _ in
-                if let u, Thumbs.isFolder(u) || UTType(filenameExtension: u.pathExtension)?.conforms(to: .movie) == true { Task { @MainActor in app.choose(u) } }
+                guard let u else { return }
+                if RecordingImport.isPackage(u) || Thumbs.isFolder(u) || UTType(filenameExtension: u.pathExtension)?.conforms(to: .movie) == true {
+                    Task { @MainActor in app.add(u) }
+                }
             }
             return true
         }
@@ -207,7 +216,7 @@ struct PlacesGrid: View {
     var sources: some View {
         VStack(alignment: .leading, spacing: 4) {
             source("From your iPhone", "Record a room with the Memorooms app and send it here", "iphone.radiowaves.left.and.right") { app.receive(true) }
-            source("From a video or photos…", "A video of a room, or a folder of photos taken in order", "film") { if let u = pickVideo() { app.choose(u) } }
+            source("From a file…", "A video of a room, a folder of photos taken in order, or a recording shared from the iPhone", "film") { if let u = pickVideo() { app.add(u) } }
         }
         .padding(8).frame(width: 340)
     }

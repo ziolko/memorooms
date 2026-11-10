@@ -86,7 +86,14 @@ struct WorkingView: View {
                 if let problem = job.problem {
                     Text(problem.advice).fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Button(job.failedStep == .stopped ? "Continue" : "Try again") { app.resume(place) }.buttonStyle(.borderedProminent)
+                        Button { app.resume(place) } label: {
+                            switch job.failedStep {
+                            case .notStarted: Label("Start", systemImage: "play.fill")
+                            case .stopped: Text("Continue")
+                            default: Text("Try again")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 8) {

@@ -9,7 +9,7 @@ import SwiftUI
     /// User-visible stage: name, description, symbol, pipeline steps.
     struct Stage { let title: String; let detail: String; let symbol: String; let steps: [Pipeline.Step] }
     /// Why the run isn't going: a failed step, paused, or a failure outside the steps.
-    enum Failure: Equatable { case step(Pipeline.Step), stopped, unknown }
+    enum Failure: Equatable { case step(Pipeline.Step), stopped, notStarted, unknown }   // notStarted: never run (e.g. just received from the iPhone)
     // weights = typical step time (s; colmap: GPU SIFT + our mapper) - for overall progress and time remaining
     static let plan: [(Pipeline.Step, Double)] = [(.sample, 60), (.models, 120), (.frames, 10), (.masks, 75), (.colmap, 250), (.scale, 3), (.session, 15), (.depth, 300), (.split, 9),
                                                  (.depthCons, 20), (.initSplat, 105), (.train, 790)]
@@ -120,6 +120,7 @@ import SwiftUI
         case .step(.colmap), .step(.scale), .step(.session):
             return ("We couldn't retrace how you moved.", "This usually means the video moves too fast or the room is too dark. Try recording again: walk slowly, turn gently, and switch on the lights.")
         case .stopped: return ("Paused.", "You can continue any time - everything finished so far is kept.")
+        case .notStarted: return ("Ready to start", "Memorooms turns the video into a 3D memory on this Mac. It takes a while; you can keep using your Mac in the meantime.")
         default: return ("Something went wrong.", "Try again. If it keeps happening, record the room again.")
         }
     }
@@ -147,7 +148,8 @@ import SwiftUI
             steps[i].frac = 0
         }
         let status = RunStatus.load(placeDir.path), failed = status?.state == .failed ? status?.currentStep : nil
-        if let failed, let i = steps.firstIndex(where: { $0.id == failed }) { steps[i].state = .failed; failedStep = .step(failed) } else { failedStep = .stopped }
+        if let failed, let i = steps.firstIndex(where: { $0.id == failed }) { steps[i].state = .failed; failedStep = .step(failed) }
+        else { failedStep = FileManager.default.fileExists(atPath: PlaceFiles(placeDir.path).runLog) ? .stopped : .notStarted }   // like the tile's “Not started”
     }
 
     func start(video: URL, dir placeDir: URL) {
