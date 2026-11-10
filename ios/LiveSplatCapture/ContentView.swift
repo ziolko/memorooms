@@ -6,25 +6,25 @@ struct MemoroomsCaptureApp: App {
     var body: some Scene { WindowGroup { ContentView().preferredColorScheme(.dark) } }
 }
 
-/// Jeden przepływ: Mac z Memorooms -> nagranie pokoju -> wysyłka -> gotowe.
+/// One flow: Mac with Memorooms -> room recording -> sending -> done.
 struct ContentView: View {
     @StateObject private var rec = RoomRecorder()
     @StateObject private var finder = MacFinder()
     @AppStorage("mac") private var chosen = ""
-    @AppStorage("welcomed") private var welcomed = false                     // ekran powitalny przeszedł (połączenie albo „Not now”)
+    @AppStorage("welcomed") private var welcomed = false                     // welcome screen completed (connect or “Not now”)
     @State private var tips = false
     @State private var picking = false
     @Environment(\.scenePhase) private var phase
-    @State private var confirmCancel = false                       // „Cancel” w trakcie nagrywania: potwierdzenie (nagranie przepada)
-    @State private var cameraDenied = false                        // brak zgody na aparat: prośba o włączenie w Ustawieniach
+    @State private var confirmCancel = false                       // “Cancel” while recording: confirmation (the recording is lost)
+    @State private var cameraDenied = false                        // no camera permission: ask to enable it in Settings
 
-    /// Cel wysyłki: wybrany komputer (tylko on, także gdy go chwilowo nie widać); bez wyboru - pierwszy znaleziony.
+    /// Send target: the chosen computer (only that one, even when temporarily not visible); with no choice - the first one found.
     private var mac: MacFinder.Mac? { chosen.isEmpty ? finder.macs.first : finder.macs.first { $0.name == chosen } }
 
     var body: some View {
         ZStack {
-            // podgląd aparatu stale w drzewie, ukryty poza nagrywaniem (10.11, awaria z TestFlight: SwiftUI zdejmował warstwę podglądu
-            // przy zmianie ekranu, gdy sesja na swojej kolejce ją podłączała - asercja w AVCaptureVideoPreviewLayer attachToFigCaptureSession)
+            // camera preview always in the tree, hidden outside recording (2026-11-10, TestFlight crash: SwiftUI removed the preview layer
+            // on a screen change while the session was attaching it on its queue - assertion in AVCaptureVideoPreviewLayer attachToFigCaptureSession)
             CameraView(layer: rec.preview).ignoresSafeArea().opacity(rec.phase == .preparing || rec.phase == .recording ? 1 : 0).allowsHitTesting(false)
             switch rec.phase {
             case .idle where !welcomed: WelcomeView(finder: finder, chosen: $chosen, done: $welcomed)
@@ -36,10 +36,10 @@ struct ContentView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             rec.finder = finder
-            if MacFinder.asked { finder.start() }                                  // zgoda na sieć lokalną: dopiero po „Connect” albo przy wysyłce
+            if MacFinder.asked { finder.start() }                                  // local network permission: only after “Connect” or when sending
         }
         .onChange(of: chosen) { rec.preferredMac = chosen }
-        .onChange(of: phase) { if phase == .active { finder.refresh() } }       // po powrocie z tła: stan Maca od nowa
+        .onChange(of: phase) { if phase == .active { finder.refresh() } }       // after returning from the background: refresh the Mac state
         .sheet(isPresented: $tips) { TipsSheet() }
         .sheet(isPresented: $picking) { MacPicker(finder: finder, chosen: $chosen) }
         .alert("Camera access is off", isPresented: $cameraDenied) {
@@ -51,14 +51,14 @@ struct ContentView: View {
         } message: { Text(rec.startError ?? "") }
     }
 
-    /// Nagrywanie po sprawdzeniu zgody na aparat (pierwszy raz: systemowe pytanie; odmowa: komunikat z drogą do Ustawień).
+    /// Recording after checking camera permission (first time: system prompt; denied: message pointing to Settings).
     private func record() {
         rec.preferredMac = chosen
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized: rec.start()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { ok in DispatchQueue.main.async { if ok { rec.start() } else { cameraDenied = true } } }
-        default: cameraDenied = true                                           // odmowa albo ograniczenie (Czas przed ekranem)
+        default: cameraDenied = true                                           // denied or restricted (Screen Time)
         }
     }
 
@@ -67,19 +67,19 @@ struct ContentView: View {
     private var startScreen: some View {
         VStack(spacing: 28) {
             Spacer()
-            Image("Logo").resizable().frame(width: 104, height: 104)                 // ikona aplikacji (Assets: Logo = AppIcon)
+            Image("Logo").resizable().frame(width: 104, height: 104)                 // app icon (Assets: Logo = AppIcon)
                 .clipShape(RoundedRectangle(cornerRadius: 23, style: .continuous)).shadow(color: .black.opacity(0.25), radius: 12, y: 6)
             VStack(spacing: 10) {
                 Text("Memorooms").font(.largeTitle.bold())
                 Text("Record a room and send it to Memorooms on your Mac.").foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             macRow
-            VStack(spacing: 8) {                                              // brak 0,5× = ostrzeżenie; LiDAR tylko gdy jest
+            VStack(spacing: 8) {                                              // no 0.5× = warning; LiDAR only when present
                 if let w = RoomRecorder.cameraWarning {
                     Label(w, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.yellow)
                         .padding(12).background(Color.yellow.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                 }
-                if RoomRecorder.lidarWithUltraWide {                          // brak LiDAR-u: bez wzmianki
+                if RoomRecorder.lidarWithUltraWide {                          // no LiDAR: no mention
                     Label("LiDAR depth is recorded too.", systemImage: "dot.radiowaves.forward").font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -93,7 +93,7 @@ struct ContentView: View {
         .padding(28)
     }
 
-    /// Komputer docelowy; stuknięcie otwiera listę komputerów w pobliżu (zmiana przed nagraniem).
+    /// Target computer; tapping opens the list of nearby computers (change before recording).
     @ViewBuilder private var macRow: some View {
         Button { if finder.denied { openSettings() } else { finder.start(); picking = true } } label: {
             VStack(spacing: 6) {
@@ -119,7 +119,7 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: nagrywanie
+    // MARK: recording
 
     private var recordingScreen: some View {
         ZStack {
@@ -152,7 +152,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: wysyłka
+    // MARK: sending
 
     private var sendScreen: some View {
         VStack(spacing: 22) {
@@ -189,8 +189,8 @@ struct ContentView: View {
     }
 }
 
-/// Pierwsze uruchomienie: co jest potrzebne i połączenie z Makiem. Prośba systemu o dostęp do sieci lokalnej pojawia się dopiero po
-/// „Connect to my Mac” (szukanie Maca); „Not now” - od razu do nagrywania (prośba przy pierwszej wysyłce).
+/// First launch: what is needed and connecting to the Mac. The system's local network access prompt appears only after
+/// “Connect to my Mac” (searching for the Mac); “Not now” - straight to recording (prompt on the first send).
 struct WelcomeView: View {
     @ObservedObject var finder: MacFinder
     @Binding var chosen: String
@@ -259,7 +259,7 @@ struct WelcomeView: View {
     }
 }
 
-/// Wybór komputera z Memorooms w pobliżu (lista odświeża się na bieżąco). Wybór zostaje zapamiętany.
+/// Choosing a nearby computer with Memorooms (the list updates live). The choice is remembered.
 struct MacPicker: View {
     @ObservedObject var finder: MacFinder
     @Binding var chosen: String
@@ -294,10 +294,10 @@ struct MacPicker: View {
     }
 }
 
-/// Ustawienia tej aplikacji (aparat, sieć lokalna).
+/// This app's settings (camera, local network).
 @MainActor func openSettings() { if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) } }
 
-/// Brak zgody na sieć lokalną: iPhone nie może szukać Maca. Po włączeniu w Ustawieniach wyszukiwanie rusza samo (powrót do aplikacji).
+/// No local network permission: the iPhone can't look for the Mac. Once enabled in Settings, browsing starts by itself (on return to the app).
 struct NetworkDenied: View {
     static let text = "Memorooms needs access to your local network to find your Mac. Turn on Local Network for Memorooms in Settings."
     let detail: String?
@@ -332,7 +332,7 @@ struct TipsSheet: View {
     }
 }
 
-/// Podgląd z kamery nagrania (warstwa podglądu sesji RoomRecorder).
+/// Preview from the recording camera (RoomRecorder session preview layer).
 struct CameraView: UIViewRepresentable {
     let layer: AVCaptureVideoPreviewLayer
     final class Host: UIView {

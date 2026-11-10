@@ -1,13 +1,13 @@
 import Foundation
 import Network
 
-/// Macy z otwartym Memorooms („Receive from iPhone”) w pobliżu: Bonjour „_memorooms._tcp” z includePeerToPeer (AWDL, jak AirDrop) -
-/// działa bez wspólnej sieci Wi‑Fi, wystarczy Wi‑Fi i Bluetooth włączone po obu stronach; przez wspólną sieć też.
-/// Lista Bonjour potrafi trzymać Maca długo po jego zniknięciu (zamknięta aplikacja, uśpienie, poza zasięgiem - bez pożegnania wpis
-/// żyje do końca TTL), więc pokazywane są tylko Macy, które co PROBE_EVERY s przyjmują połączenie w PROBE_TIMEOUT s.
-/// 9.11 (stan połączenia bywał błędny): Mac znika dopiero po PROBE_FAILS nieudanych sprawdzeniach z rzędu (AWDL zestawia łącze różnie
-/// długo), .waiting nie jest porażką (chwilowy przy zestawianiu; odmowa - przez limit czasu), sprawdzenia nie nakładają się (starszy
-/// wynik nie nadpisuje nowszego), wyszukiwanie wznawiane po błędzie i po powrocie aplikacji z tła (refresh).
+/// Nearby Macs with Memorooms open (“Receive from iPhone”): Bonjour “_memorooms._tcp” with includePeerToPeer (AWDL, like AirDrop) -
+/// works without a shared Wi‑Fi network, Wi‑Fi and Bluetooth on at both ends is enough; also over a shared network.
+/// The Bonjour list can keep a Mac long after it disappears (app closed, sleep, out of range - without a goodbye the entry
+/// lives until its TTL ends), so only Macs that accept a connection within PROBE_TIMEOUT s every PROBE_EVERY s are shown.
+/// 2026-11-09 (connection state was sometimes wrong): a Mac disappears only after PROBE_FAILS failed checks in a row (AWDL takes varying
+/// time to set up the link), .waiting is not a failure (transient during setup; refusal - via the timeout), checks don't overlap (an older
+/// result doesn't overwrite a newer one), browsing restarts after an error and when the app returns from the background (refresh).
 @MainActor final class MacFinder: ObservableObject {
     struct Mac: Identifiable, Equatable {
         let name: String, endpoint: NWEndpoint
@@ -15,17 +15,17 @@ import Network
         static func == (a: Mac, b: Mac) -> Bool { a.name == b.name }
     }
     static let PROBE_EVERY = 5.0, PROBE_TIMEOUT = 6.0, PROBE_FAILS = 2
-    @Published var macs: [Mac] = []                                           // znalezione i odpowiadające
-    private var found: [Mac] = []                                             // z Bonjour (mogą być nieaktualne)
+    @Published var macs: [Mac] = []                                           // found and responding
+    private var found: [Mac] = []                                             // from Bonjour (may be stale)
     private var alive = Set<String>()
-    private var fails = [String: Int]()                                       // nieudane sprawdzenia z rzędu
+    private var fails = [String: Int]()                                       // failed checks in a row
     private var browser: NWBrowser? = nil
     private var probing = false, probeAgain = false, loop: Task<Void, Never>? = nil
 
-    /// Szukanie już raz uruchomione (system zapytał o sieć lokalną) - od tego czasu startuje samo przy otwarciu aplikacji.
+    /// Browsing has been started once (the system asked about the local network) - from then on it starts by itself when the app opens.
     static var asked: Bool { UserDefaults.standard.bool(forKey: "peerAsked") }
     @Published private(set) var searching = false
-    /// Brak zgody na sieć lokalną (Ustawienia › Memorooms › Sieć lokalna): wyszukiwanie czeka z błędem kDNSServiceErr_PolicyDenied.
+    /// No local network permission (Settings › Memorooms › Local Network): browsing waits with error kDNSServiceErr_PolicyDenied.
     @Published private(set) var denied = false
     nonisolated static func policyDenied(_ e: NWError) -> Bool { if case .dns(let c) = e, c == -65570 { return true }; return false }
 
@@ -41,7 +41,7 @@ import Network
         }
     }
 
-    /// Powrót aplikacji na ekran: wyszukiwanie od nowa (system mógł je zatrzymać w tle) i sprawdzenie od razu.
+    /// App back on screen: restart browsing (the system may have stopped it in the background) and check right away.
     func refresh() {
         guard searching else { return }
         browser?.cancel(); browser = nil; browse()
@@ -58,8 +58,8 @@ import Network
             }.sorted { $0.name < $1.name }
             Task { @MainActor in guard let self else { return }; self.found = list; self.publish(); await self.probe() }
         }
-        b.stateUpdateHandler = { [weak self, weak b] st in                    // wyszukiwanie przerwane przez system: od nowa po chwili
-            switch st {                                                        // zgoda na sieć lokalną: odmowa / udzielona
+        b.stateUpdateHandler = { [weak self, weak b] st in                    // browsing interrupted by the system: restart after a moment
+            switch st {                                                        // local network permission: denied / granted
             case .waiting(let e), .failed(let e):
                 let d = Self.policyDenied(e)
                 Task { @MainActor in if self?.browser === b, self?.denied != d { self?.denied = d } }
@@ -81,8 +81,8 @@ import Network
         if now != macs { macs = now }
     }
 
-    /// Sprawdzenie wszystkich znalezionych naraz; wynik od razu na liście. Jedno naraz (prośba w trakcie: jeszcze raz po nim).
-    /// Odpowiedział - widoczny od razu; nie odpowiedział PROBE_FAILS razy z rzędu - ukryty.
+    /// Checks all found Macs at once; results go straight to the list. One at a time (a request during a check: run again after it).
+    /// Responded - visible right away; failed to respond PROBE_FAILS times in a row - hidden.
     private func probe() async {
         if probing { probeAgain = true; return }
         probing = true; defer { probing = false }
@@ -103,7 +103,7 @@ import Network
         } while probeAgain
     }
 
-    /// Czy Mac przyjmuje połączenie (samo połączenie TCP, bez wiadomości - Mac zamyka je po cichu).
+    /// Whether the Mac accepts a connection (just a TCP connection, no message - the Mac closes it silently).
     nonisolated static func reachable(_ e: NWEndpoint) async -> Bool {
         let p = NWParameters.tcp; p.includePeerToPeer = true
         let c = NWConnection(to: e, using: p)
@@ -114,7 +114,7 @@ import Network
                 switch st {
                 case .ready: finish(true)
                 case .failed, .cancelled: finish(false)
-                case .waiting(let e):                                                // odmowa połączenia - od razu; inne (zestawianie łącza) - czekamy
+                case .waiting(let e):                                                // connection refused - immediately; others (link setup) - we wait
                     if case .posix(let c) = e, c == .ECONNREFUSED { finish(false) }
                 default: break
                 }
@@ -132,9 +132,9 @@ import Network
     }
 }
 
-/// Wysyłka sesji do Memorooms po jednym połączeniu TCP (protokół v1, mac/Sources/livesplat/Peer.swift): wiadomość = 4 bajty BE
-/// długości nagłówka, nagłówek JSON {v, session, name, size}, treść; odpowiedź = 4 bajty BE + JSON statusu. Duże pliki kawałkami
-/// po 1 MB prosto z dysku.
+/// Sends a session to Memorooms over a single TCP connection (protocol v1, mac/Sources/livesplat/Peer.swift): message = 4-byte BE
+/// header length, JSON header {v, session, name, size}, body; reply = 4 BE bytes + status JSON. Large files in chunks
+/// of 1 MB straight from disk.
 actor PeerUploader {
     struct Status: Decodable { let state: String; let stage: String; let lines: [String] }
     static let service = "_memorooms._tcp"
@@ -172,7 +172,7 @@ actor PeerUploader {
 
     func close() { conn?.cancel(); conn = nil }
 
-    // MARK: połączenie
+    // MARK: connection
 
     private func connection() async throws -> NWConnection {
         if let c = conn, c.state == .ready { return c }
@@ -180,7 +180,7 @@ actor PeerUploader {
         let p = NWParameters.tcp; p.includePeerToPeer = true
         let c = NWConnection(to: endpoint, using: p); conn = c
         try await withCheckedThrowingContinuation { (k: CheckedContinuation<Void, Error>) in
-            let once = Once()                                                  // kontynuacja wznawiana raz (stany przychodzą dalej)
+            let once = Once()                                                  // continuation resumed once (states keep arriving)
             c.stateUpdateHandler = { st in
                 guard !once.done else { return }
                 switch st {

@@ -1,22 +1,22 @@
 #!/bin/zsh
-# Wysyłka Memorooms na Maca do App Store Connect (TestFlight na Macu, potem Mac App Store) - jak ios/release.sh.
-#   ./store_app.sh               aplikacja (make_app.sh, piaskownica) -> archiwum -> podpis sklepowy i wysyłka
-#   ./store_app.sh --no-upload   tylko archiwum i podpisana aplikacja w build/store/export (bez wysyłki)
-# Wymaga: aplikacji Memorooms w App Store Connect z platformą macOS (ten sam identyfikator com.memorooms.ios co na iPhonie), Xcode zalogowanego na konto zespołu 6J97B56MD7.
-# Certyfikat i profil sklepowy dobiera Xcode (-allowProvisioningUpdates, podpis automatyczny). Numer builda = data i godzina.
+# Uploads Memorooms for Mac to App Store Connect (TestFlight on the Mac, then the Mac App Store) - like ios/release.sh.
+#   ./store_app.sh               app (make_app.sh, sandbox) -> archive -> App Store signing and upload
+#   ./store_app.sh --no-upload   only the archive and the signed app in build/store/export (no upload)
+# Requires: the Memorooms app in App Store Connect with the macOS platform (the same identifier com.memorooms.ios as on the iPhone), Xcode signed in to team account 6J97B56MD7.
+# The App Store certificate and profile are chosen by Xcode (-allowProvisioningUpdates, automatic signing). Build number = date and time.
 set -euo pipefail
 cd "$(dirname "$0")"
 TEAM=${TEAM:-6J97B56MD7}
-XCODE=${XCODE:-/Applications/Xcode.app/Contents/Developer}   # tylko dla xcodebuild (swift build: domyślne narzędzia, jak make_app.sh)
+XCODE=${XCODE:-/Applications/Xcode.app/Contents/Developer}   # only for xcodebuild (swift build: default toolchain, like make_app.sh)
 DEV=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development: .*\)"/\1/p' | head -1)
-[[ -n $DEV ]] || { echo "brak certyfikatu Apple Development w pęku kluczy"; exit 1; }
+[[ -n $DEV ]] || { echo "no Apple Development certificate in the keychain"; exit 1; }
 SIGN_ID=$DEV ./make_app.sh
 A=Memorooms.app
 plist() { /usr/libexec/PlistBuddy -c "Print :$1" $A/Contents/Info.plist; }
 BUILD=$(plist CFBundleVersion); OUT=build/store; ARCHIVE=$OUT/Memorooms-$BUILD.xcarchive
 rm -rf $OUT/export; mkdir -p $ARCHIVE/Products/Applications
 ditto $A $ARCHIVE/Products/Applications/$A
-mkdir -p $ARCHIVE/dSYMs; dsymutil .build/release/livesplat -o $ARCHIVE/dSYMs/$A.dSYM   # symbole raportów awarii (TestFlight)
+mkdir -p $ARCHIVE/dSYMs; dsymutil .build/release/livesplat -o $ARCHIVE/dSYMs/$A.dSYM   # crash report symbols (TestFlight)
 cat > $ARCHIVE/Info.plist <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -52,6 +52,6 @@ PL
 LOG=$OUT/export-$BUILD.log
 DEVELOPER_DIR=$XCODE xcodebuild -exportArchive -archivePath $ARCHIVE -exportPath $OUT/export -exportOptionsPlist $OUT/ExportOptions.plist -allowProvisioningUpdates > $LOG 2>&1 || true
 grep -E "error|EXPORT|Upload|upload" $LOG || true
-grep -q "EXPORT SUCCEEDED" $LOG || { echo "eksport/wysyłka nieudana (pełny log: $LOG)"; exit 1; }
+grep -q "EXPORT SUCCEEDED" $LOG || { echo "export/upload failed (full log: $LOG)"; exit 1; }
 echo "build $BUILD: $ARCHIVE"
-[[ $DEST == export ]] && echo "wynik: $OUT/export" || echo "wysłane - w App Store Connect > TestFlight (macOS) pojawi się po przetworzeniu"
+[[ $DEST == export ]] && echo "result: $OUT/export" || echo "uploaded - it will appear in App Store Connect > TestFlight (macOS) after processing"

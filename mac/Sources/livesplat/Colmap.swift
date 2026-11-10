@@ -1,28 +1,28 @@
-// Krok 3 (stage3/steps/s03_colmap.py): rekonstrukcja rzadka na klatkach kluczowych - od 6.11 w całości nasza, bez programu COLMAP,
-// ten sam algorytm co jego potok globalny (feature_extractor, sequential_matcher, geometric_verifier, view_graph_calibrator,
-// global_mapper): cechy SIFT na GPU (Sift.swift), pary z kolejności (±SEQ, kwadratowo) + pętle i dopasowanie na GPU (Match.swift),
-// weryfikacja geometryczna, ogniskowa z grafu widoków, uśrednianie obrotów i ślady (Geom.swift, Mapper.swift), pozycje globalne,
-// bundle adjustment i retriangulacja (GP.swift, BA.swift, Tri.swift). Baza SQLite i model w układzie COLMAP-a (narzędzia COLMAP-a
-// nadal mogą je czytać). Jedna kamera OPENCV (samokalibracja zniekształceń) z ogniskową startową z kroku 1 bez flagi „znana”,
-// doprecyzowaną z grafu widoków i w BA. SIFT z niższym progiem PEAK (domyślny 0.0067 dawał ~290 cech na zdjęcie białego pokoju).
-// Maski osób z kroku 2. Model -> <D>/colmap/model (+ points_colmap.json: punkty zdjęć z głębią), ogniskowa i punkt główny do video.json.
-// Model czytany wprost z plików binarnych (cameras.bin, images.bin, points3D.bin).
+// Step 3 (stage3/steps/s03_colmap.py): sparse reconstruction on keyframes - since 2026-11-06 entirely our own, without the COLMAP program,
+// the same algorithm as its global pipeline (feature_extractor, sequential_matcher, geometric_verifier, view_graph_calibrator,
+// global_mapper): SIFT features on the GPU (Sift.swift), pairs from the sequence (±SEQ, quadratic) + loops and matching on the GPU (Match.swift),
+// geometric verification, focal length from the view graph, rotation averaging and tracks (Geom.swift, Mapper.swift), global positioning,
+// bundle adjustment and retriangulation (GP.swift, BA.swift, Tri.swift). SQLite database and model in the COLMAP layout (COLMAP tools
+// can still read them). A single OPENCV camera (distortion self-calibration) with the initial focal length from step 1 without the “known” flag,
+// refined from the view graph and in BA. SIFT with a lower PEAK threshold (the default 0.0067 gave ~290 features per image of a white room).
+// Person masks from step 2. Model -> <D>/colmap/model (+ points_colmap.json: image points with depth), focal length and principal point to video.json.
+// Model read directly from the binary files (cameras.bin, images.bin, points3D.bin).
 import Foundation
 import SQLite3
 
 enum Colmap {
     static let SEQ = 12, PEAK = "0.002", NFEAT = "8192"
-    // Samokalibracja zniekształceń (5.11): kamera OPENCV (fx, fy, cx, cy, k1, k2, p1, p2) dopasowywana w mapperze, klatki prostowane w kroku 5.
-    // ARKitScenes ultrawide (surowa kamera): k1 0.039, k2 -0.037, +2.9 dB; iPhone 15 Pro 0.5× (IMG_0912): k1 -0.0035, k2 0.0003 (iOS prostuje).
+    // Distortion self-calibration (2026-11-05): OPENCV camera (fx, fy, cx, cy, k1, k2, p1, p2) fitted in the mapper, frames undistorted in step 5.
+    // ARKitScenes ultrawide (raw camera): k1 0.039, k2 -0.037, +2.9 dB; iPhone 15 Pro 0.5× (IMG_0912): k1 -0.0035, k2 0.0003 (iOS undistorts).
 
-    /// params: dla SIMPLE_PINHOLE (f, cx, cy). Kamera OPENCV (samokalibracja) przy wczytaniu zamieniana na równoważny
-    /// obiektyw bez zniekształceń (f = (fx + fy)/2, ten sam punkt główny; obserwacje wyprostowane), oryginał w dist (fx, fy, cx, cy, k1, k2, p1, p2).
+    /// params: for SIMPLE_PINHOLE (f, cx, cy). An OPENCV camera (self-calibration) is replaced on load with an equivalent
+    /// distortion-free lens (f = (fx + fy)/2, same principal point; observations undistorted), original in dist (fx, fy, cx, cy, k1, k2, p1, p2).
     struct Camera { var model: Int32; let w: UInt64; let h: UInt64; var params: [Double]; var dist: [Double]? = nil }
     struct Image { let id: UInt32; let q: [Double]; let t: [Double]; let cam: UInt32; let name: String; let xy: [(Double, Double)]; let pid: [Int64] }
     struct Model {
         var cameras: [UInt32: Camera] = [:]; var images: [UInt32: Image] = [:]; var points: [Int64: (Double, Double, Double)] = [:]
 
-        /// Macierz obrotu świat -> kamera z kwaternionu (w, x, y, z).
+        /// World -> camera rotation matrix from a quaternion (w, x, y, z).
         static func rot(_ q: [Double]) -> [[Double]] {
             let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).squareRoot()
             let w = q[0] / n, x = q[1] / n, y = q[2] / n, z = q[3] / n
@@ -35,7 +35,7 @@ enum Colmap {
     struct Reader {
         let d: Data; var o = 0
         init(_ path: String) throws {
-            guard let x = FileManager.default.contents(atPath: path) else { throw Fail("brak \(path)") }
+            guard let x = FileManager.default.contents(atPath: path) else { throw Fail("missing \(path)") }
             d = x
         }
         mutating func get<T>(_: T.Type) -> T {
@@ -64,7 +64,7 @@ enum Colmap {
             var xy = [(Double, Double)](), pid = [Int64]()
             xy.reserveCapacity(n); pid.reserveCapacity(n)
             for _ in 0..<n { let x = r.get(Double.self), y = r.get(Double.self); xy.append((x, y)); pid.append(r.get(Int64.self)) }
-            if let c = m.cameras[cam], c.model == 4 {                        // OPENCV: obserwacje w obrazie wyprostowanym (obiektyw f, cx, cy)
+            if let c = m.cameras[cam], c.model == 4 {                        // OPENCV: observations in the undistorted image (lens f, cx, cy)
                 let p = c.params, fn = (p[0] + p[1]) / 2
                 xy = xy.map { let (x, y) = undistortNorm((($0.0 - p[2]) / p[0], ($0.1 - p[3]) / p[1]), p); return (fn * x + p[2], fn * y + p[3]) }
             }
@@ -76,19 +76,19 @@ enum Colmap {
         r = try Reader("\(dir)/points3D.bin")
         for _ in 0..<r.get(UInt64.self) {
             let id = Int64(r.get(UInt64.self)); let x = r.get(Double.self), y = r.get(Double.self), z = r.get(Double.self)
-            r.o += 3 + 8                                                        // kolor (3 bajty), błąd (double)
-            let tl = Int(r.get(UInt64.self)); r.o += tl * 8                     // ślad: (image_id, point2D_idx)
+            r.o += 3 + 8                                                        // color (3 bytes), error (double)
+            let tl = Int(r.get(UInt64.self)); r.o += tl * 8                     // track: (image_id, point2D_idx)
             m.points[id] = (x, y, z)
         }
         return m
     }
 
-    /// Zniekształcenie OPENCV współrzędnych znormalizowanych (p: fx, fy, cx, cy, k1, k2, p1, p2).
+    /// OPENCV distortion of normalized coordinates (p: fx, fy, cx, cy, k1, k2, p1, p2).
     static func distortNorm(_ q: (Double, Double), _ p: [Double]) -> (Double, Double) {
         let (x, y) = q, r2 = x * x + y * y, rad = 1 + p[4] * r2 + p[5] * r2 * r2
         return (x * rad + 2 * p[6] * x * y + p[7] * (r2 + 2 * x * x), y * rad + p[6] * (r2 + 2 * y * y) + 2 * p[7] * x * y)
     }
-    /// Odwrotność distortNorm (iteracja punktu stałego, jak cv2.undistortPoints).
+    /// Inverse of distortNorm (fixed-point iteration, like cv2.undistortPoints).
     static func undistortNorm(_ q: (Double, Double), _ p: [Double]) -> (Double, Double) {
         var x = q.0, y = q.1
         for _ in 0..<20 {
@@ -97,8 +97,8 @@ enum Colmap {
         return (x, y)
     }
 
-    /// Wyprostowanie obrazu (W×H tej kamery albo zmniejszonego o s): piksel wyjścia -> obiektyw f, cx, cy -> zniekształcenie -> piksel
-    /// źródła (konwencja COLMAP: środek piksela +0.5). nearest: maski; poza obrazem / poza wierszami rows (pasy): 0, valid = false.
+    /// Image undistortion (W×H of this camera or downscaled by s): output pixel -> lens f, cx, cy -> distortion -> source
+    /// pixel (COLMAP convention: pixel center +0.5). nearest: masks; outside the image / outside rows (bands): 0, valid = false.
     static func undistort(_ im: Image8, _ p: [Double], s: Double, rows: (Int, Int), nearest: Bool) -> (Image8, [Bool]) {
         let W = im.w, H = im.h, c = im.c, fn = (p[0] + p[1]) / 2 * s, cx = p[2] * s, cy = p[3] * s
         var out = Image8(w: W, h: H, c: c), ok = [Bool](repeating: false, count: W * H)
@@ -127,7 +127,7 @@ enum Colmap {
         return (out, ok)
     }
 
-    /// Punkty zdjęcia z punktem 3D: (u, v, głębia w kamerze), tylko przed kamerą.
+    /// Image points with a 3D point: (u, v, depth in camera), only in front of the camera.
     static func imagePoints(_ m: Model, _ im: Image) -> [[Double]] {
         let R = Model.rot(im.q); var out = [[Double]]()
         for (i, p) in im.pid.enumerated() where p >= 0 {
@@ -150,75 +150,75 @@ enum Colmap {
         for k in key {
             let n = fr[k]["file"] as! String
             try fm.createSymbolicLink(atPath: "\(O)/images/\(n)", withDestinationPath: URL(fileURLWithPath: "\(D)/video/\(n)").standardizedFileURL.path)
-            let m = try Image8.read("\(D)/masks/\(n.dropLast(4)).png", channels: 1)  // jak w COLMAP: czarne = pomiń (maska: 0 = osoba / pas)
-            var big = Image8(w: W, h: H, c: 1)                                    // najbliższy sąsiad do pełnej rozdzielczości
+            let m = try Image8.read("\(D)/masks/\(n.dropLast(4)).png", channels: 1)  // as in COLMAP: black = skip (mask: 0 = person / band)
+            var big = Image8(w: W, h: H, c: 1)                                    // nearest neighbor to full resolution
             for y in 0..<H { let sy = y * m.h / H; for x in 0..<W { big.px[y * W + x] = m.px[sy * m.w + x * m.w / W] } }
             try big.write("\(O)/masks/\(n).png")
         }
-        log("zdjęć: \(key.count) z \(fr.count) klatek")
+        log("images: \(key.count) of \(fr.count) frames")
         let db = "\(O)/database.db"
         let f0 = video["f"] as! Double, cx0 = video["cx"] as! Double, cy0 = video["cy"] as! Double
-        // baza w układzie COLMAP-a (jedna kamera OPENCV bez flagi znanej ogniskowej) i cechy SIFT na GPU (Sift.swift = VLFeat/COLMAP CPU,
-        // 99.9 % tych samych punktów); dalej dopasowanie (Match.swift: pary kolejne + pętle na GPU, dopasowanie na GPU) -> tabela matches
+        // database in the COLMAP layout (a single OPENCV camera without the known-focal-length flag) and SIFT features on the GPU (Sift.swift = VLFeat/COLMAP CPU,
+        // 99.9 % of the same points); then matching (Match.swift: sequential pairs + loops on the GPU, matching on the GPU) -> matches table
         let imgNames = key.map { fr[$0]["file"] as! String }.sorted()
         try Match.DB.create(db, w: W, h: H, params: [f0, f0, cx0, cy0, 0, 0, 0, 0], prior: false, names: imgNames)
         try Sift.runDB(db: db, images: "\(O)/images", masks: "\(O)/masks", Sift.Opts(peak: Double(PEAK)!, maxFeatures: Int(NFEAT)!), progress: { Progress.report(0.2 * $0) }) { log($0) }
         try Match.matchDB(db) { Progress.report(0.2 + 0.45 * $0) }
-        // ogniskowa z danych, nie z założenia o kamerze (6.11, Meetingroom: start 95° dawał złe minimum): weryfikacja przez macierz F,
-        // ogniskowa z grafu widoków (Fetzer), pozy par, uśrednianie obrotów i ślady - nasze (Mapper.swift, to samo co geometric_verifier,
-        // view_graph_calibrator i global_mapper COLMAP-a, sprawdzone na IMG_0912, ultrawide i Meetingroom); geometrie i kamera z powrotem do bazy
+        // focal length from the data, not from a camera assumption (2026-11-06, Meetingroom: starting at 95° gave a wrong minimum): verification via the F matrix,
+        // focal length from the view graph (Fetzer), pair poses, rotation averaging and tracks - our own (Mapper.swift, same as COLMAP's geometric_verifier,
+        // view_graph_calibrator and global_mapper, checked on IMG_0912, ultrawide and Meetingroom); geometries and camera written back to the database
         let d = try Match.DB(db)
         let (kp, names) = try d.keypoints(), cam = try d.camera()
         let lens = Geom.Lens(K: [f0, f0, cx0, cy0, 0, 0, 0, 0], w: Double(cam.w), h: Double(cam.h))
         let matches = try d.matches()
         var m = try Mapper.front(kp: kp, names: names, matches: matches, lens: lens, log: log, verified: { Progress.report(0.7) })
         try d.writeGeometries(m.1); try d.updateCamera(m.2)
-        log(String(format: "ogniskowa z grafu widoków: %.0f px (start %.0f)", m.2.f, f0)); Progress.report(0.72)
+        log(String(format: "focal length from the view graph: %.0f px (start %.0f)", m.2.f, f0)); Progress.report(0.72)
         try fm.createDirectory(atPath: "\(O)/sparse/0", withIntermediateDirectories: true)
-        // pozycje globalne, bundle adjustment i retriangulacja (GP.swift, BA.swift, Tri.swift - to samo co global_mapper), zapis do sparse/0
-        guard m.0.images.count >= MIN_REG else { throw Fail("za mało zdjęć z obrotami: \(m.0.images.count) z \(key.count) klatek kluczowych (wymagane >= \(MIN_REG))") }
-        log("model 0: \(m.0.images.count) zdjęć, pozycje globalne"); Progress.report(0.75)
+        // global positioning, bundle adjustment and retriangulation (GP.swift, BA.swift, Tri.swift - same as global_mapper), written to sparse/0
+        guard m.0.images.count >= MIN_REG else { throw Fail("too few images with rotations: \(m.0.images.count) of \(key.count) keyframes (required >= \(MIN_REG))") }
+        log("model 0: \(m.0.images.count) images, global positioning"); Progress.report(0.75)
         try GP.solve(&m.0); GP.postFilter(&m.0)
         log("model 0: bundle adjustment"); Progress.report(0.8)
         try BA.iterative(&m.0)
-        log("model 0: retriangulacja"); Progress.report(0.9)
+        log("model 0: retriangulation"); Progress.report(0.9)
         try Tri.run(&m.0, graph: Tri.Graph(model: m.0, matches: m.1.filter { $0.g.config != .degenerate && $0.g.config != .undefined }.map { (Match.DB.pairId($0.a, $0.b), $0.a, $0.b, $0.g.inliers) }))
         try BA.save(m.0, "\(O)/sparse/0", rigs: nil)
         Progress.report(1)
         try finish(D: D, video: &video, nKey: key.count, f0: f0)
     }
 
-    /// Przerwanie potoku, gdy wynik niewiarygodny (5.11): za mało zdjęć z pozą (< MIN_REG albo < MIN_REG_FRAC klatek kluczowych) albo
-    /// samokalibracja od czapy - zniekształcenie niemonotoniczne w kadrze albo przesuwające rogi o > MAX_SHIFT promienia
-    /// (np. 25 z 86 zdjęć IMG_9987: przerwane przez liczbę zdjęć).
+    /// Abort the pipeline when the result is unreliable (2026-11-05): too few images with a pose (< MIN_REG or < MIN_REG_FRAC of keyframes) or
+    /// a nonsensical self-calibration - distortion non-monotonic within the frame or shifting the corners by > MAX_SHIFT of the radius
+    /// (e.g. 25 of 86 images in IMG_9987: aborted due to the image count).
     static let MIN_REG = 30, MIN_REG_FRAC = 0.6, MAX_SHIFT = 0.3
     static func check(_ m: Model, _ nKey: Int) throws {
         let n = m.images.count
         if n < MIN_REG || Double(n) < MIN_REG_FRAC * Double(nKey) {
-            throw Fail(String(format: "za mało zdjęć z pozą: %d z %d klatek kluczowych (wymagane >= %d i >= %.0f %%)", n, nKey, MIN_REG, MIN_REG_FRAC * 100))
+            throw Fail(String(format: "too few images with a pose: %d of %d keyframes (required >= %d and >= %.0f %%)", n, nKey, MIN_REG, MIN_REG_FRAC * 100))
         }
         guard let c = m.cameras.values.first, let p = c.dist else { return }
-        var r2max = 0.0                                                          // najdalszy róg kadru (współrzędne znormalizowane)
+        var r2max = 0.0                                                          // farthest frame corner (normalized coordinates)
         for (u, v) in [(0.0, 0.0), (Double(c.w), 0), (0, Double(c.h)), (Double(c.w), Double(c.h))] {
             let x = (u - p[2]) / p[0], y = (v - p[3]) / p[1]; r2max = max(r2max, x * x + y * y)
         }
         let k1 = p[4], k2 = p[5], shift = abs(k1 * r2max + k2 * r2max * r2max)
         let mono = stride(from: 0.0, through: r2max, by: r2max / 50).allSatisfy { 1 + 3 * k1 * $0 + 5 * k2 * $0 * $0 > 0 }
         if !mono || shift > MAX_SHIFT {
-            throw Fail(String(format: "samokalibracja niewiarygodna: k1 %.4f, k2 %.4f (przesunięcie rogów %.0f %%%@)", k1, k2, shift * 100, mono ? "" : ", niemonotoniczne"))
+            throw Fail(String(format: "unreliable self-calibration: k1 %.4f, k2 %.4f (corner shift %.0f %%%@)", k1, k2, shift * 100, mono ? "" : ", non-monotonic"))
         }
     }
 
-    /// Wybór największego modelu, punkty zdjęć, obiektyw do video.json (osobno: sprawdzian na modelu z Pythona).
+    /// Pick the largest model, image points, lens to video.json (separate: check on the model from Python).
     static func finish(D: String, video: inout [String: Any], nKey: Int, f0: Double) throws {
         let O = "\(D)/colmap", fm = FileManager.default
         let dirs = try fm.contentsOfDirectory(atPath: "\(O)/sparse").filter { Int($0) != nil }.sorted()
         var best: (Model, String)? = nil
         for d in dirs {
-            let m = try load("\(O)/sparse/\(d)"); print("model \(d): \(m.images.count) zdjęć, \(m.points.count) punktów")
+            let m = try load("\(O)/sparse/\(d)"); print("model \(d): \(m.images.count) images, \(m.points.count) points")
             if best == nil || m.images.count > best!.0.images.count { best = (m, d) }
         }
-        guard let (m, d) = best else { throw Fail("COLMAP nie zbudował modelu") }
+        guard let (m, d) = best else { throw Fail("COLMAP did not build a model") }
         try check(m, nKey)
         if fm.fileExists(atPath: "\(O)/model") { try fm.removeItem(atPath: "\(O)/model") }
         try fm.copyItem(atPath: "\(O)/sparse/\(d)", toPath: "\(O)/model")
@@ -226,8 +226,8 @@ enum Colmap {
         let p = m.cameras.values.first!.params
         video["f"] = p[0]; video["cx"] = p[1]; video["cy"] = p[2]
         try JSONSerialization.data(withJSONObject: video).write(to: URL(fileURLWithPath: "\(D)/video.json"))
-        let ds = m.cameras.values.first!.dist.map { String(format: " (zniekształcenia: fx %.1f fy %.1f, k1 %.4f k2 %.4f p1 %.5f p2 %.5f)", $0[0], $0[1], $0[4], $0[5], $0[6], $0[7]) } ?? ""
-        print(String(format: "GOTOWE: model %@, %d/%d zdjęć, ogniskowa %.0f -> %.0f px", d, m.images.count, nKey, f0, p[0]) + ds)
+        let ds = m.cameras.values.first!.dist.map { String(format: " (distortion: fx %.1f fy %.1f, k1 %.4f k2 %.4f p1 %.5f p2 %.5f)", $0[0], $0[1], $0[4], $0[5], $0[6], $0[7]) } ?? ""
+        print(String(format: "DONE: model %@, %d/%d images, focal length %.0f -> %.0f px", d, m.images.count, nKey, f0, p[0]) + ds)
     }
 
     static func writePoints(_ m: Model, _ path: String) throws {

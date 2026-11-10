@@ -1,14 +1,14 @@
-// Początek mappera (6.11, zamiast colmap geometric_verifier, view_graph_calibrator i pierwszej części global_mapper): z cech
-// i dopasowań do modelu z obrotami i śladami, dalej GP.swift, BA.swift, Tri.swift.
-// 1. Weryfikacja geometryczna każdej pary (Geom.swift) bez znanej ogniskowej: F i H, konfiguracja, inliery; zapis do bazy.
-// 2. Kalibracja ogniskowej z grafu widoków (Fetzer; jak view_graph_calibrator): residua z F każdej pary, strata Cauchy 0.01,
-//    jedna kamera -> jedna niewiadoma, minimum znajdowane globalnie (siatka log + złoty podział) zamiast lokalnie jak Ceres;
-//    pary z błędem kalibracji > 2 zdegenerowane, reszta skalibrowana (E = KᵀFK) i re-estymowana ze znaną kamerą (próg 1 px,
-//    >= 30 inlierów, udział >= 0.25, z pozą względną).
-// 3. Graf póz (pary z pozą), największa spójna składowa, uśrednianie obrotów jak RotationEstimator: start z maksymalnego drzewa
-//    rozpinającego (wagi = liczba inlierów), L1 (ADMM, do 5 rund) i IRLS (Geman-McClure, σ 5°, do 100 rund), cechowanie
-//    pierwszym zdjęciem; filtr par o błędzie obrotu > 10°, znów największa składowa i doprecyzowanie bez inicjalizacji.
-// 4. Ślady: find-union po inlierach ważnych par, spójność w zdjęciu 10 px, >= 3 i <= 100 zdjęć; model: obroty, pozycje 0, punkty 0.
+// Start of the mapper (2026-11-06, replacing colmap geometric_verifier, view_graph_calibrator and the first part of global_mapper): from features
+// and matches to a model with rotations and tracks; continued in GP.swift, BA.swift, Tri.swift.
+// 1. Geometric verification of every pair (Geom.swift) without a known focal length: F and H, configuration, inliers; saved to the database.
+// 2. Focal length calibration from the view graph (Fetzer; like view_graph_calibrator): residuals from each pair's F, Cauchy loss 0.01,
+//    one camera -> one unknown, minimum found globally (log grid + golden-section search) instead of locally like Ceres;
+//    pairs with calibration error > 2 are degenerate, the rest calibrated (E = KᵀFK) and re-estimated with the known camera (threshold 1 px,
+//    >= 30 inliers, ratio >= 0.25, with relative pose).
+// 3. Pose graph (pairs with a pose), largest connected component, rotation averaging like RotationEstimator: start from a maximum spanning
+//    tree (weights = inlier count), L1 (ADMM, up to 5 rounds) and IRLS (Geman-McClure, σ 5°, up to 100 rounds), gauge fixed
+//    by the first image; filter pairs with rotation error > 10°, largest component again and refinement without initialization.
+// 4. Tracks: union-find over inliers of valid pairs, in-image consistency 10 px, >= 3 and <= 100 images; model: rotations, positions 0, points 0.
 import Accelerate
 import Foundation
 import SQLite3
@@ -22,17 +22,17 @@ enum Mapper {
     static let MIN_INLIERS = 15, MAX_CALIB_ERR = 2.0, CAUCHY = 0.01, MAX_ROT_ERR_DEG = 10.0, MIN_MODEL = 3
     static let TRACK_CONSISTENCY = 10.0, TRACK_MIN_VIEWS = 3, TRACK_MAX_VIEWS = 100
 
-    // MARK: 1. weryfikacja
+    // MARK: 1. verification
 
-    /// Geometria każdej pary równolegle (ziarno = pair_id: wynik powtarzalny). calibrated: ze znaną kamerą (E) zamiast F.
+    /// Geometry of every pair in parallel (seed = pair_id: reproducible result). calibrated: with a known camera (E) instead of F.
     static func verify(_ pairs: [(UInt32, UInt32, [(UInt32, UInt32)])], kp: [UInt32: [P2]], lens: Geom.Lens, calibrated: Bool, opts: Geom.Opts = Geom.Opts()) -> [Pair] {
         let gs = Geom.verifyBatch(pairs.map { (kp[$0.0]!, kp[$0.1]!, $0.2) }, lens: lens, calibrated: calibrated, opts, seeds: pairs.map { UInt64(Match.DB.pairId($0.0, $0.1)) })
         return (0..<pairs.count).map { Pair(a: pairs[$0].0, b: pairs[$0].1, matches: pairs[$0].2, g: gs[$0]) }
     }
 
-    // MARK: 2. kalibracja ogniskowej (estimators/cost_functions/calibration.h)
+    // MARK: 2. focal length calibration (estimators/cost_functions/calibration.h)
 
-    /// Współczynniki Fetzera pary z F i punktu głównego: (d01, d12).
+    /// Fetzer coefficients of a pair from F and the principal point: (d01, d12).
     static func fetzer(_ F: M3, _ cx: Double, _ cy: Double) -> ([Double], [Double]) {
         let K: M3 = [1, 0, cx, 0, 1, cy, 0, 0, 1], G = Geom.mul(Geom.mul(Geom.tr(K), F), K)
         let (U, s, V) = Geom.svd3(G)
@@ -44,7 +44,7 @@ enum Mapper {
         func d(_ u: Int, _ v: Int) -> [Double] { [ai[u] * aj[v] - ai[v] * aj[u], ai[u] * bj[v] - ai[v] * bj[u], bi[u] * aj[v] - bi[v] * aj[u], bi[u] * bj[v] - bi[v] * bj[u]] }
         return (d(1, 0), d(2, 1))
     }
-    /// Residua Fetzera (r1, r2) dla wspólnej ogniskowej f.
+    /// Fetzer residuals (r1, r2) for a shared focal length f.
     @inline(__always) static func fetzerRes(_ d01: [Double], _ d12: [Double], _ f2: Double) -> (Double, Double) {
         var den1 = f2 * d01[0] + d01[1]; if den1 == 0 { den1 = 1e-6 }
         let K1 = -(f2 * d01[2] + d01[3]) / den1
@@ -53,8 +53,8 @@ enum Mapper {
         return ((f2 - K1) / f2, (f2 - K2) / f2)
     }
 
-    /// Ogniskowa ze wszystkich par nieskalibrowanych z F: minimum Σ Cauchy(r1² + r2²) (skala 0.01) po f w [f0/10, 10 f0]
-    /// (siatka 600 punktów w skali log, potem złoty podział); zwraca f i błędy kalibracji par (r1² + r2²).
+    /// Focal length from all uncalibrated pairs with F: minimum of Σ Cauchy(r1² + r2²) (scale 0.01) over f in [f0/10, 10 f0]
+    /// (600-point grid on a log scale, then golden-section search); returns f and the pairs' calibration errors (r1² + r2²).
     static func calibrateFocal(_ pairs: [Pair], f0: Double, cx: Double, cy: Double) -> (f: Double, errors: [Int: Double]) {
         var coef = [(Int, [Double], [Double])]()
         for (i, p) in pairs.enumerated() where p.g.config == .uncalibrated { if let F = p.g.F { let (d01, d12) = fetzer(F, cx, cy); coef.append((i, d01, d12)) } }
@@ -81,14 +81,14 @@ enum Mapper {
         return (f, errors)
     }
 
-    /// Kalibracja jak CalibrateViewGraph: ogniskowa, pary z błędem > 2 zdegenerowane, reszta skalibrowana i re-estymowana
-    /// ze znaną kamerą (próg 1 px, >= 30 inlierów, udział >= 0.25) z pozą względną. Zwraca nowy obiektyw.
+    /// Calibration like CalibrateViewGraph: focal length, pairs with error > 2 degenerate, the rest calibrated and re-estimated
+    /// with the known camera (threshold 1 px, >= 30 inliers, ratio >= 0.25) with relative pose. Returns the new lens.
     static func calibrate(_ pairs: inout [Pair], kp: [UInt32: [P2]], lens: Geom.Lens, log: (String) -> Void) -> Geom.Lens {
         let (f, errors) = calibrateFocal(pairs, f0: lens.f, cx: lens.K[2], cy: lens.K[3])
         var newLens = lens; newLens.K[0] = f; newLens.K[1] = f
         var invalid = 0, valid = [Int]()
         for (i, e) in errors { if e > MAX_CALIB_ERR * MAX_CALIB_ERR { pairs[i].g.config = .degenerate; invalid += 1 } else { valid.append(i) } }
-        log(String(format: "ogniskowa z grafu widoków: %.1f px (start %.1f, %d par); nieprawidłowych par %d / %d", f, lens.f, errors.count, invalid, errors.count))
+        log(String(format: "focal length from view graph: %.1f px (start %.1f, %d pairs); invalid pairs %d / %d", f, lens.f, errors.count, invalid, errors.count))
         var o = Geom.Opts(); o.ransac.maxError = 1; o.minNumInliers = 30; o.minInlierRatio = 0.25; o.computePose = true
         let vs = valid.sorted()
         let gs = Geom.verifyBatch(vs.map { (kp[pairs[$0].a]!, kp[pairs[$0].b]!, pairs[$0].matches) }, lens: newLens, calibrated: true, o, seeds: vs.map { UInt64(Match.DB.pairId(pairs[$0].a, pairs[$0].b)) &+ 7 })
@@ -96,8 +96,8 @@ enum Mapper {
         return newLens
     }
 
-    /// Pozy par, które ich nie mają (jak MaybeDecomposeRelativePoses w global_mapper): skalibrowane/nieskalibrowane z E lub F -> E,
-    /// płaskie/panoramiczne z H (przy okazji rozstrzyga płaska/panoramiczna); t unormowane. Zwraca (udane, nieudane).
+    /// Poses for pairs that lack them (like MaybeDecomposeRelativePoses in global_mapper): calibrated/uncalibrated from E or F -> E,
+    /// planar/panoramic from H (which also decides planar vs. panoramic); t normalized. Returns (succeeded, failed).
     static func decomposePoses(_ pairs: inout [Pair], kp: [UInt32: [P2]], lens: Geom.Lens) -> (Int, Int) {
         let todo = pairs.indices.filter { pairs[$0].g.R == nil && [.calibrated, .uncalibrated, .planar, .panoramic, .planarOrPanoramic].contains(pairs[$0].g.config) && !pairs[$0].g.inliers.isEmpty }
         var okFlags = [Bool](repeating: false, count: todo.count)
@@ -115,10 +115,10 @@ enum Mapper {
         return (ok, todo.count - ok)
     }
 
-    // MARK: 3. obroty
+    // MARK: 3. rotations
 
     static func quat(_ R: M3) -> [Double] { BA.quat(R) }
-    /// log: obrót -> wektor osi i kąta (przez kwaternion, w >= 0).
+    /// log: rotation -> axis-angle vector (via quaternion, w >= 0).
     static func logRot(_ R: M3) -> V3 {
         let q = BA.quat(R), n = (q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).squareRoot()
         if n < 1e-15 { return (0, 0, 0) }
@@ -127,7 +127,7 @@ enum Mapper {
     static func expRot(_ w: V3) -> M3 { BA.leftRot([w.0, w.1, w.2], Geom.I3) }
     static func angleDeg(_ A: M3, _ B: M3) -> Double { let M = Geom.mul(Geom.tr(A), B); return acos(min(1, max(-1, (M[0] + M[4] + M[8] - 1) / 2))) * 180 / .pi }
 
-    /// Krawędź grafu póz: i < j (indeksy węzłów), R = cam_j_from_cam_i, waga = liczba inlierów.
+    /// Pose graph edge: i < j (node indices), R = cam_j_from_cam_i, weight = inlier count.
     struct Edge { let i: Int, j: Int; let R: M3; let w: Double }
 
     static func components(_ n: Int, _ edges: [Edge], valid: [Bool]) -> [[Int]] {
@@ -142,19 +142,19 @@ enum Mapper {
         return out.sorted { $0.count > $1.count }
     }
 
-    /// Uśrednianie obrotów na składowej (węzły active): zwraca cam_from_world dla aktywnych (nil dla pozostałych).
+    /// Rotation averaging on a component (active nodes): returns cam_from_world for the active ones (nil for the rest).
     static func rotationAveraging(_ n: Int, _ edges: [Edge], valid: [Bool], active: [Int], initial: [M3?], skipInit: Bool, log: (String) -> Void) -> [M3?] {
         let act = Set(active), ids = active.sorted(), local = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
         let m = ids.count
         let E = edges.enumerated().filter { valid[$0.offset] && act.contains($0.element.i) && act.contains($0.element.j) }
             .map { (i: local[$0.element.i]!, j: local[$0.element.j]!, R: $0.element.R, w: $0.element.w) }
         if m == 0 || E.isEmpty { return initial }
-        // start: maksymalne drzewo rozpinające (Kruskal), BFS od korzenia
+        // start: maximum spanning tree (Kruskal), BFS from the root
         var R = [M3](repeating: Geom.I3, count: m)
         if skipInit { for (k, id) in ids.enumerated() { R[k] = initial[id] ?? Geom.I3 } } else {
             var parent = Array(0..<m)
             func find(_ x: Int) -> Int { var x = x; while parent[x] != x { parent[x] = parent[parent[x]]; x = parent[x] }; return x }
-            var adj = [[(Int, M3)]](repeating: [], count: m)                  // (sąsiad, R_sąsiad_from_this)
+            var adj = [[(Int, M3)]](repeating: [], count: m)                  // (neighbor, R_neighbor_from_this)
             for e in E.sorted(by: { $0.w > $1.w }) {
                 let a = find(e.i), b = find(e.j); if a == b { continue }; parent[a] = b
                 adj[e.i].append((e.j, e.R)); adj[e.j].append((e.i, Geom.tr(e.R)))
@@ -165,7 +165,7 @@ enum Mapper {
                 for (v, Rvu) in adj[u] where !seen[v] { seen[v] = true; R[v] = Geom.mul(Rvu, R[u]); queue.append(v) } }
         }
         let fixed = 0, fixedR = R[0]
-        let nr = 3 * E.count + 3                                                  // residua: 3 na krawędź + 3 cechowania
+        let nr = 3 * E.count + 3                                                  // residuals: 3 per edge + 3 for the gauge
         func residuals() -> [Double] {
             var r = [Double](repeating: 0, count: nr)
             for (e, ed) in E.enumerated() {
@@ -175,7 +175,7 @@ enum Mapper {
             let g = logRot(Geom.mul(Geom.tr(fixedR), R[fixed])); r[nr - 3] = g.0; r[nr - 2] = g.1; r[nr - 1] = g.2
             return r
         }
-        func Amul(_ x: [Double]) -> [Double] {                                  // A x: krawędź: x_j - x_i; cechowanie: x_fixed
+        func Amul(_ x: [Double]) -> [Double] {                                  // A x: edge: x_j - x_i; gauge: x_fixed
             var y = [Double](repeating: 0, count: nr)
             for (e, ed) in E.enumerated() { for k in 0..<3 { y[3 * e + k] = x[3 * ed.j + k] - x[3 * ed.i + k] } }
             for k in 0..<3 { y[nr - 3 + k] = x[3 * fixed + k] }
@@ -187,7 +187,7 @@ enum Mapper {
             for k in 0..<3 { x[3 * fixed + k] += y[nr - 3 + k] }
             return x
         }
-        // Laplasjan ważony (AᵀWA) w CSC (dolny trójkąt, skalarny); struktura stała
+        // Weighted Laplacian (AᵀWA) in CSC (lower triangle, scalar); fixed structure
         var nbr = [[Int]](repeating: [], count: m)
         for ed in E { nbr[ed.i].append(ed.j); nbr[ed.j].append(ed.i) }
         var colStart = [Int](), rowIdx = [Int32](), posOf = [[Int: Int]](repeating: [:], count: m)
@@ -207,7 +207,7 @@ enum Mapper {
             }
             return V
         }
-        /// Rozwiązanie L x = b dla 3 współrzędnych naraz (b, x: 3m, współrzędna k w x[3i+k]).
+        /// Solves L x = b for 3 coordinates at once (b, x: 3m, coordinate k in x[3i+k]).
         func solve(_ Vals: [Double], _ b: [Double]) -> [Double]? {
             var V = Vals, cs = colStart, ri = rowIdx, x = [Double](repeating: 0, count: 3 * m), ok = true
             cs.withUnsafeMutableBufferPointer { csp in ri.withUnsafeMutableBufferPointer { rip in V.withUnsafeMutableBufferPointer { vp in
@@ -230,7 +230,7 @@ enum Mapper {
             for i in 0..<m { let s = (step[3 * i], step[3 * i + 1], step[3 * i + 2]); R[i] = Geom.mul(R[i], expRot((-s.0, -s.1, -s.2))); total += Geom.norm(s) }
             return total / Double(m)
         }
-        // L1 (ADMM na |A x - r|₁; AᵀA raz)
+        // L1 (ADMM on |A x - r|₁; AᵀA once)
         let ridge = 1e-9, L1 = laplacian(nil, ridge: ridge)
         var admmIters = 10, prevNorm = 0.0
         for it in 0..<5 {
@@ -251,7 +251,7 @@ enum Mapper {
                 let atu = Atmul(u, nil).reduce(0) { $0 + $1 * $1 }.squareRoot()
                 if rn.squareRoot() < epsPri + 1e-2 * max(bn, max(axn, zn)) && sn.squareRoot() < epsDual + 1e-2 * atu { break }
             }
-            if failed { log("uśrednianie obrotów: rozkład L1 nieudany"); break }
+            if failed { log("rotation averaging: L1 factorization failed"); break }
             let curNorm = x.reduce(0) { $0 + $1 * $1 }.squareRoot(), avg = update(x)
             if avg < 0.001 || abs(prevNorm - curNorm) < 1e-12 { break }
             prevNorm = curNorm; admmIters = min(admmIters * 2, 100); _ = it
@@ -262,7 +262,7 @@ enum Mapper {
             let r = residuals()
             var w = [Double](repeating: 0, count: E.count)
             for e in 0..<E.count { let e2 = r[3 * e] * r[3 * e] + r[3 * e + 1] * r[3 * e + 1] + r[3 * e + 2] * r[3 * e + 2]; let t = e2 + sigma * sigma; w[e] = sigma * sigma / (t * t) }
-            guard let x = solve(laplacian(w, ridge: ridge), Atmul(r, w)) else { log("uśrednianie obrotów: rozkład IRLS nieudany"); break }
+            guard let x = solve(laplacian(w, ridge: ridge), Atmul(r, w)) else { log("rotation averaging: IRLS factorization failed"); break }
             if update(x) < 0.001 { break }
         }
         var out = initial
@@ -270,30 +270,30 @@ enum Mapper {
         return out
     }
 
-    /// Cały przebieg obrotów (jak GlobalMapper::RotationAveraging + dekompozycja składowych): największa składowa, uśrednianie,
-    /// filtr > 10°, największa składowa ważnych par, doprecyzowanie. Zwraca obroty zarejestrowanych i maskę ważnych krawędzi.
+    /// The full rotation pass (like GlobalMapper::RotationAveraging + component decomposition): largest component, averaging,
+    /// filter > 10°, largest component of valid pairs, refinement. Returns rotations of the registered images and a mask of valid edges.
     static func rotations(_ n: Int, _ edges: [Edge], log: (String) -> Void) -> ([M3?], [Bool]) {
         var valid = [Bool](repeating: true, count: edges.count)
         var rot = [M3?](repeating: nil, count: n)
         for pass in 0..<2 {
             let comps = components(n, edges, valid: valid)
-            guard let active = comps.first, active.count >= MIN_MODEL else { log("uśrednianie obrotów: brak składowej"); return (rot, valid) }
+            guard let active = comps.first, active.count >= MIN_MODEL else { log("rotation averaging: no component"); return (rot, valid) }
             if pass == 0 { for i in 0..<n where !Set(active).contains(i) { rot[i] = nil } }
-            rot = rotationAveraging(n, edges, valid: valid, active: active, initial: rot, skipInit: false, log: log)   // jak COLMAP: oba przebiegi od drzewa rozpinającego
+            rot = rotationAveraging(n, edges, valid: valid, active: active, initial: rot, skipInit: false, log: log)   // like COLMAP: both passes start from the spanning tree
             let act = Set(active); for i in 0..<n where !act.contains(i) { rot[i] = nil }
             var bad = 0
             for (e, ed) in edges.enumerated() where valid[e] {
                 guard let Ri = rot[ed.i], let Rj = rot[ed.j] else { valid[e] = false; continue }
                 if angleDeg(Geom.mul(Rj, Geom.tr(Ri)), ed.R) > MAX_ROT_ERR_DEG { valid[e] = false; bad += 1 }
             }
-            log("uśrednianie obrotów \(pass + 1): \(active.count) zdjęć, par z błędem obrotu > \(Int(MAX_ROT_ERR_DEG))°: \(bad)")
+            log("rotation averaging \(pass + 1): \(active.count) images, pairs with rotation error > \(Int(MAX_ROT_ERR_DEG))°: \(bad)")
         }
         let comps = components(n, edges, valid: valid)
         if let active = comps.first { let act = Set(active); for i in 0..<n where !act.contains(i) { rot[i] = nil } }
         return (rot, valid)
     }
 
-    // MARK: 4. ślady (GlobalMapper::EstablishTracks)
+    // MARK: 4. tracks (GlobalMapper::EstablishTracks)
 
     static func tracks(_ pairs: [Pair], valid: [Bool], kp: [UInt32: [P2]], registered: Set<UInt32>) -> [[(UInt32, UInt32)]] {
         var parent = [UInt64: UInt64]()
@@ -324,11 +324,11 @@ enum Mapper {
         return out.sorted { $0.count > $1.count }
     }
 
-    // MARK: przebieg
+    // MARK: pipeline
 
-    /// Z cech, dopasowań i kamery (bez znanej ogniskowej) do modelu z obrotami i śladami; pary po weryfikacji i kalibracji
-    /// (do zapisu w bazie i grafu retriangulacji).
-    /// verified: po weryfikacji par (postęp kroku u wywołującego; log służy tylko ludziom).
+    /// From features, matches and camera (without a known focal length) to a model with rotations and tracks; pairs after verification and calibration
+    /// (for saving to the database and for the retriangulation graph).
+    /// verified: after pair verification (step progress is tracked by the caller; the log is for humans only).
     static func front(kp: [UInt32: [P2]], names: [UInt32: String], matches: [(UInt32, UInt32, [(UInt32, UInt32)])], lens: Geom.Lens, log: (String) -> Void,
                       verified: () -> Void = {}) throws -> (BA.Model, [Pair], Geom.Lens) {
         var t = Date()
@@ -340,18 +340,18 @@ enum Mapper {
         t = Date()
         let newLens = calibrate(&pairs, kp: kp, lens: lens, log: log)
         cfg = [:]; for p in pairs { cfg[p.g.config, default: 0] += 1 }
-        log(String(format: "po kalibracji: skalibrowane %d, płaskie %d, panoramiczne %d, zdegenerowane %d, z pozą %d; %.0f s",
+        log(String(format: "after calibration: calibrated %d, planar %d, panoramic %d, degenerate %d, with pose %d; %.0f s",
                    cfg[.calibrated] ?? 0, cfg[.planar] ?? 0, cfg[.panoramic] ?? 0, cfg[.degenerate] ?? 0, pairs.filter { $0.g.R != nil }.count, Date().timeIntervalSince(t)))
         t = Date()
         let dec = decomposePoses(&pairs, kp: kp, lens: newLens)
-        log("rozkład póz par bez pozy (z H lub F): \(dec.0) udanych, \(dec.1) nieudanych")
+        log("pose decomposition for pairs without a pose (from H or F): \(dec.0) succeeded, \(dec.1) failed")
         let ids = kp.keys.sorted(), idx = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
         var edges = [Edge](), edgePair = [Int]()
         for (k, p) in pairs.enumerated() { guard let R = p.g.R, p.g.inliers.count >= MIN_INLIERS else { continue }
             edges.append(Edge(i: idx[p.a]!, j: idx[p.b]!, R: R, w: Double(p.g.inliers.count))); edgePair.append(k) }
         let (rot, valid) = rotations(ids.count, edges, log: log)
         let registered = Set(ids.enumerated().filter { rot[$0.offset] != nil }.map { $0.element })
-        log(String(format: "obroty: %d / %d zdjęć w największej składowej, krawędzi %d (ważnych %d); %.0f s", registered.count, ids.count, edges.count, valid.filter { $0 }.count, Date().timeIntervalSince(t)))
+        log(String(format: "rotations: %d / %d images in the largest component, edges %d (valid %d); %.0f s", registered.count, ids.count, edges.count, valid.filter { $0 }.count, Date().timeIntervalSince(t)))
         t = Date()
         var pairValid = [Bool](repeating: false, count: pairs.count)
         for (e, k) in edgePair.enumerated() where valid[e] { pairValid[k] = true }
@@ -365,12 +365,12 @@ enum Mapper {
             for (img, f) in track { m.images[img]!.pid[Int(f)] = pid }
         }
         m.frames = BA.framesData(m)
-        log(String(format: "ślady: %d z %d obserwacjami; %.0f s", tr.count, tr.reduce(0) { $0 + $1.count }, Date().timeIntervalSince(t)))
+        log(String(format: "tracks: %d with %d observations; %.0f s", tr.count, tr.reduce(0) { $0 + $1.count }, Date().timeIntervalSince(t)))
         return (m, pairs, newLens)
     }
 
-    /// Same obroty z gotowych geometrii bazy (po COLMAP-owym view_graph_calibrator) -> <wyjście>: sprawdzian uśredniania obrotów
-    /// na identycznych krawędziach co global_mapper (pary bez pozy dostają ją z H lub F jak w MaybeDecomposeRelativePoses).
+    /// Rotations only, from the database's existing geometries (after COLMAP's view_graph_calibrator) -> <output>: a check of rotation averaging
+    /// on the same edges as global_mapper (pairs without a pose get one from H or F as in MaybeDecomposeRelativePoses).
     static func rotDB(db path: String, out: String) throws {
         let t0 = Date()
         func log(_ s: String) { print("\(s); \(Int(Date().timeIntervalSince(t0))) s") }
@@ -379,23 +379,23 @@ enum Mapper {
         let lens = Geom.Lens(K: cam.params, w: Double(cam.w), h: Double(cam.h))
         var pairs = try d.geometries().filter { $0.g.inliers.count >= MIN_INLIERS && $0.g.config != .undefined && $0.g.config != .degenerate }
         let dec = decomposePoses(&pairs, kp: kp, lens: lens)
-        log("par \(pairs.count), z pozą w bazie \(pairs.count - dec.0 - dec.1), rozłożonych \(dec.0) (nieudanych \(dec.1)), ogniskowa \(Int(lens.f)) px")
+        log("pairs \(pairs.count), with pose in database \(pairs.count - dec.0 - dec.1), decomposed \(dec.0) (failed \(dec.1)), focal length \(Int(lens.f)) px")
         let ids = kp.keys.sorted(), idx = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
         var edges = [Edge]()
         for p in pairs { guard let R = p.g.R, p.g.config != .watermark, p.g.config != .multiple else { continue }
             edges.append(Edge(i: idx[p.a]!, j: idx[p.b]!, R: R, w: Double(p.g.inliers.count))) }
         let (rot, valid) = rotations(ids.count, edges, log: log)
-        log("obroty: \(rot.filter { $0 != nil }.count) / \(ids.count) zdjęć, krawędzi \(edges.count) (ważnych \(valid.filter { $0 }.count))")
+        log("rotations: \(rot.filter { $0 != nil }.count) / \(ids.count) images, edges \(edges.count) (valid \(valid.filter { $0 }.count))")
         var m = BA.Model(); m.camId = 1; m.camModel = 4; m.w = UInt64(lens.w); m.h = UInt64(lens.h); m.K = lens.K
         for id in ids { if let R = rot[idx[id]!] { m.images[id] = BA.Img(q: quat(R), t: [0, 0, 0], cam: 1, name: names[id] ?? "\(id)", xy: kp[id]!, pid: [Int64](repeating: -1, count: kp[id]!.count)) } }
         m.frames = BA.framesData(m)
         try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
         try BA.save(m, out, rigs: nil)
-        print(String(format: "GOTOWE: %d zdjęć; %.1f s", m.images.count, Date().timeIntervalSince(t0)))
+        print(String(format: "DONE: %d images; %.1f s", m.images.count, Date().timeIntervalSince(t0)))
     }
 
-    /// Cały mapper na bazie z cechami i dopasowaniami (`livesplat mapper <baza> <wyjście>`): weryfikacja -> baza, kalibracja,
-    /// obroty, ślady -> <wyjście>/rot; pozycje globalne, BA, retriangulacja -> <wyjście>/model.
+    /// The full mapper on a database with features and matches (`livesplat mapper <database> <output>`): verification -> database, calibration,
+    /// rotations, tracks -> <output>/rot; global positions, BA, retriangulation -> <output>/model.
     static func run(db path: String, out: String, f0: Double? = nil) throws {
         let t0 = Date(), fm = FileManager.default
         func log(_ s: String) { print("\(s); \(Int(Date().timeIntervalSince(t0))) s") }
@@ -405,29 +405,29 @@ enum Mapper {
         if let f0 { lens.K[0] = f0; lens.K[1] = f0 }
         lens.K[4] = 0; lens.K[5] = 0; lens.K[6] = 0; lens.K[7] = 0
         let matches = try d.matches()
-        log("zdjęć \(kp.count), par z dopasowaniami \(matches.count), start ogniskowej \(Int(lens.f)) px")
+        log("images \(kp.count), pairs with matches \(matches.count), initial focal length \(Int(lens.f)) px")
         let (m, pairs, newLens) = try front(kp: kp, names: names, matches: matches, lens: lens, log: log)
         try d.writeGeometries(pairs); try d.updateCamera(newLens)
         try fm.createDirectory(atPath: "\(out)/rot", withIntermediateDirectories: true)
         try BA.save(m, "\(out)/rot", rigs: nil)
         var model = m
-        log("pozycje globalne"); try GP.solve(&model); GP.postFilter(&model)
+        log("global positions"); try GP.solve(&model); GP.postFilter(&model)
         log("bundle adjustment"); try BA.iterative(&model)
-        log("retriangulacja")
+        log("retriangulation")
         let graph = Tri.Graph(model: model, matches: pairs.filter { $0.g.config != .degenerate && $0.g.config != .undefined }.map { (Match.DB.pairId($0.a, $0.b), $0.a, $0.b, $0.g.inliers) })
         try Tri.run(&model, graph: graph)
         try BA.save(model, "\(out)/model", rigs: nil)
-        print(String(format: "GOTOWE: %d zdjęć, %d punktów, obiektyw %@; %.0f s", model.images.count, model.points.count, model.K.map { String(format: "%.4g", $0) }.joined(separator: " "), Date().timeIntervalSince(t0)))
+        print(String(format: "DONE: %d images, %d points, lens %@; %.0f s", model.images.count, model.points.count, model.K.map { String(format: "%.4g", $0) }.joined(separator: " "), Date().timeIntervalSince(t0)))
     }
 
-    // MARK: sprawdziany
+    // MARK: checks
 
     static func test() throws {
         var g = SplitMix(33), ok = 0
-        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("NIE: \(what)") }; ok += 1; print("  ok: \(what)") }
+        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("FAILED: \(what)") }; ok += 1; print("  ok: \(what)") }
         func u() -> Double { Double(g.next() >> 11) / Double(1 << 53) }
         func randRot(_ deg: Double) -> M3 { let a = Geom.unit((2 * u() - 1, 2 * u() - 1, 2 * u() - 1)), s = deg * .pi / 180 * (deg > 20 ? u() : 1); return expRot((a.0 * s, a.1 * s, a.2 * s)) }
-        // 1. uśrednianie obrotów: 80 kamer, krawędzie i..i+6 z szumem 0.5°, 15 % krawędzi błędnych (obrót losowy 20–180°)
+        // 1. rotation averaging: 80 cameras, edges i..i+6 with 0.5° noise, 15 % of edges wrong (random rotation 20–180°)
         let n = 80, truth = (0..<n).map { _ in randRot(180) }
         var edges = [Edge](), isBad = [Bool]()
         for i in 0..<n { for j in (i + 1)..<min(n, i + 7) {
@@ -435,23 +435,23 @@ enum Mapper {
             edges.append(Edge(i: i, j: j, R: bad ? Geom.mul(randRot(180), Rji) : Geom.mul(randRot(0.5), Rji), w: Double(50 + Int(u() * 100)))); isBad.append(bad) } }
         var logs = [String]()
         let (rot, valid) = rotations(n, edges, log: { logs.append($0) })
-        try expect(rot.allSatisfy { $0 != nil }, "uśrednianie obrotów: zarejestrowane \(rot.filter { $0 != nil }.count) / \(n) kamer")
-        // błąd względem prawdy po dopasowaniu cechowania (R_est = R_true · G, G = średnia chordalna)
+        try expect(rot.allSatisfy { $0 != nil }, "rotation averaging: registered \(rot.filter { $0 != nil }.count) / \(n) cameras")
+        // error vs. ground truth after aligning the gauge (R_est = R_true · G, G = chordal mean)
         var S = [Double](repeating: 0, count: 9)
         for i in 0..<n { let M = Geom.mul(Geom.tr(truth[i]), rot[i]!); for k in 0..<9 { S[k] += M[k] } }
         let (U, _, V) = Geom.svd3(S), G = Geom.mul(U, Geom.tr(V))
         var worst = 0.0, sum = 0.0
         for i in 0..<n { let e = angleDeg(Geom.mul(truth[i], G), rot[i]!); worst = max(worst, e); sum += e }
-        try expect(sum / Double(n) < 0.3 && worst < 0.8, String(format: "uśrednianie obrotów: błąd średni %.3f°, największy %.3f° (szum krawędzi 0.5°, 15 %% błędnych)", sum / Double(n), worst))
-        // błędne krawędzie o prawdziwym błędzie > 12° muszą wypaść, dobre (0.5°) zostać (błędne w pobliżu progu 10° mogą wypaść lub nie)
+        try expect(sum / Double(n) < 0.3 && worst < 0.8, String(format: "rotation averaging: mean error %.3f°, max %.3f° (edge noise 0.5°, 15 %% wrong)", sum / Double(n), worst))
+        // wrong edges with true error > 12° must be dropped, good ones (0.5°) kept (wrong ones near the 10° threshold may or may not be dropped)
         func trueErr(_ e: Int) -> Double { angleDeg(Geom.mul(truth[edges[e].j], Geom.tr(truth[edges[e].i])), edges[e].R) }
         let badKept = (0..<edges.count).filter { isBad[$0] && valid[$0] && trueErr($0) > 12 }.count, goodDropped = (0..<edges.count).filter { !isBad[$0] && !valid[$0] }.count
-        try expect(badKept == 0 && goodDropped == 0, "filtr krawędzi > \(Int(MAX_ROT_ERR_DEG))°: błędnych (> 12°) zostawionych \(badKept) / \(isBad.filter { $0 }.count), dobrych odrzuconych \(goodDropped)")
-        // 2. dwie składowe: większa (60) zostaje, mniejsza (20) nie
+        try expect(badKept == 0 && goodDropped == 0, "edge filter > \(Int(MAX_ROT_ERR_DEG))°: wrong (> 12°) kept \(badKept) / \(isBad.filter { $0 }.count), good dropped \(goodDropped)")
+        // 2. two components: the larger (60) stays, the smaller (20) does not
         var e2 = edges.filter { $0.j < 60 }; for i in 60..<n { for j in (i + 1)..<min(n, i + 4) { e2.append(Edge(i: i, j: j, R: Geom.mul(truth[j], Geom.tr(truth[i])), w: 10)) } }
         let (rot2, _) = rotations(n, e2, log: { _ in })
-        try expect((0..<60).allSatisfy { rot2[$0] != nil } && (60..<n).allSatisfy { rot2[$0] == nil }, "składowe: 60 zarejestrowanych, 20 pominiętych")
-        // 3. kalibracja ogniskowej (Fetzer): f = 900, cx 640, cy 480; F z prawdziwych póz; start 500
+        try expect((0..<60).allSatisfy { rot2[$0] != nil } && (60..<n).allSatisfy { rot2[$0] == nil }, "components: 60 registered, 20 skipped")
+        // 3. focal length calibration (Fetzer): f = 900, cx 640, cy 480; F from true poses; start 500
         let f = 900.0, cx = 640.0, cy = 480.0, Kt = Geom.K(f, f, cx, cy), Kti = Geom.Kinv(f, f, cx, cy)
         var pairs = [Pair]()
         for k in 0..<60 {
@@ -462,21 +462,21 @@ enum Mapper {
         }
         _ = Kt
         let (fc, errs) = calibrateFocal(pairs, f0: 500, cx: cx, cy: cy)
-        try expect(abs(fc - f) < 0.01 * f && errs.values.allSatisfy { $0 < 1e-6 }, String(format: "ogniskowa z F (Fetzer): %.1f px (prawda %.0f, start 500), błędy par max %.1e", fc, f, errs.values.max() ?? 0))
-        // 4. ślady: 5 zdjęć, cechy 0..9 na każdym; pary łączą cechę k zdjęcia a z cechą k zdjęcia b
+        try expect(abs(fc - f) < 0.01 * f && errs.values.allSatisfy { $0 < 1e-6 }, String(format: "focal length from F (Fetzer): %.1f px (truth %.0f, start 500), max pair error %.1e", fc, f, errs.values.max() ?? 0))
+        // 4. tracks: 5 images, features 0..9 on each; pairs link feature k of image a with feature k of image b
         var kp = [UInt32: [P2]](); for i in 0..<5 { kp[UInt32(i)] = (0..<10).map { (Double($0) * 50, Double(i)) } }
         func pair(_ a: Int, _ b: Int, _ m: [(Int, Int)]) -> Pair { var t = Geom.TVG(); t.config = .calibrated; t.inliers = m.map { (UInt32($0.0), UInt32($0.1)) }; return Pair(a: UInt32(a), b: UInt32(b), matches: [], g: t) }
         let tp = [pair(0, 1, [(0, 0), (1, 1), (2, 2), (3, 3)]), pair(1, 2, [(0, 0), (1, 1), (3, 5)]), pair(2, 3, [(0, 0), (5, 3)]), pair(0, 4, [(0, 0), (2, 2)]), pair(3, 4, [(3, 4)])]
-        // ślad 0: zdjęcia 0,1,2,3,4 (5 widoków); ślad 1: 0,1,2 (3); ślad 2: 0,1,4 (3); ślad 3: 0:3,1:3,2:5,3:3,4:4 -> cecha 3 i 4 w zdjęciu 4? nie: 3:3 i 4:4 to różne zdjęcia -> 5 widoków
+        // track 0: images 0,1,2,3,4 (5 views); track 1: 0,1,2 (3); track 2: 0,1,4 (3); track 3: 0:3,1:3,2:5,3:3,4:4 -> features 3 and 4 in image 4? no: 3:3 and 4:4 are different images -> 5 views
         var tr = tracks(tp, valid: [Bool](repeating: true, count: tp.count), kp: kp, registered: [0, 1, 2, 3, 4])
-        try expect(tr.count == 4 && tr[0].count == 5 && tr[1].count == 5 && tr[2].count == 3 && tr[3].count == 3, "ślady: \(tr.map { $0.count }) (oczekiwane [5, 5, 3, 3])")
-        // niespójny ślad: zdjęcie 1 cecha 1 i cecha 9 (400 px) w tym samym śladzie -> odrzucony; para niezarejestrowana (zdjęcie 5) pomijana
+        try expect(tr.count == 4 && tr[0].count == 5 && tr[1].count == 5 && tr[2].count == 3 && tr[3].count == 3, "tracks: \(tr.map { $0.count }) (expected [5, 5, 3, 3])")
+        // inconsistent track: image 1 feature 1 and feature 9 (400 px) in the same track -> rejected; unregistered pair (image 5) skipped
         var kp2 = kp; kp2[5] = kp[0]
         var tq = tp; tq.append(pair(2, 1, [(1, 9)])); tq.append(pair(0, 5, [(2, 2), (0, 0)]))
         tr = tracks(tq, valid: [Bool](repeating: true, count: tq.count), kp: kp2, registered: [0, 1, 2, 3, 4])
-        try expect(tr.count == 3 && tr.map { $0.count } == [5, 5, 3], "ślady: niespójny odrzucony, niezarejestrowane zdjęcie pominięte: \(tr.map { $0.count })")
+        try expect(tr.count == 3 && tr.map { $0.count } == [5, 5, 3], "tracks: inconsistent rejected, unregistered image skipped: \(tr.map { $0.count })")
         tr = tracks(tq, valid: tq.indices.map { $0 != 5 }, kp: kp2, registered: [0, 1, 2, 3, 4, 5])
-        try expect(tr.count == 4 && tr[2].count == 4, "ślady: para nieważna pominięta, zdjęcie 5 dołączone: \(tr.map { $0.count })")
-        print("sprawdziany mappera: \(ok) ok")
+        try expect(tr.count == 4 && tr[2].count == 4, "tracks: invalid pair skipped, image 5 included: \(tr.map { $0.count })")
+        print("mapper checks: \(ok) ok")
     }
 }

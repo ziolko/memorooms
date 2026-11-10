@@ -1,5 +1,5 @@
-// Mała algebra 3×3 w Double (macierze jako [[Double]], wektory [Double]): iloczyny, odwrotność obrotu, wektory własne macierzy
-// symetrycznej (Jacobi), minimalny obrót między wektorami (jak scipy Rotation.align_vectors dla jednej pary).
+// Small 3×3 algebra in Double (matrices as [[Double]], vectors [Double]): products, rotation inverse, eigenvectors of a
+// symmetric matrix (Jacobi), minimal rotation between vectors (like scipy Rotation.align_vectors for a single pair).
 import Foundation
 
 typealias V3 = [Double]
@@ -19,7 +19,7 @@ func mm(_ a: M3, _ b: M3) -> M3 {
 }
 func tr(_ m: M3) -> M3 { (0..<3).map { i in (0..<3).map { j in m[j][i] } } }
 
-/// Wartości i wektory własne macierzy symetrycznej 3×3 (Jacobi), rosnąco; wektory jako kolumny -> tu wiersze wyniku.
+/// Eigenvalues and eigenvectors of a symmetric 3×3 matrix (Jacobi), ascending; vectors as columns -> here rows of the result.
 func eigSym(_ a0: M3) -> (vals: V3, vecs: [V3]) {
     var a = a0; var v: M3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
     for _ in 0..<100 {
@@ -37,7 +37,7 @@ func eigSym(_ a0: M3) -> (vals: V3, vecs: [V3]) {
     return (order.map { a[$0][$0] }, order.map { j in [v[0][j], v[1][j], v[2][j]] })
 }
 
-/// Obrót o najmniejszym kącie przeprowadzający wektor jednostkowy a na b (Rodrigues).
+/// Smallest-angle rotation taking unit vector a to b (Rodrigues).
 func alignRot(from a: V3, to b: V3) -> M3 {
     let ax = cross(a, b), s = norm(ax), c = dot(a, b)
     if s < 1e-15 { return c > 0 ? [[1, 0, 0], [0, 1, 0], [0, 0, 1]] : [[1, 0, 0], [0, -1, 0], [0, 0, -1]] }
@@ -48,5 +48,5 @@ func alignRot(from a: V3, to b: V3) -> M3 {
     return R
 }
 
-/// Mediana jak numpy.
+/// Median like numpy.
 func median(_ a: [Double]) -> Double { let s = a.sorted(); let n = s.count; return n % 2 == 1 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2 }

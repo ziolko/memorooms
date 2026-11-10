@@ -1,8 +1,8 @@
-// Retriangulacja (6.11, zamiast etapu „iterative retriangulation and refinement” w colmap global_mapper) - wierne przeniesienie
-// GlobalMapper::IterativeRetriangulateAndRefine: wszystkie punkty usunięte, IncrementalTriangulator::TriangulateImage dla każdego
-// zdjęcia (graf dopasowań z two_view_geometries bazy, LO-RANSAC po parach obserwacji - próbkowanie kombinacjami, deterministyczne),
-// IncrementalMapper::IterativeGlobalRefinement (uzupełnianie i łączenie śladów, retriangulacja słabych par, do 5 rund BA ze stałym
-// obiektywem i filtrem 4 px / 1.5°), na koniec dwa BA z obiektywem, filtry i normalizacja. BA na GPU (BA.swift).
+// Retriangulation (2026-11-06, replacing the “iterative retriangulation and refinement” stage in colmap global_mapper) - a faithful port of
+// GlobalMapper::IterativeRetriangulateAndRefine: all points removed, IncrementalTriangulator::TriangulateImage for every
+// image (match graph from the database's two_view_geometries, LO-RANSAC over observation pairs - combination sampling, deterministic),
+// IncrementalMapper::IterativeGlobalRefinement (track completion and merging, retriangulation of weak pairs, up to 5 BA rounds with a fixed
+// lens and a 4 px / 1.5° filter), finally two BAs with the lens, filters and normalization. BA on the GPU (BA.swift).
 import Foundation
 import SQLite3
 
@@ -12,11 +12,11 @@ enum Tri {
         var reMaxAngle = 5.0, reMinRatio = 0.2, reMaxTrials = 1, minAngle = 1.0, ignoreTwoViewTracks = true
     }
 
-    /// Graf dopasowań (jak CorrespondenceGraph): dla każdego zdjęcia i cechy lista (zdjęcie, cecha), kolejność dodawania par wg pair_id.
+    /// Match graph (like CorrespondenceGraph): for each image and feature a list of (image, feature); pairs added in pair_id order.
     final class Graph {
-        var beg = [UInt32: [Int]](), corr = [UInt32: [(UInt32, UInt32)]](), pairs = [(Int64, UInt32, UInt32, Int)]()   // pair_id, a, b, liczba dopasowań
-        /// Z list dopasowań par (pair_id, a, b, [(cecha a, cecha b)]): jak CorrespondenceGraph::AddTwoViewGeometry - pary z mniej niż
-        /// minMatches dopasowaniami pomijane (UseInlierMatchesCheck), duplikaty i indeksy spoza zdjęcia odrzucane.
+        var beg = [UInt32: [Int]](), corr = [UInt32: [(UInt32, UInt32)]](), pairs = [(Int64, UInt32, UInt32, Int)]()   // pair_id, a, b, match count
+        /// From pair match lists (pair_id, a, b, [(feature a, feature b)]): like CorrespondenceGraph::AddTwoViewGeometry - pairs with fewer than
+        /// minMatches matches skipped (UseInlierMatchesCheck), duplicates and out-of-image indices rejected.
         init(model m: BA.Model, matches: [(Int64, UInt32, UInt32, [(UInt32, UInt32)])], minMatches: Int = 15) {
             var lists = [UInt32: [[(UInt32, UInt32)]]]()
             for (id, im) in m.images { lists[id] = [[(UInt32, UInt32)]](repeating: [], count: im.xy.count) }
@@ -26,7 +26,7 @@ enum Tri {
                 var cnt = 0
                 for (i1, i2) in ms {
                     guard Int(i1) < lists[a]!.count, Int(i2) < lists[b]!.count else { continue }
-                    if lists[a]![Int(i1)].contains(where: { $0.0 == b && $0.1 == i2 }) { continue }   // duplikat
+                    if lists[a]![Int(i1)].contains(where: { $0.0 == b && $0.1 == i2 }) { continue }   // duplicate
                     lists[a]![Int(i1)].append((b, i2)); lists[b]![Int(i2)].append((a, i1)); cnt += 1
                 }
                 pairs.append((pid, a, b, cnt))
@@ -37,7 +37,7 @@ enum Tri {
                 bg[l.count] = c.count; beg[id] = bg; corr[id] = c
             }
         }
-        /// Z tabeli two_view_geometries bazy COLMAP-a (config 0 i 1 = brak/zdegenerowana pomijane).
+        /// From the two_view_geometries table of a COLMAP database (config 0 and 1 = undefined/degenerate are skipped).
         convenience init(db path: String, model m: BA.Model) throws {
             let d = try Match.DB("file:\(path)?immutable=1")
             var rows = [(Int64, UInt32, UInt32, [(UInt32, UInt32)])]()
@@ -58,13 +58,13 @@ enum Tri {
         }
     }
 
-    /// Stan: model (pozy, obiektyw) + punkty w tablicach (indeks = id punktu), promienie wyprostowanych obserwacji.
+    /// State: model (poses, lens) + points in arrays (index = point id), rays of undistorted observations.
     final class State {
         var m: BA.Model
         let g: Graph
         var R = [UInt32: [Double]](), C = [UInt32: [Double]](), ray = [UInt32: [(Double, Double, Double)?]]()
         var X = [[Double]](), track = [[(UInt32, UInt32)]](), alive = [Bool]()
-        var pid = [UInt32: [Int]]()                                           // cecha -> punkt (-1)
+        var pid = [UInt32: [Int]]()                                           // feature -> point (-1)
         var reTrials = [Int64: Int]()
 
         init(_ m: BA.Model, _ g: Graph) {
@@ -90,13 +90,13 @@ enum Tri {
             let Rm = R[img]!, t = m.images[img]!.t
             return (Rm[0] * X[0] + Rm[1] * X[1] + Rm[2] * X[2] + t[0], Rm[3] * X[0] + Rm[4] * X[1] + Rm[5] * X[2] + t[1], Rm[6] * X[0] + Rm[7] * X[1] + Rm[8] * X[2] + t[2])
         }
-        /// Kąt (rad) między promieniem obserwacji a kierunkiem punktu (CalculateAngularReprojectionError; π bez prostowania).
+        /// Angle (rad) between the observation ray and the direction to the point (CalculateAngularReprojectionError; π without undistortion).
         func angErr(_ img: UInt32, _ idx: UInt32, _ X: [Double]) -> Double {
             guard let r = ray[img]![Int(idx)] else { return .pi }
             let c = cam(img, X), n = (c.0 * c.0 + c.1 * c.1 + c.2 * c.2).squareRoot()
             return acos(min(1, max(-1, (r.0 * c.0 + r.1 * c.1 + r.2 * c.2) / n)))
         }
-        /// Kwadrat błędu rzutu w pikselach (CalculateSquaredReprojectionError; max za kamerą).
+        /// Squared reprojection error in pixels (CalculateSquaredReprojectionError; max behind the camera).
         func sqPx(_ img: UInt32, _ idx: UInt32, _ X: [Double]) -> Double {
             let c = cam(img, X); if c.2 < Double.ulpOfOne { return .greatestFiniteMagnitude }
             let K = m.K, x = c.0 / c.2, y = c.1 / c.2, r2 = x * x + y * y, rad = 1 + K[4] * r2 + K[5] * r2 * r2
@@ -111,7 +111,7 @@ enum Tri {
         }
         func addObs(_ p: Int, _ img: UInt32, _ idx: UInt32) { track[p].append((img, idx)); pid[img]![Int(idx)] = p }
         func deletePoint(_ p: Int) { for (img, idx) in track[p] { pid[img]![Int(idx)] = -1 }; track[p] = []; alive[p] = false }
-        /// DeleteObservation: punkt usuwany, gdy ślad ma <= 2 obserwacje.
+        /// DeleteObservation: the point is removed when its track has <= 2 observations.
         func deleteObs(_ img: UInt32, _ idx: UInt32) {
             let p = pid[img]![Int(idx)]; if p < 0 { return }
             if track[p].count <= 2 { deletePoint(p); return }
@@ -124,9 +124,9 @@ enum Tri {
         var numPoints: Int { alive.reduce(0) { $0 + ($1 ? 1 : 0) } }
     }
 
-    // MARK: triangulacja (estimators/triangulation.cc, geometry/triangulation.cc)
+    // MARK: triangulation (estimators/triangulation.cc, geometry/triangulation.cc)
 
-    /// Najmniejszy wektor własny symetrycznej 4×4 (Jacobi).
+    /// Smallest eigenvector of a symmetric 4×4 matrix (Jacobi).
     static func minEig4(_ A0: [Double]) -> [Double]? {
         var A = A0, V = [1.0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
         for _ in 0..<50 {
@@ -148,15 +148,15 @@ enum Tri {
 
     struct Obs { let img: UInt32; let idx: UInt32 }
 
-    /// Estymator triangulacji (TriangulationEstimator::Estimate): 2 obserwacje - DLT z x/z promieni, więcej - DLT z promieni;
-    /// dodatnia głębokość we wszystkich, kąt triangulacji >= minTri dla jakiejś pary.
+    /// Triangulation estimator (TriangulationEstimator::Estimate): 2 observations - DLT from the rays' x/z, more - DLT from the rays;
+    /// positive depth in all of them, triangulation angle >= minTri for some pair.
     static func estimate(_ s: State, _ o: [Obs], _ minTri: Double) -> [Double]? {
         var xyz: [Double]?
         func P(_ img: UInt32) -> [Double] { let Rm = s.R[img]!, t = s.m.images[img]!.t; return [Rm[0], Rm[1], Rm[2], t[0], Rm[3], Rm[4], Rm[5], t[1], Rm[6], Rm[7], Rm[8], t[2]] }
         if o.count == 2 {
             let r1 = s.ray[o[0].img]![Int(o[0].idx)] ?? (0, 0, 1), r2 = s.ray[o[1].img]![Int(o[1].idx)] ?? (0, 0, 1)   // value_or(UnitZ)
             let P1 = P(o[0].img), P2 = P(o[1].img), p1 = (r1.0 / r1.2, r1.1 / r1.2), p2 = (r2.0 / r2.2, r2.1 / r2.2)
-            var A = [Double](repeating: 0, count: 16)                         // wiersze A, potem AᵀA (najmniejszy wektor osobliwy = własny AᵀA)
+            var A = [Double](repeating: 0, count: 16)                         // rows of A, then AᵀA (smallest singular vector = eigenvector of AᵀA)
             let rows = [(0..<4).map { p1.0 * P1[8 + $0] - P1[$0] }, (0..<4).map { p1.1 * P1[8 + $0] - P1[4 + $0] },
                         (0..<4).map { p2.0 * P2[8 + $0] - P2[$0] }, (0..<4).map { p2.1 * P2[8 + $0] - P2[4 + $0] }]
             for r in rows { for a in 0..<4 { for b in 0..<4 { A[4 * a + b] += r[a] * r[b] } } }
@@ -192,8 +192,8 @@ enum Tri {
         return Int(ceil(log(pf) / log(pout) * mult))
     }
 
-    /// LO-RANSAC jak EstimateTriangulation (próbki: kolejne pary (0,1), (0,2), … - CombinationSampler; ufność 0.9999, min. udział
-    /// inlierów 0.02 -> do 10000 prób; dla <= 15 obserwacji wszystkie pary); residuum kątowe² albo pikselowe². Zwraca punkt i maskę.
+    /// LO-RANSAC like EstimateTriangulation (samples: consecutive pairs (0,1), (0,2), … - CombinationSampler; confidence 0.9999, min. inlier
+    /// ratio 0.02 -> up to 10000 trials; for <= 15 observations all pairs); residual angular² or pixel². Returns the point and the mask.
     static func ransac(_ s: State, _ o: [Obs], angular: Bool, maxErr: Double, minTri: Double) -> ([Double], [Bool])? {
         let n = o.count; if n < 2 { return nil }
         let maxRes = maxErr * maxErr, nPairs = n * (n - 1) / 2
@@ -221,7 +221,7 @@ enum Tri {
                     }
                     if better(lbest, best) { best = lbest; bestX = lX; dyn = numTrials(best.0, n, 0.9999, 3) }
                 }
-                if cur >= dyn && cur >= minTrials { break }                   // jak COLMAP: sprawdzane tylko przy modelu z próbki
+                if cur >= dyn && cur >= minTrials { break }                   // like COLMAP: checked only when the sample yields a model
             }
         }
         guard let X = bestX, best.0 >= 2 else { return nil }
@@ -230,7 +230,7 @@ enum Tri {
 
     // MARK: IncrementalTriangulator
 
-    /// Find (przechodniość 1): odpowiedniki cechy w zdjęciach z pozą; liczba już striangulowanych.
+    /// Find (transitivity 1): correspondences of a feature in images with a pose; count of those already triangulated.
     static func find(_ s: State, _ img: UInt32, _ idx: UInt32) -> ([Obs], Int) {
         var out = [Obs](), k = 0
         for (ci, cx) in s.g.find(img, idx) where s.m.images[ci] != nil { out.append(Obs(img: ci, idx: cx)); if s.pid[ci]![Int(cx)] >= 0 { k += 1 } }
@@ -323,7 +323,7 @@ enum Tri {
         var n = 0
         for (pairId, a, b, total) in s.g.pairs {
             guard s.m.images[a] != nil, s.m.images[b] != nil, total > 0 else { continue }
-            // dopasowania pary (cechy a rosnąco) i liczba wspólnie striangulowanych
+            // the pair's matches (features of a ascending) and the count triangulated in both
             var matches = [(UInt32, UInt32)]()
             for i in 0..<UInt32(s.m.images[a]!.xy.count) { for (ci, cx) in s.g.find(a, i) where ci == b { matches.append((i, cx)) } }
             var tri = 0
@@ -344,7 +344,7 @@ enum Tri {
     }
     static func reTrialsInc(_ s: State, _ pid: Int64) -> Int { let v = (s.reTrials[pid] ?? 0) + 1; s.reTrials[pid] = v; return v }
 
-    // MARK: filtry i BA na stanie
+    // MARK: filters and BA on the state
 
     /// FilterPoints3DWithLargeReprojectionError (PIXEL) + FilterPoints3DWithSmallTriangulationAngle = FilterAllPoints3D.
     static func filterPx(_ s: State, _ maxPx: Double) -> Int {
@@ -373,14 +373,14 @@ enum Tri {
         return del.count
     }
 
-    /// Stan -> model (punkty: tylko żywe, id = indeks + 1), BA, model -> stan (pozy, obiektyw, punkty).
+    /// State -> model (points: only live ones, id = index + 1), BA, model -> state (poses, lens, points).
     static func toModel(_ s: State) {
         var pts = [Int64: BA.Pt]()
         for (id, _) in s.m.images { s.m.images[id]!.pid = s.pid[id]!.map { $0 >= 0 ? Int64($0 + 1) : -1 } }
         for p in 0..<s.X.count where s.alive[p] { pts[Int64(p + 1)] = BA.Pt(X: s.X[p], rgb: [0, 0, 0], err: 0, track: s.track[p]) }
         s.m.points = pts
     }
-    /// Położenia punktów i pozy z modelu (ślady bez zmian); promienie od nowa, gdy zmienił się obiektyw.
+    /// Point positions and poses from the model (tracks unchanged); rays recomputed when the lens changed.
     static func fromModel(_ s: State, rays: Bool) {
         for p in 0..<s.X.count where s.alive[p] { if let q = s.m.points[Int64(p + 1)] { s.X[p] = q.X } }
         s.reloadPoses()
@@ -402,8 +402,8 @@ enum Tri {
         let (c0, c1, it, cg) = pr.solve(rotFixed: false, fixed: 0, o: o); pr.write(into: &s.m)
         let tSolve = Date().timeIntervalSince(t) - tInit
         fromModel(s, rays: refineK)
-        if BA.debug { print(String(format: "    czas: budowa %.2f s, LM %.2f s, reszta %.2f s", tInit, tSolve, Date().timeIntervalSince(t) - tInit - tSolve)) }
-        print(String(format: "  %@: %d punktów, %d obserwacji; koszt %.4g -> %.4g, LM %d, CG %d; %.1f s", tag, pr.nPt, pr.nObs, c0, c1, it, cg, Date().timeIntervalSince(t)))
+        if BA.debug { print(String(format: "    time: setup %.2f s, LM %.2f s, rest %.2f s", tInit, tSolve, Date().timeIntervalSince(t) - tInit - tSolve)) }
+        print(String(format: "  %@: %d points, %d observations; cost %.4g -> %.4g, LM %d, CG %d; %.1f s", tag, pr.nPt, pr.nObs, c0, c1, it, cg, Date().timeIntervalSince(t)))
     }
     static func normalize(_ s: State) { toModel(s); BA.normalize(&s.m); fromModel(s, rays: false) }
     static func filterNorm(_ s: State, _ maxN: Double) -> Int { toModel(s); let n = BA.filterReproj(&s.m, maxN); syncFromModelTracks(s); return n }
@@ -415,11 +415,11 @@ enum Tri {
         }
     }
 
-    // MARK: etap jak GlobalMapper::IterativeRetriangulateAndRefine
+    // MARK: stage like GlobalMapper::IterativeRetriangulateAndRefine
 
     static func run(_ m: inout BA.Model, db: String, o: Opts = Opts()) throws {
         let t0 = Date(), g = try Graph(db: db, model: m)
-        print(String(format: "  graf: %d par; %.1f s", g.pairs.count, Date().timeIntervalSince(t0)))
+        print(String(format: "  graph: %d pairs; %.1f s", g.pairs.count, Date().timeIntervalSince(t0)))
         try run(&m, graph: g, o: o)
     }
     static func run(_ m: inout BA.Model, graph g: Graph, o: Opts = Opts()) throws {
@@ -428,51 +428,51 @@ enum Tri {
         let s = State(m, g)
         var t = Date(), n = 0
         for img in s.m.images.keys.sorted() { n += triangulateImage(s, o, img) }
-        print(String(format: "  triangulacja: %d punktów, %d obserwacji; %.1f s", s.numPoints, s.numObs, Date().timeIntervalSince(t)))
+        print(String(format: "  triangulation: %d points, %d observations; %.1f s", s.numPoints, s.numObs, Date().timeIntervalSince(t)))
         // IterativeGlobalRefinement(5, 0.0005)
         t = Date()
         let cm = completeAndMerge(s, o), re = retriangulate(s, o)
-        print(String(format: "  uzupełnienie i łączenie %d, retriangulacja %d; %.1f s", cm, re, Date().timeIntervalSince(t)))
+        print(String(format: "  completion and merging %d, retriangulation %d; %.1f s", cm, re, Date().timeIntervalSince(t)))
         for i in 0..<5 {
             let nobs = s.numObs
             let neg = filterNegDepth(s)
-            try ba(s, refineK: false, "BA \(i + 1)/5 (obiektyw stały, za kamerą \(neg))")
+            try ba(s, refineK: false, "BA \(i + 1)/5 (fixed lens, behind camera \(neg))")
             t = Date()
             let ch = completeAndMerge(s, o) + filterPx(s, 4) + filterTri(s, 1.5)
             let r = nobs == 0 ? 0 : Double(ch) / Double(nobs)
-            print(String(format: "    zmienione obserwacje %.5f; %.1f s", r, Date().timeIntervalSince(t)))
+            print(String(format: "    changed observations %.5f; %.1f s", r, Date().timeIntervalSince(t)))
             if r < 0.0005 { break }
         }
-        // końcowe filtry i BA
+        // final filters and BA
         _ = filterNorm(s, BA.MAX_NORM_ERR)
-        try ba(s, refineK: true, "BA końcowy 1")
+        try ba(s, refineK: true, "final BA 1")
         _ = filterNorm(s, BA.MAX_NORM_ERR)
-        try ba(s, refineK: true, "BA końcowy 2")
+        try ba(s, refineK: true, "final BA 2")
         normalize(s)
         _ = filterNorm(s, BA.MAX_NORM_ERR)
         _ = filterTri(s, BA.MIN_TRI_DEG)
         toModel(s)
-        for p in 0..<s.X.count where s.alive[p] {                             // jak Reconstruction::UpdatePoint3DErrors: średni błąd rzutu w px
+        for p in 0..<s.X.count where s.alive[p] {                             // like Reconstruction::UpdatePoint3DErrors: mean reprojection error in px
             let t = s.track[p]; s.m.points[Int64(p + 1)]!.err = t.reduce(0.0) { $0 + s.sqPx($1.0, $1.1, s.X[p]).squareRoot() } / Double(t.count)
         }
         m = s.m
-        print(String(format: "  retriangulacja: %d punktów, %d obserwacji; %.0f s", s.numPoints, s.numObs, Date().timeIntervalSince(t0)))
+        print(String(format: "  retriangulation: %d points, %d observations; %.0f s", s.numPoints, s.numObs, Date().timeIntervalSince(t0)))
     }
 
-    /// livesplat tri <baza> <model po BA> <wyjście>
+    /// livesplat tri <database> <model after BA> <output>
     static func runCLI(db: String, input: String, output: String) throws {
         let t = Date()
         var m = try BA.load(input)
-        print("model: \(m.images.count) zdjęć, \(m.points.count) punktów")
+        print("model: \(m.images.count) images, \(m.points.count) points")
         try run(&m, db: db)
         try BA.save(m, output, rigs: "\(input)/rigs.bin")
-        print(String(format: "GOTOWE: %.0f s", Date().timeIntervalSince(t)))
+        print(String(format: "DONE: %.0f s", Date().timeIntervalSince(t)))
     }
 
-    // MARK: sprawdziany (wzorem sfm/incremental_triangulator_test.cc i sfm/global_mapper_test.cc: scena syntetyczna, dopasowania ze śladów)
+    // MARK: checks (modeled on sfm/incremental_triangulator_test.cc and sfm/global_mapper_test.cc: synthetic scene, matches from tracks)
 
-    /// Dopasowania par ze śladów modelu (wszystkie pary obserwacji punktu, jak SynthesizeExhaustiveMatches) z domieszką losowych
-    /// błędnych: udział outlierRatio dopasowań każdej pary (jak inlier_match_ratio = 1 - outlierRatio).
+    /// Pair matches from the model's tracks (all observation pairs of a point, like SynthesizeExhaustiveMatches) mixed with random
+    /// wrong ones: a fraction outlierRatio of each pair's matches (like inlier_match_ratio = 1 - outlierRatio).
     static func matchesFromTracks(_ m: BA.Model, outlierRatio: Double, _ g: inout SplitMix) -> [(Int64, UInt32, UInt32, [(UInt32, UInt32)])] {
         var mp = [Int64: [(UInt32, UInt32)]]()
         for pid in m.points.keys.sorted() { let t = m.points[pid]!.track
@@ -487,7 +487,7 @@ enum Tri {
         }
     }
 
-    /// Stan z modelu z punktami (do sprawdzianów uzupełniania i łączenia).
+    /// State from a model with points (for the completion and merging checks).
     static func state(_ m: BA.Model, _ g: Graph) -> State {
         var e = m; e.points = [:]; for id in e.images.keys { e.images[id]!.pid = e.images[id]!.pid.map { _ in -1 } }
         let s = State(e, g)
@@ -495,8 +495,8 @@ enum Tri {
         return s
     }
 
-    /// Błąd odtworzonych punktów wobec prawdy: punkt prawdy -> punkt stanu, do którego trafiła większość jego obserwacji
-    /// (przy błędnych dopasowaniach pojedyncza cecha może wylądować w fałszywym śladzie); (max błąd, ile punktów w progu tol, ile znaleziono).
+    /// Error of reconstructed points vs. ground truth: true point -> the state point that received most of its observations
+    /// (with wrong matches a single feature may end up in a false track); (max error, how many points within tol, how many found).
     static func pointError(_ s: State, _ truth: BA.Model, tol: Double = 1e-6) -> (max: Double, within: Int, found: Int) {
         var mx = 0.0, within = 0, found = 0
         for p in truth.points.values {
@@ -512,44 +512,44 @@ enum Tri {
 
     static func test() throws {
         var g = SplitMix(11), ok = 0
-        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("NIE: \(what)") }; ok += 1; print("  ok: \(what)") }
+        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("FAILED: \(what)") }; ok += 1; print("  ok: \(what)") }
         let o = Opts()
-        // 1. TriangulateImage: 6 zdjęć, 40 punktów, bez szumu - wszystkie punkty i obserwacje odtworzone, położenia dokładne
+        // 1. TriangulateImage: 6 images, 40 points, no noise - all points and observations recovered, positions exact
         let truth = BA.synthetic(nc: 6, np: 40, noise: 0, drop: 0, &g), nObs = truth.points.values.reduce(0) { $0 + $1.track.count }
         let gr = Graph(model: truth, matches: matchesFromTracks(truth, outlierRatio: 0, &g), minMatches: 1)
         var s = state(truth, gr); for p in 0..<s.X.count { s.deletePoint(p) }
         var n = 0; for img in truth.images.keys.sorted() { n += triangulateImage(s, o, img) }
         var e = pointError(s, truth)
         try expect(s.numPoints == truth.points.count && n == nObs && s.numObs == nObs && e.max < 1e-6,
-                   "triangulacja: \(s.numPoints)/\(truth.points.count) punktów, \(n)/\(nObs) obserwacji, błąd \(String(format: "%.1e", e.max))")
-        // 2. Complete: ostatnia obserwacja każdego śladu usunięta -> uzupełnianie przywraca wszystkie
+                   "triangulation: \(s.numPoints)/\(truth.points.count) points, \(n)/\(nObs) observations, error \(String(format: "%.1e", e.max))")
+        // 2. Complete: the last observation of each track removed -> completion restores all of them
         s = state(truth, gr); for p in 0..<s.X.count { let (img, idx) = s.track[p].removeLast(); s.pid[img]![Int(idx)] = -1 }
         n = 0; for p in 0..<s.X.count { n += complete(s, o, p) }
-        try expect(n == truth.points.count && s.numObs == nObs, "uzupełnianie śladów: \(n) obserwacji z powrotem, razem \(s.numObs)/\(nObs)")
-        // 3. Merge: każdy ślad rozbity na dwa punkty -> łączenie daje z powrotem jeden
+        try expect(n == truth.points.count && s.numObs == nObs, "track completion: \(n) observations restored, total \(s.numObs)/\(nObs)")
+        // 3. Merge: each track split into two points -> merging yields one again
         var half = truth
         for pid in truth.points.keys.sorted() { let p = truth.points[pid]!, k = p.track.count / 2
             half.points[pid]!.track = Array(p.track.prefix(k)); half.points[pid + 100000] = BA.Pt(X: p.X, rgb: p.rgb, err: 0, track: Array(p.track.suffix(from: k))) }
         s = state(half, gr); n = completeAndMerge(s, o)
-        try expect(s.numPoints == truth.points.count && s.numObs == nObs, "łączenie śladów: \(s.numPoints)/\(truth.points.count) punktów, \(s.numObs)/\(nObs) obserwacji")
-        // 4. Retriangulate: bez punktów -> słabe pary (wszystkie) triangulowane z dwóch widoków i kontynuowane
+        try expect(s.numPoints == truth.points.count && s.numObs == nObs, "track merging: \(s.numPoints)/\(truth.points.count) points, \(s.numObs)/\(nObs) observations")
+        // 4. Retriangulate: no points -> weak pairs (all of them) triangulated from two views and continued
         s = state(truth, gr); for p in 0..<s.X.count { s.deletePoint(p) }
         n = retriangulate(s, o); e = pointError(s, truth)
-        try expect(s.numPoints == truth.points.count && e.max < 1e-6, "retriangulacja par: \(s.numPoints)/\(truth.points.count) punktów, \(n) obserwacji, błąd \(String(format: "%.1e", e.max))")
-        // 5. RANSAC: szum 0.5 px i 30 % błędnych dopasowań - wszystkie punkty odtworzone blisko prawdy
+        try expect(s.numPoints == truth.points.count && e.max < 1e-6, "pair retriangulation: \(s.numPoints)/\(truth.points.count) points, \(n) observations, error \(String(format: "%.1e", e.max))")
+        // 5. RANSAC: 0.5 px noise and 30 % wrong matches - all points recovered close to ground truth
         let noisy = BA.synthetic(nc: 12, np: 300, noise: 0.5, drop: 0.3, &g)
         let grn = Graph(model: noisy, matches: matchesFromTracks(noisy, outlierRatio: 0.3, &g), minMatches: 1)
         s = state(noisy, grn); for p in 0..<s.X.count { s.deletePoint(p) }
         for img in noisy.images.keys.sorted() { _ = triangulateImage(s, o, img) }
         e = pointError(s, noisy, tol: 0.02)
-        try expect(e.within >= noisy.points.count * 95 / 100, "szum 0.5 px + 30 % błędnych: \(e.within)/\(noisy.points.count) punktów w 0.02 (scena ~2), znalezionych \(e.found)")
-        // 6. Cały mapper na tej scenie: obroty prawdziwe, pozycje globalne -> BA -> retriangulacja; pozy wobec prawdy (jak GlobalMapper.WithNoiseAndOutliers: 0.1°, 0.1)
+        try expect(e.within >= noisy.points.count * 95 / 100, "noise 0.5 px + 30 % wrong: \(e.within)/\(noisy.points.count) points within 0.02 (scene ~2), found \(e.found)")
+        // 6. The full mapper on this scene: true rotations, global positions -> BA -> retriangulation; poses vs. ground truth (like GlobalMapper.WithNoiseAndOutliers: 0.1°, 0.1)
         var m = noisy
         try GP.solve(&m, seed: 3); GP.postFilter(&m)
         try BA.iterative(&m)
         try run(&m, graph: grn)
         let (rot, cen) = BA.poseError(m, noisy)
-        try expect(rot < 0.1 && cen < 0.01, "mapper (GP, BA, retriangulacja): obroty max \(String(format: "%.4f", rot))°, środki max \(String(format: "%.4f", cen)) (scena ~8)")
-        print("sprawdziany retriangulacji: \(ok) ok")
+        try expect(rot < 0.1 && cen < 0.01, "mapper (GP, BA, retriangulation): rotations max \(String(format: "%.4f", rot))°, centers max \(String(format: "%.4f", cen)) (scene ~8)")
+        print("retriangulation checks: \(ok) ok")
     }
 }

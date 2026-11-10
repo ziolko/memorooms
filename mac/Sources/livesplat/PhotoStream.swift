@@ -1,8 +1,8 @@
-// Dane klatek treningowych w locie (5.11), zamiast trzymania całego zestawu w pamięci: kolejność klatek znana z góry, wątek w tle
-// przygotowuje kolejne klatki do pierścienia SLOTS zestawów buforów Metal (pamięć współdzielona - GPU czyta wprost, bez kopii):
-// zdjęcie RGB W×H (ImageIO + zmniejszenie jak cv2.INTER_AREA), maska (bity, jak np.packbits), mapa wag straty zakresu głębi
-// (gładkość zdjęcia 7×7: 1 / (1 + (σ / RANGE_SMOOTH)²), co najmniej udział pikseli z głębią interpolowaną da3c w oknie win), cel kotwicy
-// XYZ 320×240 (głębia prior i pewność bez krawędzi głębi, Float16 jak w Pythonie). Bufor zestawu wraca do pierścienia po kroku (release).
+// Training frame data on the fly (2026-11-05), instead of keeping the whole set in memory: the frame order is known in advance, a background thread
+// prepares the next frames into a ring of SLOTS sets of Metal buffers (shared memory - the GPU reads directly, no copy):
+// RGB photo W×H (ImageIO + downscaling like cv2.INTER_AREA), mask (bits, like np.packbits), weight map for the depth range loss
+// (photo smoothness 7×7: 1 / (1 + (σ / RANGE_SMOOTH)²), at least the share of pixels with da3c-interpolated depth in a win window), XYZ anchor
+// target 320×240 (prior depth and confidence without depth edges, Float16 as in Python). A set's buffer returns to the ring after the step (release).
 import Foundation
 import ImageIO
 import Metal
@@ -28,25 +28,25 @@ final class PhotoStream {
         thread!.start()
     }
 
-    /// Zestaw kroku t (czeka, jeśli jeszcze nie gotowy). Po zakończeniu kroku: release().
+    /// The set for step t (waits if not ready yet). After the step finishes: release().
     func take(_ t: Int) -> Slot { ready.wait(); return slots[t % PhotoStream.SLOTS] }
     func release() { free.signal() }
 
-    /// Przygotowanie klatki do zestawu; zwraca, czy jest cel XYZ.
+    /// Prepares a frame into a set; returns whether there is an XYZ target.
     static func prepare(_ S: String, _ name: String, _ s: Slot, _ W: Int, _ H: Int, _ rsm: Float, _ win: Int) -> Bool {
         let n = W * H
-        // zdjęcie
+        // photo
         let gt = s.gt.ptr(UInt8.self)
         if let im = try? Image8.read("\(S)/frames/\(name).jpg") {
             let r = Depth.resizeArea(im, W, H)
             r.px.withUnsafeBufferPointer { p in for i in 0..<n { gt[3 * i] = p[3 * i + 2]; gt[3 * i + 1] = p[3 * i + 1]; gt[3 * i + 2] = p[3 * i] } }   // BGR -> RGB
         } else { memset(gt, 0, 3 * n) }
-        // maska 640×480 -> W×H najbliższy, bity od najstarszego
+        // mask 640×480 -> W×H nearest, bits from the most significant
         let mb = s.mask.ptr(UInt8.self); memset(mb, 0, (n + 7) / 8)
         if let m = try? Image8.read("\(S)/masks/\(name).png", channels: 1) {
             for y in 0..<H { let sy = (y * m.h / H) * m.w; for x in 0..<W where m.px[sy + x * m.w / W] > 0 { let p = y * W + x; mb[p >> 3] |= UInt8(0x80 >> (p & 7)) } }
         }
-        // mapa wag zakresu: gładkość jasności zdjęcia (okno 7×7, średnia z pikseli w obrazie) i udział interpolowanych (okno win)
+        // range weight map: photo brightness smoothness (7×7 window, mean over in-image pixels) and share of interpolated pixels (win window)
         var gray = [Float](repeating: 0, count: n), g2 = [Float](repeating: 0, count: n)
         for i in 0..<n { let v = (Float(gt[3 * i]) / 255 + Float(gt[3 * i + 1]) / 255 + Float(gt[3 * i + 2]) / 255) / 3; gray[i] = v; g2[i] = v * v }
         let mu = box(gray, W, H, 3), m2 = box(g2, W, H, 3)
@@ -54,7 +54,7 @@ final class PhotoStream {
         for i in 0..<n { let sd = max(m2[i] - mu[i] * mu[i], 0).squareRoot(); wsm[i] = 1 / (1 + (sd / rsm) * (sd / rsm)) }
         let fzp = s.fz.ptr(Float.self); memset(fzp, 0, 320 * 240 * 4)
         if let d = FileManager.default.contents(atPath: "\(S)/depth/da3c/\(name).bin"), d.count >= 640 * 480 * 3 {
-            d.withUnsafeBytes { b in                                            // głębia da3c (także niepewna) do kary wolnej przestrzeni, 320×240
+            d.withUnsafeBytes { b in                                            // da3c depth (including uncertain) for the free-space penalty, 320×240
                 for y in 0..<240 { for x in 0..<320 { fzp[y * 320 + x] = Float(b.loadUnaligned(fromByteOffset: 2 * ((y * 2) * 640 + x * 2), as: UInt16.self)) / 1000 } }
             }
             var fi = [Float](repeating: 0, count: n)
@@ -65,7 +65,7 @@ final class PhotoStream {
             let bi = box(fi, W, H, win / 2); for i in 0..<n { wsm[i] = max(wsm[i], bi[i]) }
         }
         wsm.withUnsafeBytes { _ = memcpy(s.wsm.contents(), $0.baseAddress!, $0.count) }
-        // cel XYZ: głębia prior + pewność (alfa PNG 16 bit), krawędzie głębi (skok w 3×3 > 3 %·z + 2 cm) z pasem 2 px wyłączone, 320×240
+        // XYZ target: prior depth + confidence (16-bit PNG alpha), depth edges (jump within 3×3 > 3 %·z + 2 cm) with a 2 px band excluded, 320×240
         guard let pd = FileManager.default.contents(atPath: "\(S)/depth/prior/\(name).bin") else { return false }
         let z = pd.withUnsafeBytes { b in (0..<(640 * 480)).map { Float(b.loadUnaligned(fromByteOffset: 2 * $0, as: UInt16.self)) / 1000 } }
         var cf = [Float](repeating: 0, count: 640 * 480)
@@ -78,7 +78,7 @@ final class PhotoStream {
         for y in 0..<480 { for x in 0..<640 {
             var mx: Float = 0, mn: Float = 1e9
             for dy in -1...1 { for dx in -1...1 { let v = z[min(max(y + dy, 0), 479) * 640 + min(max(x + dx, 0), 639)]; mx = max(mx, v); mn = min(mn, v > 0 ? v : 1e9) } }
-            if mx - mn > Trainer.EDGE_REL * max(z[y * 640 + x], 0.1) + Trainer.EDGE_ABS { e[y * 640 + x] = true }   // ta sama miara co w płaskości
+            if mx - mn > Trainer.EDGE_REL * max(z[y * 640 + x], 0.1) + Trainer.EDGE_ABS { e[y * 640 + x] = true }   // the same measure as in flatness
         } }
         for _ in 0..<2 {
             var e2 = e
@@ -95,7 +95,7 @@ final class PhotoStream {
         return true
     }
 
-    /// Średnia w oknie (2k+1)² liczona tylko z pikseli w obrazie (jak avg_pool2d z count_include_pad = False); sumy przesuwne w Double.
+    /// Mean over a (2k+1)² window computed only from in-image pixels (like avg_pool2d with count_include_pad = False); running sums in Double.
     static func box(_ a: [Float], _ W: Int, _ H: Int, _ k: Int) -> [Float] {
         var h = [Float](repeating: 0, count: W * H), o = [Float](repeating: 0, count: W * H)
         for y in 0..<H {

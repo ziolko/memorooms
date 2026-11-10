@@ -1,17 +1,17 @@
-// Krok 10 (stage3/steps/s10_init.py): splat startowy („jedna powierzchnia” + dosiew dziur) ze spójnej głębi da3c, tylko dobre klatki.
-// Odległości bezwzględne w PX = mediana głębi / fx (piksel przy medianie głębi) - bez zależności od skali sceny.
-// 1. Prior: piksel pewny, gdy jego punkt 3D potwierdzają >= 2 z klatek ±6, ±12 (głębia sąsiada w 3 % + 1 PX) -> depth/prior/<n>.bin,
-//    depth/prior_conf/<n>.png (alfa = udział potwierdzających) - cel kotwicy XYZ treningu.
-// 2. Punkty: co STEP-ty pewny piksel, kostki VOX (2 PX) = średnia trafień (waga = liczba trafień); „z punktów”, gdy >= połowa trafień przy punkcie COLMAP.
-// 3. Jedna powierzchnia: normalna kostki z sąsiadów (PCA), punkt przesunięty wzdłuż niej o ważoną medianę przesunięć sąsiadów w walcu
-//    (promień SURF_R, ±SURF_A), znów kostki VOX; SURF_IT razy (paczki po 400 tys. punktów kolejno, jak w Pythonie).
-// 5. Kolor: najbliższa klatka, potem średnia odporna ze wszystkich klatek, które widzą punkt (2 przejścia, drugie bez obserwacji > 12 %
-//    jasności od średniej). 6. Gaussiany kuliste, sigma = 0.7·średnia odległość do 4 sąsiadów (0,2-3 VOX), krycie INIT_OP.
-// 7. Dosiew (SEED_IT przejść, bez pikseli ramp krawędzi - ramps): piksele z kryciem < 0.5 w widokach z nagrania (głębia klatki, punkt
-//    potwierdzony inną klatką - confirm)
-//    i w widokach wirtualnych (kamery co VSTEP-ta obrócone o 90/180/270° i ±PITCH°): pierwszy punkt promienia potwierdzony głębią
-//    >= CONF z NCAND najbliższych klatek. 8. Wycinanie po dosiewie (carveAll) -> splat/init.ply (trening usuwa go przed zapisem wyniku).
-// Rachunki projekcji na GPU (Metal), sąsiedzi w siatce kubełków (Grid.swift zamiast cKDTree).
+// Step 10 (stage3/steps/s10_init.py): seed splat (“single surface” + hole reseeding) from the consistent da3c depth, good frames only.
+// Absolute distances in PX = median depth / fx (a pixel at the median depth) - independent of the scene scale.
+// 1. Prior: a pixel is confident when its 3D point is confirmed by >= 2 of frames ±6, ±12 (neighbor depth within 3 % + 1 PX) -> depth/prior/<n>.bin,
+//    depth/prior_conf/<n>.png (alpha = share of confirming frames) - the target of the training XYZ anchor.
+// 2. Points: every STEP-th confident pixel, VOX cubes (2 PX) = mean of hits (weight = hit count); “from points” when >= half of the hits are near a COLMAP point.
+// 3. Single surface: cube normal from neighbors (PCA), point shifted along it by the weighted median of neighbor offsets within a cylinder
+//    (radius SURF_R, ±SURF_A), VOX cubes again; SURF_IT times (batches of 400k points in sequence, as in Python).
+// 5. Color: nearest frame, then a robust mean over all frames that see the point (2 passes, the second without observations > 12 %
+//    brightness from the mean). 6. Spherical gaussians, sigma = 0.7·mean distance to 4 neighbors (0.2-3 VOX), opacity INIT_OP.
+// 7. Reseeding (SEED_IT passes, excluding edge-ramp pixels - ramps): pixels with opacity < 0.5 in views from the recording (frame depth, point
+//    confirmed by another frame - confirm)
+//    and in virtual views (every VSTEP-th camera rotated by 90/180/270° and ±PITCH°): the first ray point confirmed by the depth of
+//    >= CONF of the NCAND nearest frames. 8. Carving after reseeding (carveAll) -> splat/init.ply (training deletes it before saving the result).
+// Projection math on the GPU (Metal), neighbors via a bucket grid (Grid.swift instead of cKDTree).
 import Foundation
 import ImageIO
 import Metal
@@ -19,12 +19,12 @@ import UniformTypeIdentifiers
 
 enum Init {
     static let STEP = 4, NEAR_FRAC = 0.5, SURF_KS = 48, SURF_IT = 2, INIT_OP: Float = 0.9
-    /// Rozmiar kostki (m) i progi gęstości z nim związane (promienie jednej powierzchni 1,5 / 4 kostki, rozmiar gaussianów 0,2-3 kostki,
-    /// siatka zajętości dosiewu): VOX_PX pikseli tekstury przy medianie głębi (mediana z / fx - bez zależności od skali); gdy kostek wyjdzie
-    /// > INIT_MAX, kostka × √(nadmiar), raz. 5.11 (ultrawide 8 vs 6c, kostka 1 cm): połowa gaussianów, 2× krótszy trening, -0,1 dB.
+    /// Cube size (m) and the density thresholds tied to it (single-surface radii 1.5 / 4 cubes, gaussian size 0.2-3 cubes,
+    /// reseeding occupancy grid): VOX_PX texture pixels at the median depth (median z / fx - scale independent); if the cube count comes out
+    /// > INIT_MAX, cube × √(excess), once. 2026-11-05 (ultrawide 8 vs 6c, 1 cm cube): half the gaussians, 2× shorter training, -0.1 dB.
     static let VOX_PX = 2.0, INIT_MAX = 4_000_000.0
-    /// DMED: mediana głębi dobrych klatek; PX = DMED / fx - rozmiar piksela przy medianie głębi: jednostka wszystkich odległości bezwzględnych
-    /// (tolerancje, progi skoków, bliska granica), żeby nic nie zależało od skali sceny (zgadywanej, 5.11 myliła się 1,9×).
+    /// DMED: median depth of good frames; PX = DMED / fx - pixel size at the median depth: the unit of all absolute distances
+    /// (tolerances, jump thresholds, near limit), so that nothing depends on the scene scale (guessed; on 2026-11-05 it was off by 1.9×).
     static var VOX = 0.01, DMED = 2.5, PX = 0.01
     static var SURF_R: Double { 1.5 * VOX }
     static var SURF_A: Double { 4 * VOX }
@@ -35,16 +35,16 @@ enum Init {
     static let srcBody = """
     #include <metal_stdlib>
     using namespace metal;
-    // M: odwrotność c2w klatki (12, wierszami), K: fx, fy, cx, cy; z: głębia klatki (H×W)
+    // M: inverse of the frame's c2w (12, row-major), K: fx, fy, cx, cy; z: frame depth (H×W)
     inline bool proj(float3 p, constant float* M, constant float* K, int W, int H, thread float& q, thread int& u, thread int& v) {
         float y0 = M[0] * p.x + M[1] * p.y + M[2] * p.z + M[3], y1 = M[4] * p.x + M[5] * p.y + M[6] * p.z + M[7];
         q = M[8] * p.x + M[9] * p.y + M[10] * p.z + M[11];
         u = int(K[0] * y0 / max(q, 1e-3f) + K[2]); v = int(K[1] * y1 / max(q, 1e-3f) + K[3]);
         return q > 10 * PX && u >= 0 && u < W && v >= 0 && v < H;
     }
-    // głosy w przedziałach kierunku punkt -> kamera (24: ściana sześcianu × 2×2, ok. 45°), waga klatki w = dref / odległość;
-    // na punkt i przedział: suma wag „przeciw” (q < 0.95·z - 2 PX), suma wag „za” (|q - z| < 5 %·z + 2 PX), największa waga (najbliższa
-    // głosująca klatka). Jeden wątek na punkt, klatki kolejnymi wywołaniami.
+    // votes in point -> camera direction bins (24: cube face × 2×2, approx. 45°), frame weight w = dref / distance;
+    // per point and bin: sum of “against” weights (q < 0.95·z - 2 PX), sum of “for” weights (|q - z| < 5 %·z + 2 PX), the largest weight (nearest
+    // voting frame). One thread per point, frames in successive dispatches.
     kernel void carve(device const float* P [[buffer(0)]], constant float* M [[buffer(1)]], constant float* K [[buffer(2)]],
                       device const float* z [[buffer(3)]], device half* vw [[buffer(4)]], device half* sw [[buffer(5)]], device half* mw [[buffer(6)]],
                       constant int& W [[buffer(7)]], constant int& H [[buffer(8)]], constant float& dref [[buffer(9)]],
@@ -63,9 +63,9 @@ enum Init {
         if (vi) vw[b] = half(float(vw[b]) + w); else sw[b] = half(float(sw[b]) + w);
         mw[b] = half(max(float(mw[b]), w));
     }
-    // potwierdzenie dosiewu: punkt zgadza się (±5 % + 2 PX) z głębią co najmniej jednej klatki widzącej go
-    // pod kątem >= cosmax od klatki źródłowej (C0: środek kamery źródłowej) i bez skoku głębi w swoim pikselu (jp); Ms: odwrotności c2w
-    // wszystkich klatek, z: ich głębie (H×W)
+    // reseeding confirmation: the point agrees (±5 % + 2 PX) with the depth of at least one frame that sees it
+    // at an angle >= cosmax from the source frame (C0: source camera center) and with no depth jump at its pixel (jp); Ms: inverse c2w of
+    // all frames, z: their depths (H×W)
     kernel void confirm(device const float* P [[buffer(0)]], device const float* C0 [[buffer(1)]], device const float* Ms [[buffer(2)]],
                         constant float* K [[buffer(3)]], device const float* z [[buffer(4)]], constant int& nf [[buffer(5)]],
                         constant int& W [[buffer(6)]], constant int& H [[buffer(7)]], constant float& cosmax [[buffer(8)]],
@@ -78,13 +78,13 @@ enum Init {
             int u = int(K[0] * y0 / q + K[2]), v = int(K[1] * y1 / q + K[3]); if (u < 0 || u >= W || v < 0 || v >= H) continue;
             float3 t = float3(Mf[3], Mf[7], Mf[11]);
             float3 c = -float3(Mf[0] * t.x + Mf[4] * t.y + Mf[8] * t.z, Mf[1] * t.x + Mf[5] * t.y + Mf[9] * t.z, Mf[2] * t.x + Mf[6] * t.y + Mf[10] * t.z);
-            if (dot(normalize(c - p), r0) > cosmax) continue;                              // za bliski kierunek - myli się tak samo
-            size_t pi = size_t(f) * size_t(W * H) + size_t(v * W + u); if (jp[pi]) continue;     // klatka kontrolna też bez skoku w tym pikselu
+            if (dot(normalize(c - p), r0) > cosmax) continue;                              // direction too close - makes the same mistake
+            size_t pi = size_t(f) * size_t(W * H) + size_t(v * W + u); if (jp[pi]) continue;     // the checking frame must also have no jump at this pixel
             float zz = z[pi];
             if (zz > 0 && fabs(q - zz) < 0.05f * zz + 2 * PX) { ok[i] = 1; return; }
         }
     }
-    // kolor: mode 0 - najbliższa klatka (best), 1 - suma obserwacji, 2 - suma obserwacji bliskich średniej ref
+    // color: mode 0 - nearest frame (best), 1 - sum of observations, 2 - sum of observations close to the mean ref
     kernel void color(device const float* P [[buffer(0)]], constant float* M [[buffer(1)]], constant float* K [[buffer(2)]],
                       device const float* z [[buffer(3)]], device const uchar* mk [[buffer(4)]], device const uchar* img [[buffer(5)]],
                       device float* best [[buffer(6)]], device float* col [[buffer(7)]], device float* sm [[buffer(8)]], device float* cnt [[buffer(9)]],
@@ -98,7 +98,7 @@ enum Init {
         if (mode == 2) { float rm = (ref[3 * i] + ref[3 * i + 1] + ref[3 * i + 2]) / 3; if (fabs((c.x + c.y + c.z) / 3 - rm) >= 0.12f * rm + 0.02f) return; }
         sm[3 * i] += c.x; sm[3 * i + 1] += c.y; sm[3 * i + 2] += c.z; cnt[i] += 1;
     }
-    // promień piksela z dziurą: pierwsza próbka głębokości (240, logarytmicznie 0.2-8 m) potwierdzona >= conf z kandydatów
+    // ray of a hole pixel: the first depth sample (240, logarithmic 0.2-8 m) confirmed by >= conf of the candidates
     kernel void march(device const float* D [[buffer(0)]], constant float* C [[buffer(1)]], device const float* TV [[buffer(2)]],
                       constant float* Ms [[buffer(3)]], constant float* K [[buffer(4)]], device const float* Z [[buffer(5)]],
                       device const uchar* MK [[buffer(6)]], device const uchar* IM [[buffer(7)]], constant int* cand [[buffer(8)]],
@@ -124,16 +124,16 @@ enum Init {
         func inv(_ k: Int) -> [Double] { Depth.inv44(M[k]) }
     }
 
-    static func writeAlpha16(_ path: String, _ a: [UInt16], _ W: Int, _ H: Int) throws {   // PNG RGBA 16 bit, kanał alfa = pewność
+    static func writeAlpha16(_ path: String, _ a: [UInt16], _ W: Int, _ H: Int) throws {   // PNG RGBA 16-bit, alpha channel = confidence
         var px = [UInt16](repeating: 0, count: W * H * 4); for i in 0..<(W * H) { px[4 * i + 3] = a[i].bigEndian }
         let prov = CGDataProvider(data: Data(bytes: &px, count: px.count * 2) as CFData)!
         let im = CGImage(width: W, height: H, bitsPerComponent: 16, bitsPerPixel: 64, bytesPerRow: W * 8, space: CGColorSpace(name: CGColorSpace.linearSRGB)!,
                          bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue | CGBitmapInfo.byteOrder16Big.rawValue), provider: prov, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
         let dst = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil)!
-        CGImageDestinationAddImage(dst, im, nil); if !CGImageDestinationFinalize(dst) { throw Fail("zapis \(path)") }
+        CGImageDestinationAddImage(dst, im, nil); if !CGImageDestinationFinalize(dst) { throw Fail("write \(path)") }
     }
 
-    /// 1. prior; -> Z0 (da3c), SRC0 (bajt źródła), Z (prior) po indeksie klatki.
+    /// 1. prior; -> Z0 (da3c), SRC0 (source byte), Z (prior) by frame index.
     static func prior(_ Se: String, _ F: Frames, _ good: Set<String>) throws -> ([Int: [Float]], [Int: [UInt8]], [Int: [Float]]) {
         let W = F.W, H = F.H, N = F.names.count; var Z0 = [Int: [Float]](), SRC0 = [Int: [UInt8]]()
         for k in 0..<N where good.contains(F.names[k] + ".jpg") {
@@ -141,9 +141,9 @@ enum Init {
             Z0[k] = d.withUnsafeBytes { b in (0..<(W * H)).map { Float(b.loadUnaligned(fromByteOffset: 2 * $0, as: UInt16.self)) / 1000 } }
             SRC0[k] = [UInt8](d[(W * H * 2)..<(W * H * 3)])
         }
-        do {                                                                    // mediana głębi -> PX (przed wszystkimi progami)
+        do {                                                                    // median depth -> PX (before all thresholds)
             var zs = [Double](); for k in Z0.keys.sorted() { let z = Z0[k]!; for p in stride(from: 0, to: z.count, by: 97) where z[p] > 0 { zs.append(Double(z[p])) } }
-            guard !zs.isEmpty else { throw Fail("start: brak głębi w klatkach") }
+            guard !zs.isEmpty else { throw Fail("start: no depth in frames") }
             DMED = median(zs); PX = DMED / F.fx
         }
         for d in ["prior", "prior_conf"] { try FileManager.default.createDirectory(atPath: "\(Se)/depth/\(d)", withIntermediateDirectories: true) }
@@ -178,14 +178,14 @@ enum Init {
             try? writeAlpha16("\(Se)/depth/prior_conf/\(F.names[k]).png", a16, W, H)
             lock.lock(); Z[k] = zp; agree.append(Double(nok) / Double(max(nv, 1))); lock.unlock()
         }
-        print(String(format: "prior: %d klatek, piksele potwierdzone w >= 2 sąsiednich klatkach: mediana %.0f%%", Z.count, median(agree) * 100))
+        print(String(format: "prior: %d frames, pixels confirmed in >= 2 neighboring frames: median %.0f%%", Z.count, median(agree) * 100))
         return (Z0, SRC0, Z)
     }
 
-    /// Kostki VOX: średnia ważona położenia i koloru, suma wag, ważony głos; kostki w kolejności rosnących kluczy (jak np.unique).
+    /// VOX cubes: weighted mean of position and color, sum of weights, weighted vote; cubes in ascending key order (like np.unique).
     static func voxelMean(_ P: [Float], _ C: [Float], _ NV: [Double], _ Wt: [Double]) -> ([Float], [Float], [Double], [Double]) {
         let n = NV.count
-        let vx = Float(VOX); func vk(_ x: Float) -> Int64 { Int64(floor(x / vx)) }    // jak numpy: float32 / 0.01 w float32
+        let vx = Float(VOX); func vk(_ x: Float) -> Int64 { Int64(floor(x / vx)) }    // like numpy: float32 / 0.01 in float32
         var keys = [(Int64, Int64, Int64)](); keys.reserveCapacity(n)
         for i in 0..<n { keys.append((vk(P[3 * i]), vk(P[3 * i + 1]), vk(P[3 * i + 2]))) }
         let ord = (0..<n).sorted { let a = keys[$0], b = keys[$1]; return a.0 != b.0 ? a.0 < b.0 : a.1 != b.1 ? a.1 < b.1 : a.2 < b.2 }
@@ -204,7 +204,7 @@ enum Init {
     static func surface(_ Se: String, _ F: Frames, _ Z0: [Int: [Float]], _ SRC0: [Int: [UInt8]], _ Z: [Int: [Float]], tex: [Int: Image8], masks: [Int: [UInt8]]) throws -> Gaussians {
         let W = F.W, H = F.H, ks = Z.keys.sorted()
         var P = [Float](), Cc = [Float](), NEAR = [Double]()
-        for k in ks {                                                           // 2. punkty z pewnych pikseli (bez krawędzi głębi)
+        for k in ks {                                                           // 2. points from confident pixels (no depth edges)
             let z = Z[k]!, m = F.M[k], im = tex[k]!
             for y in stride(from: STEP / 2, to: H, by: STEP) { for x in stride(from: STEP / 2, to: W, by: STEP) {
                 let p = y * W + x; let zz = Double(z[p]); if zz <= 0 { continue }
@@ -217,19 +217,19 @@ enum Init {
             } }
         }
         var (Pv, Cv, NVF, WV) = voxelMean(P, Cc, NEAR, [Double](repeating: 1, count: NEAR.count))
-        let dump = ProcessInfo.processInfo.environment["LSP_DUMP_INIT"]                  // diagnostyka: punkty po etapach
+        let dump = ProcessInfo.processInfo.environment["LSP_DUMP_INIT"]                  // diagnostics: points after each stage
         if let d = dump { try Pv.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(d)_v0.f32")) } }
-        if Double(WV.count) > INIT_MAX {                                        // limit punktów: większa kostka
+        if Double(WV.count) > INIT_MAX {                                        // point limit: larger cube
             VOX *= (Double(WV.count) / INIT_MAX).squareRoot()
-            print(String(format: "kostek %d > limit %.0f: kostka -> %.1f mm", WV.count, INIT_MAX, VOX * 1000))
+            print(String(format: "cubes %d > limit %.0f: cube -> %.1f mm", WV.count, INIT_MAX, VOX * 1000))
             (Pv, Cv, NVF, WV) = voxelMean(P, Cc, NEAR, [Double](repeating: 1, count: NEAR.count))
         }
-        print(String(format: "kostki %.1f mm: %d, trafień na kostkę mediana %d", VOX * 1000, WV.count, Int(median(WV))))
-        for it in 0..<SURF_IT {                                                 // 3. jedna powierzchnia
+        print(String(format: "cubes %.1f mm: %d, hits per cube median %d", VOX * 1000, WV.count, Int(median(WV))))
+        for it in 0..<SURF_IT {                                                 // 3. single surface
             let grid = Grid(Pv, cell: max(2 * SURF_R, SURF_A)); let n = WV.count; var mv = [Double](repeating: 0, count: n)
             for c0 in stride(from: 0, to: n, by: 400_000) {
                 let c1 = min(n, c0 + 400_000); var upd = [Float](repeating: 0, count: 3 * (c1 - c0))
-                let updP = upd.withUnsafeMutableBufferPointer { $0 }, mvP = mv.withUnsafeMutableBufferPointer { $0 }   // zapis z wielu wątków bez kopii tablic
+                let updP = upd.withUnsafeMutableBufferPointer { $0 }, mvP = mv.withUnsafeMutableBufferPointer { $0 }   // writes from many threads without copying arrays
                 let PvC = Pv
                 DispatchQueue.concurrentPerform(iterations: c1 - c0) { ii in
                     let Pv = PvC
@@ -247,7 +247,7 @@ enum Init {
                     var Cm: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
                     for (q, x) in zip(Q, wn) { let e = sub(q, cen); for r in 0..<3 { for s in 0..<3 { Cm[r][s] += x * e[r] * e[s] } } }
                     var nrm = eigSym(Cm).vecs[0]
-                    var im = 0; for d in 1..<3 where abs(nrm[d]) > abs(nrm[im]) { im = d }           // znak jednoznaczny (jak w Pythonie)
+                    var im = 0; for d in 1..<3 where abs(nrm[d]) > abs(nrm[im]) { im = d }           // unambiguous sign (as in Python)
                     if nrm[im] < 0 { nrm = scale(nrm, -1) }
                     var al = [(Double, Double)]()
                     for (jx, q) in Q.enumerated() {
@@ -265,15 +265,15 @@ enum Init {
             if let d = dump { try Pv.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(d)_s\(it).f32")) } }
             let n0 = n; (Pv, Cv, NVF, WV) = voxelMean(Pv, Cv, NVF, WV)
             let am = mv.map { abs($0) }.sorted()
-            print(String(format: "jedna powierzchnia %d: przesunięcie wzdłuż normalnej mediana %.1f mm, p90 %.1f mm; kostki %d -> %d", it + 1, median(am) * 1000, am[Int(0.9 * Double(am.count - 1))] * 1000, n0, WV.count))
+            print(String(format: "single surface %d: shift along normal median %.1f mm, p90 %.1f mm; cubes %d -> %d", it + 1, median(am) * 1000, am[Int(0.9 * Double(am.count - 1))] * 1000, n0, WV.count))
         }
-        // (4. wycinanie przed dosiewem usunięte 6.11: wycinanie po dosiewie sprawdza też punkty powierzchni; ultrawide 8u bez niego
-        //  - 249 vs 237 wiszących punktów przed obrazem, ten sam rozmiar splatu)
+        // (4. carving before reseeding removed 2026-11-06: carving after reseeding also checks surface points; ultrawide 8u without it
+        //  - 249 vs 237 floating points in front of the image, same splat size)
         let gpu = GPU.shared; try gpu.load(src)
         let n = WV.count, P2 = Pv
         let Kb = gpu.buf([Float(F.fx), Float(F.fy), Float(F.cx), Float(F.cy)])
         func Mi(_ k: Int) -> MTLBuffer { gpu.buf(Array(F.inv(k).prefix(12)).map { Float($0) }) }
-        // 5. kolory (GPU)
+        // 5. colors (GPU)
         let bP2 = gpu.buf(P2), best = gpu.buf([Float](repeating: 1e9, count: n)), col = gpu.buf([Float](repeating: 0.5, count: 3 * n))
         let sm = gpu.zeros(12 * n), cnt = gpu.zeros(4 * n)
         var fb = [Int: (MTLBuffer, MTLBuffer, MTLBuffer)]()
@@ -286,7 +286,7 @@ enum Init {
             for i in 0..<n where c[i] > 0 { for d in 0..<3 { cp[3 * i + d] = s[3 * i + d] / c[i] } }
         }
         let C3 = col.floats(3 * n)
-        // 6. gaussiany
+        // 6. gaussians
         let grid = Grid(P2, cell: VOX); var sig = [Float](repeating: 0, count: n); let sigP = sig.withUnsafeMutableBufferPointer { $0 }
         DispatchQueue.concurrentPerform(iterations: n) { i in
             let (d, _) = grid.query((Double(P2[3 * i]), Double(P2[3 * i + 1]), Double(P2[3 * i + 2])), k: 5)
@@ -302,33 +302,33 @@ enum Init {
         return [x[0], y[0], z[0], C[0], x[1], y[1], z[1], C[1], x[2], y[2], z[2], C[2], 0, 0, 0, 1]
     }
 
-    /// Splat startowy -> <D>/splat/init.ply (trening startuje od niego i usuwa go przed zapisem wyniku).
+    /// Seed splat -> <D>/splat/init.ply (training starts from it and deletes it before saving the result).
     static func run(D: String) throws {
         let Se = "\(D)/session", t0 = Date()
         let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(Se)/index.json")))
         let good = Set(try JSONDecoder().decode(Split.Good.self, from: Data(contentsOf: URL(fileURLWithPath: "\(Se)/good_frames.json"))).good)
         let F = Frames(W: idx.tex[0], H: idx.tex[1], fx: idx.K[0], fy: idx.K[1], cx: idx.K[2], cy: idx.K[3], M: idx.images.map { $0.c2w }, names: idx.images.map { String($0.name.dropLast(4)) })
         let (Z0, SRC0, Z) = try prior(Se, F, good); Progress.report(0.15)
-        VOX = VOX_PX * PX                                                       // kostka z rozmiaru piksela przy medianie głębi
-        print(String(format: "kostka: %.1f px przy medianie głębi %.2f m (fx %.0f) = %.1f mm", VOX_PX, DMED, F.fx, VOX * 1000))
+        VOX = VOX_PX * PX                                                       // cube from the pixel size at the median depth
+        print(String(format: "cube: %.1f px at median depth %.2f m (fx %.0f) = %.1f mm", VOX_PX, DMED, F.fx, VOX * 1000))
         var tex = [Int: Image8](), masks = [Int: [UInt8]]()
         for k in Z0.keys { tex[k] = try Image8.read("\(Se)/tex/\(F.names[k]).jpg"); masks[k] = try Image8.read("\(Se)/masks/\(F.names[k]).png", channels: 1).px }
         var model = try surface(Se, F, Z0, SRC0, Z, tex: tex, masks: masks); Progress.report(0.5)
-        print(String(format: "punkty startowe: %d (siatka %.1f mm); %.0f s", model.n, VOX * 1000, Date().timeIntervalSince(t0)))
+        print(String(format: "seed points: %d (grid %.1f mm); %.0f s", model.n, VOX * 1000, Date().timeIntervalSince(t0)))
         model = try seed(Se, F, Z0, tex, masks, model)
         model = try carveAll(F, Z0, model)
         try FileManager.default.createDirectory(atPath: "\(D)/splat", withIntermediateDirectories: true)
         try model.save(ply: "\(D)/splat/init.ply")
-        print(String(format: "GOTOWE: splat startowy %d punktów -> %@/splat/init.ply; %.0f s", model.n, D, Date().timeIntervalSince(t0)))
+        print(String(format: "DONE: seed splat of %d points -> %@/splat/init.ply; %.0f s", model.n, D, Date().timeIntervalSince(t0)))
     }
 
-    /// 8. Wycinanie po dosiewie (5.11): głosują klatki co CARVE_STEP-tą dobrą klatkę (głębia da3c): „przeciw”, gdy punkt leży przed widzianą
-    /// powierzchnią (z < 0.95·z_piksela - 2 PX), „za”, gdy zgadza się z nią (±5 % + 2 PX). Waga klatki = DMED / odległość punktu. Głosy
-    /// zebrane w 24 przedziałach kierunku (kernel carve) - klatki z jednego miejsca mylą się podobnie (łańcuszek za lampą, ultrawide 8e);
-    /// przedział głosuje z siłą swojej najbliższej klatki, proporcjonalnie do przewagi: siła × (przeciw - za) / (przeciw + za). Punkt usuwany,
-    /// gdy bilans >= CARVE_MIN (0,5: jeden jednomyślny kierunek z <= 2× mediany głębi wystarcza - jadalnia filmowana z jednej strony).
+    /// 8. Carving after reseeding (2026-11-05): every CARVE_STEP-th good frame votes (da3c depth): “against” when the point lies in front of the seen
+    /// surface (z < 0.95·z_pixel - 2 PX), “for” when it agrees with it (±5 % + 2 PX). Frame weight = DMED / point distance. Votes
+    /// gathered in 24 direction bins (kernel carve) - frames from one spot make similar mistakes (the chain behind the lamp, ultrawide 8e);
+    /// a bin votes with the strength of its nearest frame, proportionally to the margin: strength × (against - for) / (against + for). A point is removed
+    /// when the balance >= CARVE_MIN (0.5: one unanimous direction from <= 2× the median depth suffices - dining room filmed from one side).
     static let CARVE_STEP = 3, CARVE_MIN: Float = 0.5
-    /// Bilans głosów na punkt: suma po przedziałach siła × (przeciw - za) / (przeciw + za) (sumy wag klatek).
+    /// Vote balance per point: sum over bins of strength × (against - for) / (against + for) (sums of frame weights).
     static func balance(_ viol: MTLBuffer, _ sup: MTLBuffer, _ mxw: MTLBuffer, _ n: Int) -> [Float] {
         let a = viol.ptr(Float16.self), b = sup.ptr(Float16.self), m = mxw.ptr(Float16.self)
         return (0..<n).map { i in
@@ -346,18 +346,18 @@ enum Init {
         }
         let bal = balance(viol, sup, mxw, n); let keep = bal.map { $0 < CARVE_MIN }
         let nk = keep.filter { $0 }.count
-        print(String(format: "wycinanie po dosiewie: usunięte %d z %d punktów (%.1f %%)", n - nk, n, Double(n - nk) / Double(n) * 100))
+        print(String(format: "carving after reseeding: removed %d of %d points (%.1f %%)", n - nk, n, Double(n - nk) / Double(n) * 100))
         return m.filtered(keep)
     }
 
-    /// Skok głębi w oknie JUMP_R×JUMP_R (max - min > 10 %·max + 5 PX): DA3 rozmywa skok na kilkanaście pikseli (rampa), okno 3×3 tego nie widzi.
-    /// Dosiew z nagrania: każdy punkt musi potwierdzić inna dobra klatka - pod kątem >= CONFIRM_DEG od źródłowej, bez skoku głębi w swoim
-    /// pikselu, ze zgodną głębią (ultrawide 8l/8m: punkty z dalekich klatek i z rogu kadru, gdzie DA3 rozlewa żyrandol, wisiały przed obrazem).
+    /// Depth jump in a JUMP_R×JUMP_R window (max - min > 10 %·max + 5 PX): DA3 blurs a jump over a dozen or so pixels (a ramp), a 3×3 window does not see it.
+    /// Reseeding from the recording: every point must be confirmed by another good frame - at an angle >= CONFIRM_DEG from the source, with no depth jump at its
+    /// pixel, with matching depth (ultrawide 8l/8m: points from distant frames and from the frame corner, where DA3 smears the chandelier, floated in front of the image).
     static let JUMP_R = 15, CONFIRM_DEG = 15.0
-    /// Rampa krawędzi: w którymś z 4 kierunków (poziomo, pionowo, skosy) piksel leży wyraźnie (RAMP_T głębi) dalej niż piksel o RAMP_R px
-    /// z jednej strony i bliżej niż z drugiej - głębia pośrednia rozmytego skoku DA3 (łańcuszki). Cienki przedmiot (kabel) jest bliżej niż
-    /// obie strony - nie jest rampą. Pomijane w dosiewie z nagrania i wirtualnym (ultrawide 8y, 6.11: 249 -> 35 wiszących punktów przed
-    /// obrazem). Łapie też pochyłe powierzchnie (ok. 18 % pikseli) - te zapełnia dosiew z innych klatek.
+    /// Edge ramp: in one of 4 directions (horizontal, vertical, diagonals) the pixel lies clearly (RAMP_T of depth) farther than the pixel RAMP_R px away
+    /// on one side and closer than on the other - the intermediate depth of a blurred DA3 jump (chains). A thin object (a cable) is closer than
+    /// both sides - it is not a ramp. Skipped in reseeding from the recording and virtual reseeding (ultrawide 8y, 2026-11-06: 249 -> 35 floating points in front of the
+    /// image). Also catches slanted surfaces (approx. 18 % of pixels) - those are filled by reseeding from other frames.
     static let RAMP_R = 9, RAMP_T: Float = 0.05
     static func ramps(_ z: [Float], _ W: Int, _ H: Int) -> [Bool] {
         var o = [Bool](repeating: false, count: W * H); let r = RAMP_R
@@ -375,7 +375,7 @@ enum Init {
 
     static func jumps(_ z: [Float], _ W: Int, _ H: Int) -> [Bool] {
         let r = JUMP_R / 2
-        func pass(_ a: [Float], _ w: Int, _ h: Int, _ f: (Float, Float) -> Float, _ e: Float) -> [Float] {   // wzdłuż wierszy, wynik transponowany
+        func pass(_ a: [Float], _ w: Int, _ h: Int, _ f: (Float, Float) -> Float, _ e: Float) -> [Float] {   // along rows, result transposed
             var o = [Float](repeating: 0, count: w * h)
             for y in 0..<h { for x in 0..<w { var m = e; for d in max(0, x - r)...min(w - 1, x + r) { m = f(m, a[y * w + d]) }; o[x * h + y] = m } }
             return o
@@ -392,7 +392,7 @@ enum Init {
         func alpha(_ c2w: [Double]) throws -> [Float] {
             let R: [Float] = [c2w[0], c2w[4], c2w[8], c2w[1], c2w[5], c2w[9], c2w[2], c2w[6], c2w[10]].map { Float($0) }
             let t: [Float] = (0..<3).map { i in Float(-(c2w[i] * c2w[3] + c2w[4 + i] * c2w[7] + c2w[8 + i] * c2w[11])) }
-            return try autoreleasepool { try Render.render(model, R: R, t: t, K: K, W: Wr, H: Hr).A }   // bufory GPU zwalniane od razu
+            return try autoreleasepool { try Render.render(model, R: R, t: t, K: K, W: Wr, H: Hr).A }   // GPU buffers freed immediately
         }
         let up: V3 = [0, 1, 0]; var virt = [[Double]]()
         for k in stride(from: 0, to: ks.count, by: VSTEP).map({ ks[$0] }) {
@@ -401,31 +401,31 @@ enum Init {
             for p in [PITCH, -PITCH] { let b = p * .pi / 180; virt.append(lookAt(C, add(C, add(scale(fh, cos(b)), scale(up, sin(b)))), up)) }
         }
         let Ctr = ks.map { [F.M[$0][3], F.M[$0][7], F.M[$0][11]] }, Vtr = ks.map { [F.M[$0][2], F.M[$0][6], F.M[$0][10]] }
-        print("dosiew: klatki z nagrania \(ks.count) (co \(SEED_STEP).), widoki wirtualne \(virt.count)")
+        print("reseeding: recording frames \(ks.count) (every \(SEED_STEP)th), virtual views \(virt.count)")
         let gpu = GPU.shared
-        var RP = [[Bool]](repeating: [], count: ks.count)                         // rampy krawędzi wszystkich klatek
+        var RP = [[Bool]](repeating: [], count: ks.count)                         // edge ramps of all frames
         DispatchQueue.concurrentPerform(iterations: ks.count) { j in RP[j] = ramps(Z0[ks[j]]!, W, H) }
         let rampOf = Dictionary(uniqueKeysWithValues: ks.enumerated().map { ($1, RP[$0]) })
-        print(String(format: "rampy krawędzi: %.1f %% pikseli", Double(RP.reduce(0) { $0 + $1.filter { $0 }.count }) / Double(ks.count * W * H) * 100))
-        // dosiew wirtualny: głosuje tylko piksel w masce i poza rampą (jak dosiew z nagrania)
+        print(String(format: "edge ramps: %.1f %% of pixels", Double(RP.reduce(0) { $0 + $1.filter { $0 }.count }) / Double(ks.count * W * H) * 100))
+        // virtual reseeding: only pixels inside the mask and outside ramps vote (like reseeding from the recording)
         let allZ = gpu.buf(ks.flatMap { Z0[$0]! }), allI = gpu.buf(ks.flatMap { tex[$0]!.px })
         let allM = gpu.buf(ks.flatMap { k -> [UInt8] in let mk = masks[k]!, rp = rampOf[k]!; return (0..<(W * H)).map { mk[$0] > 0 && !rp[$0] ? 255 : 0 } })
         let slot = Dictionary(uniqueKeysWithValues: ks.enumerated().map { ($1, $0) })
         let allMi = gpu.buf(ks.flatMap { Array(F.inv($0).prefix(12)).map { Float($0) } })
-        let allJ: MTLBuffer = {                                                 // skoki głębi wszystkich klatek (do potwierdzania dosiewu)
+        let allJ: MTLBuffer = {                                                 // depth jumps of all frames (for reseeding confirmation)
             let b = gpu.zeros(ks.count * W * H), o = b.ptr(UInt8.self)
             DispatchQueue.concurrentPerform(iterations: ks.count) { j in let e = jumps(Z0[ks[j]]!, W, H); for p in 0..<(W * H) where e[p] { o[j * W * H + p] = 1 } }
             return b
         }()
-        let tv = gpu.buf((0..<240).map { Float(DMED * exp(log(0.09) + (log(3.6) - log(0.09)) * Double($0) / 239)) })   // 0,09-3,6 × mediana głębi
+        let tv = gpu.buf((0..<240).map { Float(DMED * exp(log(0.09) + (log(3.6) - log(0.09)) * Double($0) / 239)) })   // 0.09-3.6 × median depth
         func report(_ tag: String) throws {
             var out = [String]()
-            for (lab, vs) in [("nagranie", stride(from: 0, to: ks.count, by: 20).map { F.M[ks[$0]] }), ("wirtualne", stride(from: 0, to: virt.count, by: 3).map { virt[$0] })] {
+            for (lab, vs) in [("recording", stride(from: 0, to: ks.count, by: 20).map { F.M[ks[$0]] }), ("virtual", stride(from: 0, to: virt.count, by: 3).map { virt[$0] })] {
                 var tr = 0.0, low = 0.0, cntp = 0.0
                 for v in vs { let a = try alpha(v); for x in a { tr += Double(1 - x); if x < 0.5 { low += 1 } }; cntp += Double(a.count) }
-                out.append(String(format: "%@: prześwit %.2f %%, piksele z kryciem < 0.5: %.2f %%", lab, tr / cntp * 100, low / cntp * 100))
+                out.append(String(format: "%@: see-through %.2f %%, pixels with opacity < 0.5: %.2f %%", lab, tr / cntp * 100, low / cntp * 100))
             }
-            print("[\(tag)] " + out.joined(separator: "; ") + "; punktów \(model.n)")
+            print("[\(tag)] " + out.joined(separator: "; ") + "; points \(model.n)")
         }
         func addPoints(_ P: [Double], _ Cc: [Float]) -> Int {
             if P.isEmpty { return 0 }
@@ -446,7 +446,7 @@ enum Init {
         let gx = (0..<(Wr * Hr)).map { Double($0 % Wr) }, gy = (0..<(Wr * Hr)).map { Double($0 / Wr) }
         for it in 0..<SEED_IT {
             var Pn = [Double](), Cn = [Float](), Pj = [Float](), Cj = [Float](), Oj = [Float]()
-            for k in stride(from: it % SEED_STEP, to: ks.count, by: SEED_STEP).map({ ks[$0] }) {    // widoki z nagrania
+            for k in stride(from: it % SEED_STEP, to: ks.count, by: SEED_STEP).map({ ks[$0] }) {    // views from the recording
                 let a = try alpha(F.M[k]), z = Z0[k]!, mk = masks[k]!, im = tex[k]!, m = F.M[k], rp = rampOf[k]!
                 for p in 0..<(Wr * Hr) where a[p] < 0.5 && mk[p] > 127 && Double(z[p]) > 10 * PX && !rp[p] {
                     let zz = Double(z[p]), xc = (gx[p] + 0.5 - Double(K[2])) / Double(K[0]) * zz, yc = (gy[p] + 0.5 - Double(K[3])) / Double(K[1]) * zz
@@ -457,16 +457,16 @@ enum Init {
                     Pj += [Float(wx), Float(wy), Float(wz)]; Cj += c; Oj += [Float(m[3]), Float(m[7]), Float(m[11])]
                 }
             }
-            if !Pj.isEmpty {                                                    // tylko potwierdzone z innego kierunku
+            if !Pj.isEmpty {                                                    // only those confirmed from another direction
                 let nj = Pj.count / 3, ok = gpu.zeros(nj)
                 gpu.run("confirm", nj, [gpu.buf(Pj), gpu.buf(Oj), allMi, gpu.buf([Float(F.fx), Float(F.fy), Float(F.cx), Float(F.cy)]), allZ,
                                         Int32(ks.count), Int32(W), Int32(H), Float(cos(CONFIRM_DEG * .pi / 180)), ok, allJ])
                 let o = ok.ptr(UInt8.self); var nc = 0
                 for i in 0..<nj where o[i] != 0 { Pn += (0..<3).map { Double(Pj[3 * i + $0]) }; Cn += Cj[(3 * i)..<(3 * i + 3)]; nc += 1 }
-                print(String(format: "dosiew z nagrania: potwierdzone %d z %d (%.0f %%)", nc, nj, Double(nc) / Double(nj) * 100))
+                print(String(format: "reseeding from the recording: confirmed %d of %d (%.0f %%)", nc, nj, Double(nc) / Double(nj) * 100))
             }
             let n1 = addPoints(Pn, Cn); Pn = []; Cn = []
-            for c2w in virt { try autoreleasepool {                             // widoki wirtualne
+            for c2w in virt { try autoreleasepool {                             // virtual views
                 let a = try alpha(c2w); let holes = (0..<(Wr * Hr)).filter { a[$0] < 0.5 }
                 if holes.count < 4 { return }
                 var dirs = [Float]()
@@ -487,8 +487,8 @@ enum Init {
             } }
             let n2 = addPoints(Pn, Cn)
             Progress.report(0.5 + 0.5 * Double(it + 1) / Double(SEED_IT))
-            print("przebieg \(it + 1): dosiane z nagrania \(n1), z widoków wirtualnych \(n2)")
-            try report("po przebiegu \(it + 1)")
+            print("pass \(it + 1): reseeded from the recording \(n1), from virtual views \(n2)")
+            try report("after pass \(it + 1)")
         }
         return model
     }

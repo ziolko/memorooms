@@ -1,10 +1,10 @@
-// Krok 7 (stage3/steps/s07_depth.py): głębia klatek = punkty COLMAP tam, gdzie są, a Depth Anything 3 (CoreML, mac/convert/da3.py;
-// wielowidokowo ze znanymi pozami i obiektywem) w lukach między nimi. Grupy po 2·VIEWS+1 klatek z łańcucha co GAP klatek; z każdej grupy
-// zapisywane KEEP środkowe. Wejście jak w api.inference: tex 640×480 -> 504×378 (jak cv2 INTER_AREA), normalizacja ImageNet, K
-// przeskalowane, pozy względem pierwszego widoku z medianą odległości 1; głębia sieci dzielona przez skalę Umeyamy (przewidziane pozy
-// vs podane), w górę do 640×480 (jak cv2 INTER_LINEAR). Poprawka gładką mapą log(z_punkt / z_DA3) (rozmycie Gaussa SIGMA px, punkty
-// odstające > OUTLIER w log pomijane, bez punktów w okolicy - mediana klatki).
-// Zapis <D>/session/depth/da3p/<klatka>.bin: uint16 mm (640×480) + bajt źródła (2 = klatka z punktami, 1 = sam DA3, 0 = brak).
+// Step 7 (stage3/steps/s07_depth.py): frame depth = COLMAP points where they exist, and Depth Anything 3 (CoreML, mac/convert/da3.py;
+// multi-view with known poses and lens) in the gaps between them. Groups of 2·VIEWS+1 frames from a chain of every GAP-th frame; from each group
+// the middle KEEP are written. Input as in api.inference: tex 640×480 -> 504×378 (like cv2 INTER_AREA), ImageNet normalization, K
+// rescaled, poses relative to the first view with median distance 1; network depth divided by the Umeyama scale (predicted poses
+// vs given), upscaled to 640×480 (like cv2 INTER_LINEAR). Correction by a smooth map log(z_point / z_DA3) (Gaussian blur SIGMA px, outlier
+// points > OUTLIER in log skipped, with no points nearby - the frame median).
+// Writes <D>/session/depth/da3p/<frame>.bin: uint16 mm (640×480) + source byte (2 = frame with points, 1 = DA3 only, 0 = none).
 import Accelerate
 import CoreML
 import Foundation
@@ -13,7 +13,7 @@ enum Depth {
     static let VIEWS = 2, GAP = 6, KEEP = 3, PW = 504, PH = 378
     static let SIGMA = 25.0, OUTLIER = 0.3, MIN_PTS = 20
 
-    /// Grupy klatek jak w Pythonie: (kolejność grupy: środek, potem sąsiedzi naprzemiennie, [(klatka, pozycja w grupie)]).
+    /// Frame groups as in Python: (group order: center, then neighbors alternating, [(frame, position in group)]).
     static func groups(_ N: Int) -> [([Int], [(Int, Int)])] {
         let G = 2 * VIEWS + 1; var jobs = [([Int], [(Int, Int)])]()
         for c0 in 0..<GAP {
@@ -36,7 +36,7 @@ enum Depth {
         return jobs
     }
 
-    /// Zmniejszenie uśrednianiem powierzchni (cv2.INTER_AREA przy skali niecałkowitej), uint8, wynik zaokrąglony.
+    /// Downscale by area averaging (cv2.INTER_AREA at a non-integer scale), uint8, result rounded.
     static func resizeArea(_ im: Image8, _ ow: Int, _ oh: Int) -> Image8 {
         func tab(_ ssize: Int, _ dsize: Int) -> [[(Int, Float)]] {
             let scale = Double(ssize) / Double(dsize)
@@ -63,7 +63,7 @@ enum Depth {
         return o
     }
 
-    /// Powiększenie dwuliniowe mapy Float (cv2.INTER_LINEAR: środki pikseli, brzeg = ostatni piksel).
+    /// Bilinear upscale of a Float map (cv2.INTER_LINEAR: pixel centers, border = last pixel).
     static func resizeLinear(_ z: [Float], _ w: Int, _ h: Int, _ ow: Int, _ oh: Int) -> [Float] {
         func tab(_ s: Int, _ d: Int) -> [(Int, Float)] {
             let sc = Double(s) / Double(d)
@@ -87,12 +87,12 @@ enum Depth {
         return o
     }
 
-    /// Rozmycie Gaussa jak cv2.GaussianBlur(ksize 0, sigma): jądro 2·round(4σ)+1, brzeg odbity bez powtórzenia (BORDER_REFLECT_101).
+    /// Gaussian blur like cv2.GaussianBlur(ksize 0, sigma): kernel 2·round(4σ)+1, border reflected without repetition (BORDER_REFLECT_101).
     static func gaussBlur(_ a: [Float], _ w: Int, _ h: Int, _ sigma: Double) -> [Float] {
         let ks = Int((sigma * 8 + 1).rounded()) | 1, r = ks / 2
         var k = (0..<ks).map { exp(-Double(($0 - r) * ($0 - r)) / (2 * sigma * sigma)) }; let s = k.reduce(0, +); k = k.map { $0 / s }
         let kf = k.map { Float($0) }
-        func pass(_ x: [Float], _ w: Int, _ h: Int) -> [Float] {                // w poziomie, wynik transponowany (h × w -> w × h)
+        func pass(_ x: [Float], _ w: Int, _ h: Int) -> [Float] {                // horizontal, result transposed (h × w -> w × h)
             var out = [Float](repeating: 0, count: w * h); var row = [Float](repeating: 0, count: w + 2 * r); var res = [Float](repeating: 0, count: w)
             for y in 0..<h {
                 for i in 0..<(w + 2 * r) { var j = i - r; while j < 0 || j >= w { j = j < 0 ? -j : 2 * w - 2 - j }; row[i] = x[y * w + j] }
@@ -104,7 +104,7 @@ enum Depth {
         return pass(pass(a, w, h), h, w)
     }
 
-    /// Głębia DA3 (H×W) złożona z punktami (u, v, z): (głębia, zgodność z punktami albo nil przy < MIN_PTS punktów).
+    /// DA3 depth (H×W) combined with points (u, v, z): (depth, agreement with points, or nil with < MIN_PTS points).
     static func fuse(_ z: [Float], _ W: Int, _ H: Int, _ pts: [[Double]]) -> ([Float], Double?) {
         var u = [Int](), v = [Int](), zp = [Double](), lr = [Double]()
         for p in pts {
@@ -123,7 +123,7 @@ enum Depth {
         return (zf, fit)
     }
 
-    /// Skala Umeyamy (evo, z korektą skali): przesunięcia podane (est) -> przewidziane (ref).
+    /// Umeyama scale (evo, with scale correction): given translations (est) -> predicted (ref).
     static func umeyamaScale(_ est: [V3], _ ref: [V3]) -> Double {
         let n = Double(est.count)
         var me: V3 = [0, 0, 0], mr: V3 = [0, 0, 0]
@@ -134,12 +134,12 @@ enum Depth {
             let a = sub(est[i], me), b = sub(ref[i], mr); sig += dot(a, a) / n
             for r in 0..<3 { for c in 0..<3 { C[r][c] += b[r] * a[c] / n } }
         }
-        let sv = eigSym(mm(tr(C), C)).vals.map { max($0, 0).squareRoot() }      // wartości osobliwe rosnąco
+        let sv = eigSym(mm(tr(C), C)).vals.map { max($0, 0).squareRoot() }      // singular values ascending
         let det = C[0][0] * (C[1][1] * C[2][2] - C[1][2] * C[2][1]) - C[0][1] * (C[1][0] * C[2][2] - C[1][2] * C[2][0]) + C[0][2] * (C[1][0] * C[2][1] - C[1][1] * C[2][0])
         return (sv[2] + sv[1] + (det < 0 ? -sv[0] : sv[0])) / sig
     }
 
-    /// Wynik CoreML jako [Float] w kolejności wierszowej (Float16 albo Float32, z uwzględnieniem rozstawu w pamięci).
+    /// CoreML output as [Float] in row-major order (Float16 or Float32, taking memory strides into account).
     static func floats(_ a: MLMultiArray) -> [Float] {
         let shp = a.shape.map { $0.intValue }, st = a.strides.map { $0.intValue }, n = shp.reduce(1, *)
         var out = [Float](repeating: 0, count: n); var id = [Int](repeating: 0, count: shp.count)
@@ -153,7 +153,7 @@ enum Depth {
         return out
     }
 
-    static func inv44(_ m: [Double]) -> [Double] {                             // odwrotność [R|t]
+    static func inv44(_ m: [Double]) -> [Double] {                             // inverse of [R|t]
         let R: M3 = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], Rt = tr(R), t = scale(mv(Rt, [m[3], m[7], m[11]]), -1)
         return [Rt[0][0], Rt[0][1], Rt[0][2], t[0], Rt[1][0], Rt[1][1], Rt[1][2], t[1], Rt[2][0], Rt[2][1], Rt[2][2], t[2], 0, 0, 0, 1]
     }
@@ -165,8 +165,8 @@ enum Depth {
     }
 
     static func run(D: String) throws {
-        // pomiary (LSP_DEPTH_*): JOBS - tylko pierwsze grupy, OUT - katalog wyników, UNITS gpu|all|ane - urządzenia CoreML, PREFETCH=1 -
-        // wejście następnej grupy przygotowywane w trakcie liczenia bieżącej
+        // measurements (LSP_DEPTH_*): JOBS - only the first groups, OUT - output directory, UNITS gpu|all|ane - CoreML devices, PREFETCH=1 -
+        // the next group's input is prepared while the current one is computed
         let env = ProcessInfo.processInfo.environment
         let Se = "\(D)/session", O = env["LSP_DEPTH_OUT"] ?? "\(Se)/depth/da3p", t0 = Date()
         let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(Se)/index.json")))
@@ -175,9 +175,9 @@ enum Depth {
         try FileManager.default.createDirectory(atPath: O, withIntermediateDirectories: true)
         let units: MLComputeUnits = ["all": .all, "ane": .cpuAndNeuralEngine][env["LSP_DEPTH_UNITS"] ?? ""] ?? .cpuAndGPU
         let tl = Date(); let model = try Masks.loadModel("DA3", units: units); let S = 2 * VIEWS + 1
-        print(String(format: "model DA3: %.1f s (urządzenia %@)", Date().timeIntervalSince(tl), env["LSP_DEPTH_UNITS"] ?? "gpu"))
+        print(String(format: "DA3 model: %.1f s (devices %@)", Date().timeIntervalSince(tl), env["LSP_DEPTH_UNITS"] ?? "gpu"))
         let prefetch = env["LSP_DEPTH_PREFETCH"] == "1"
-        // zestawy wejść (2 przy wyprzedzaniu: jeden liczony, drugi przygotowywany)
+        // input sets (2 with prefetching: one being computed, the other being prepared)
         let sets = try (0..<(prefetch ? 2 : 1)).map { _ in
             (try MLMultiArray(shape: [1, NSNumber(value: S), 3, NSNumber(value: PH), NSNumber(value: PW)], dataType: .float32),
              try MLMultiArray(shape: [1, NSNumber(value: S), 4, 4], dataType: .float32), try MLMultiArray(shape: [1, NSNumber(value: S), 3, 3], dataType: .float32))
@@ -187,29 +187,29 @@ enum Depth {
         let K = idx.K.map { Float($0) }
         var stats = [(Int, Double?)](); var jobs = groups(N); var done = 0
         if let n = env["LSP_DEPTH_JOBS"].flatMap(Int.init) { jobs = Array(jobs.prefix(n)) }
-        let wq = DispatchQueue(label: "zapis", attributes: .concurrent), wg = DispatchGroup(), lock = NSLock()
-        /// wejście grupy j do zestawu: obrazy, pozy, obiektyw; zwraca pozy świat -> kamera
+        let wq = DispatchQueue(label: "write", attributes: .concurrent), wg = DispatchGroup(), lock = NSLock()
+        /// input of group j into a set: images, poses, lens; returns world -> camera poses
         func prep(_ j: Int, _ set: (MLMultiArray, MLMultiArray, MLMultiArray)) throws -> [[Double]] {
-            // grupa krótsza niż S widoków (krótki film: łańcuch klatek < 2·VIEWS+1) - dopełniona powtórzeniem jej klatek (wejście sieci ma stałe S);
-            // zapisywane tylko prawdziwe pozycje (outs)
+            // group shorter than S views (short video: frame chain < 2·VIEWS+1) - padded by repeating its frames (the network input has a fixed S);
+            // only real positions are written (outs)
             let g0 = jobs[j].0, grp = (0..<S).map { g0[$0 % g0.count] }, (x, ex, ix) = set
             let xp = x.dataPointer.assumingMemoryBound(to: Float.self), ep = ex.dataPointer.assumingMemoryBound(to: Float.self), ipt = ix.dataPointer.assumingMemoryBound(to: Float.self)
             var w2c = [[Double]]()
             for (v, k) in grp.enumerated() {
                 let im = resizeArea(try Image8.read("\(Se)/tex/\(ims[k].name)"), PW, PH), base = v * 3 * PH * PW
                 for i in 0..<(PH * PW) { for c in 0..<3 { xp[base + c * PH * PW + i] = (Float(im.px[3 * i + 2 - c]) / 255 - mean[c]) / std[c] } }
-                w2c.append(inv44(ims[k].c2w).map { Double(Float($0)) })           // jak np.linalg.inv(...).astype(float32)
+                w2c.append(inv44(ims[k].c2w).map { Double(Float($0)) })           // like np.linalg.inv(...).astype(float32)
                 let kk: [Float] = [K[0] * sx, 0, K[2] * sx, 0, K[1] * sy, K[3] * sy, 0, 0, 1]
                 for i in 0..<9 { ipt[v * 9 + i] = kk[i] }
             }
-            // pozy względem pierwszego widoku, mediana odległości od niego = 1 (torch.median: dolna)
+            // poses relative to the first view, median distance from it = 1 (torch.median: lower)
             let ref = inv44(w2c[0]); var nrm = w2c.map { mul44($0, ref) }
             let dists = nrm.map { m -> Double in let c = inv44(m); return norm([c[3], c[7], c[11]]) }.sorted()
             let md = max(dists[(dists.count - 1) / 2], 0.1)
             for v in 0..<S { for r in 0..<3 { nrm[v][4 * r + 3] /= md }; for i in 0..<16 { ep[v * 16 + i] = Float(nrm[v][i]) } }
             return w2c
         }
-        let pq = DispatchQueue(label: "wejście DA3"); var next: [[Double]]? = nil, nextErr: Error? = nil; let pg = DispatchGroup()
+        let pq = DispatchQueue(label: "DA3 input"); var next: [[Double]]? = nil, nextErr: Error? = nil; let pg = DispatchGroup()
         var tPrep = 0.0, tPred = 0.0
         for (j, (_, outs)) in jobs.enumerated() {
             let set = sets[j % sets.count]; var w2c: [[Double]]
@@ -223,12 +223,12 @@ enum Depth {
                 }
             } else { w2c = try autoreleasepool { try prep(j, set) } }
             let tq0 = Date(); tPrep += tq0.timeIntervalSince(tp0)
-            let (pp, dpt): ([Float], [Float]) = try autoreleasepool {             // wynik sieci (IOSurface) zwalniany od razu, nie na końcu procesu
+            let (pp, dpt): ([Float], [Float]) = try autoreleasepool {             // network output (IOSurface) released immediately, not at process end
                 let out = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["images": set.0, "extrinsics": set.1, "intrinsics": set.2]))
                 return (floats(out.featureValue(for: "pred_extrinsics")!.multiArrayValue!), floats(out.featureValue(for: "depth")!.multiArrayValue!))
             }
             tPred += Date().timeIntervalSince(tq0)
-            // skala: położenia kamer podanych (est) do przewidzianych (ref)
+            // scale: given camera positions (est) to predicted (ref)
             let est = w2c.map { m -> V3 in let c = inv44(m); return [c[3], c[7], c[11]] }
             let pr = (0..<S).map { v -> V3 in let m = (0..<12).map { Double(pp[v * 12 + $0]) } + [0, 0, 0, 1]; let c = inv44(m); return [c[3], c[7], c[11]] }
             let s = Float(umeyamaScale(est, pr))
@@ -255,12 +255,12 @@ enum Depth {
                 done += 1
             }
             Progress.report(Double(j + 1) / Double(jobs.count))
-            if j % 50 == 0 { print(String(format: "%d/%d: grup %d/%d; %.0f s", done, N, j + 1, jobs.count, Date().timeIntervalSince(t0))) }
+            if j % 50 == 0 { print(String(format: "%d/%d: groups %d/%d; %.0f s", done, N, j + 1, jobs.count, Date().timeIntervalSince(t0))) }
         }
         wg.wait()
-        print(String(format: "czas: wejście (czekanie) %.1f s, sieć %.1f s, grup %d", tPrep, tPred, jobs.count))
+        print(String(format: "time: input (waiting) %.1f s, network %.1f s, groups %d", tPrep, tPred, jobs.count))
         let fits = stats.compactMap { $0.1 }
-        print(String(format: "GOTOWE: %d klatek -> %@; punktów na klatkę mediana %.0f, zgodność z punktami mediana %.1f%%, klatki bez punktów %.0f%%; %.0f s",
+        print(String(format: "DONE: %d frames -> %@; median points per frame %.0f, median agreement with points %.1f%%, frames without points %.0f%%; %.0f s",
                      N, O, median(stats.map { Double($0.0) }), median(fits) * 100, Double(stats.count - fits.count) / Double(stats.count) * 100, Date().timeIntervalSince(t0)))
     }
 }

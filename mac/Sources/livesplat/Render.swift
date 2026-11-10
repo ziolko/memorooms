@@ -1,16 +1,16 @@
-// Renderer gaussianów (stage3/lib/render.py) na tych samych kernelach Metal (Kernels/: project.metal - odrzucanie, projekcja,
-// płaszczyzna, kolor SH; raster.metal - mieszanie w kafelkach 16×16 z zakresem głębi). Na razie przód (render bez gradientów):
-// odrzucanie -> projekcja widocznych -> przydział do kafelków i sortowanie wg odległości od kamery (CPU) -> rasteryzacja.
-// Model: .ply jak 3DGS (zapis i odczyt).
+// Gaussian renderer (stage3/lib/render.py) on the same Metal kernels (Kernels/: project.metal - culling, projection,
+// plane, SH color; raster.metal - blending in 16×16 tiles with a depth range). Forward only for now (render without gradients):
+// culling -> projection of visible ones -> tile assignment and sorting by distance from the camera (CPU) -> rasterization.
+// Model: .ply as in 3DGS (write and read).
 import Foundation
 import Metal
 
 final class Gaussians {
     var n: Int, deg: Int
-    var means, ls3, quats, opac, dc, rest: MTLBuffer                         // ls3 = (n, 3): log dwóch osi i grubości (scales3)
+    var means, ls3, quats, opac, dc, rest: MTLBuffer                         // ls3 = (n, 3): log of the two axes and the thickness (scales3)
     var restK: Int
 
-    /// Model z tablic (stopień SH 0): ls (n, 2), lt (n).
+    /// Model from arrays (SH degree 0): ls (n, 2), lt (n).
     init(means m: [Float], ls l: [Float], quats q: [Float], opac op: [Float], dc c: [Float], lt: [Float]) {
         n = op.count; deg = 0; restK = 0; let g = GPU.shared
         var s3 = [Float](repeating: 0, count: 3 * n)
@@ -18,7 +18,7 @@ final class Gaussians {
         means = g.buf(m); ls3 = g.buf(s3); quats = g.buf(q); opac = g.buf(op); dc = g.buf(c); rest = g.buf([Float(0)])
     }
 
-    /// Bufory na cap gaussianów (raz; potem dogęszczanie pracuje w miejscu, bez alokacji).
+    /// Buffers for cap gaussians (once; densification then works in place, without allocations).
     func reserve(_ cap: Int) {
         let g = GPU.shared
         func grow(_ b: MTLBuffer, _ k: Int) -> MTLBuffer {
@@ -33,7 +33,7 @@ final class Gaussians {
     func opacHost() -> [Float] { opac.floats(n) }
     func lsHost() -> [Float] { let s = ls3.floats(3 * n); return (0..<n).flatMap { [s[3 * $0], s[3 * $0 + 1]] } }
 
-    /// Nowe kuliste gaussiany (wszystkie osie i grubość = ls, kwaternion jednostkowy) dopisane na końcu (stopień SH 0).
+    /// New spherical gaussians (all axes and thickness = ls, identity quaternion) appended at the end (SH degree 0).
     func appending(means m: [Float], ls: Float, opac op: Float, dc c: [Float]) -> Gaussians {
         let k = m.count / 3, s3 = ls3.floats(3 * n)
         let l = (0..<n).flatMap { [s3[3 * $0], s3[3 * $0 + 1]] } + [Float](repeating: ls, count: 2 * k)
@@ -42,7 +42,7 @@ final class Gaussians {
                          opac: opacHost() + [Float](repeating: op, count: k), dc: dc.floats(3 * n) + c, lt: lt)
     }
 
-    /// Podzbiór wierszy (stopień SH 0): gaussiany z keep[i] == true.
+    /// Row subset (SH degree 0): gaussians with keep[i] == true.
     func filtered(_ keep: [Bool]) -> Gaussians {
         let s3 = ls3.floats(3 * n), mh = meansHost(), q = quats.floats(4 * n), o = opacHost(), c = dc.floats(3 * n)
         let ix = (0..<n).filter { keep[$0] }
@@ -50,7 +50,7 @@ final class Gaussians {
                          opac: ix.map { o[$0] }, dc: ix.flatMap { c[(3 * $0)..<(3 * $0 + 3)] }, lt: ix.map { s3[3 * $0 + 2] })
     }
 
-    /// Zapis .ply jak 3DGS (podgląd, Brush): x y z, f_dc, f_rest (kanałami), opacity, scale_0..2, rot_0..3.
+    /// Writes .ply as in 3DGS (preview, Brush): x y z, f_dc, f_rest (channel-major), opacity, scale_0..2, rot_0..3.
     func save(ply path: String, comments: [String] = []) throws {
         let m = meansHost(), s3 = ls3.floats(3 * n), q = quats.floats(4 * n), o = opacHost(), c = dc.floats(3 * n), r = restK > 0 ? rest.floats(n * restK * 3) : []
         var names = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2"] + (0..<(3 * restK)).map { "f_rest_\($0)" } + ["opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
@@ -70,23 +70,23 @@ final class Gaussians {
         try d.write(to: URL(fileURLWithPath: path))
     }
 
-    /// Odczyt .ply 3DGS (binary_little_endian, właściwości float; pola po nazwach, inne pola pominięte - także z innych programów).
-    /// Stopień SH z liczby f_rest_* (0, 3, 8 albo 15 na kanał -> 0..3).
+    /// Reads a 3DGS .ply (binary_little_endian, float properties; fields by name, other fields skipped - also from other programs).
+    /// SH degree from the f_rest_* count (0, 3, 8 or 15 per channel -> 0..3).
     init(ply path: String) throws {
-        guard let d = FileManager.default.contents(atPath: path), let he = d.range(of: Data("end_header\n".utf8)) else { throw Fail("zły plik modelu \(path)") }
+        guard let d = FileManager.default.contents(atPath: path), let he = d.range(of: Data("end_header\n".utf8)) else { throw Fail("bad model file \(path)") }
         var n = 0, props = [String]()
         for l in String(decoding: d[..<he.lowerBound], as: UTF8.self).split(separator: "\n") {
             let w = l.split(separator: " ")
-            if w.first == "format", w.count > 1, w[1] != "binary_little_endian" { throw Fail("nieobsługiwany format .ply (\(w[1])): \(path)") }
+            if w.first == "format", w.count > 1, w[1] != "binary_little_endian" { throw Fail("unsupported .ply format (\(w[1])): \(path)") }
             if w.count == 3, w[0] == "element", w[1] == "vertex" { n = Int(w[2]) ?? 0 }
             if w.count == 3, w[0] == "property" {
-                guard w[1] == "float" || w[1] == "float32" else { throw Fail("nieobsługiwany typ właściwości \(w[1]) w \(path)") }
+                guard w[1] == "float" || w[1] == "float32" else { throw Fail("unsupported property type \(w[1]) in \(path)") }
                 props.append(String(w[2]))
             }
         }
         let nc = props.count, o = he.upperBound
-        guard n > 0, d.count - o >= 4 * nc * n else { throw Fail("zły plik modelu \(path)") }
-        func col(_ name: String) throws -> Int { guard let i = props.firstIndex(of: name) else { throw Fail("brak pola \(name) w \(path)") }; return i }
+        guard n > 0, d.count - o >= 4 * nc * n else { throw Fail("bad model file \(path)") }
+        func col(_ name: String) throws -> Int { guard let i = props.firstIndex(of: name) else { throw Fail("missing field \(name) in \(path)") }; return i }
         let nRest = props.filter { $0.hasPrefix("f_rest_") }.count / 3
         let deg = [0: 0, 3: 1, 8: 2, 15: 3][nRest] ?? 0, restK = deg > 0 ? nRest : 0
         let ci = try ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"].map(col)
@@ -100,7 +100,7 @@ final class Gaussians {
                 func f(_ k: Int) -> Float { row.loadUnaligned(fromByteOffset: 4 * k, as: Float.self) }
                 for j in 0..<3 { m[3 * i + j] = f(ci[j]); c[3 * i + j] = f(ci[3 + j]); s3[3 * i + j] = f(ci[7 + j]) }
                 op[i] = f(ci[6]); for j in 0..<4 { q[4 * i + j] = f(ci[10 + j]) }
-                for ch in 0..<3 { for j in 0..<restK { r[(i * restK + j) * 3 + ch] = f(ri[ch * restK + j]) } }   // f_rest kanałami -> (współczynnik, kanał)
+                for ch in 0..<3 { for j in 0..<restK { r[(i * restK + j) * 3 + ch] = f(ri[ch * restK + j]) } }   // f_rest channel-major -> (coefficient, channel)
             }
         }
         self.n = n; self.deg = deg; self.restK = restK
@@ -116,7 +116,7 @@ enum Render {
     static let aux = """
     #include <metal_stdlib>
     using namespace metal;
-    // krycie wybranych (sigmoida jak torch na MPS - te same bity) i cechy do mieszania: kolor (3) + normalna albo położenie (3)
+    // opacity of the selected ones (sigmoid as torch on MPS - the same bits) and features to blend: color (3) + normal or position (3)
     kernel void gather(device const float* opac [[buffer(0)]], device const int* sel [[buffer(1)]], device const float* col [[buffer(2)]],
                        device const float* f3 [[buffer(3)]], device float* op [[buffer(4)]], device float* ft [[buffer(5)]],
                        uint i [[thread_position_in_grid]]) {
@@ -133,7 +133,7 @@ enum Render {
         loaded = true
     }
 
-    /// Diagnostyka: wynik sortowania GPU vs CPU (te same klucze).
+    /// Diagnostics: GPU vs CPU sort result (the same keys).
     static func checkSort(_ m2: MTLBuffer, _ rad: MTLBuffer, _ vis2: MTLBuffer, _ kd: MTLBuffer, _ ns: Int, _ W: Int, _ H: Int) throws {
         let tw = (W + TILE - 1) / TILE, th = (H + TILE - 1) / TILE
         let mp = m2.ptr(Float.self), rp = rad.ptr(Float.self), kp = kd.ptr(Float.self), v2 = vis2.ptr(Int8.self)
@@ -150,43 +150,43 @@ enum Render {
         for j in 0..<min(m, order.count) where Int32(gp[j]) != vals[order[j]] { bad += 1; if firstBad < 0 { firstBad = j } }
         var cnt = [Int](repeating: 0, count: tw * th); for k in keys { cnt[Int(k >> 32)] += 1 }
         let cp = bc.ptr(UInt32.self); var badc = 0; for t in 0..<(tw * th) where Int(cp[t]) != cnt[t] { badc += 1 }
-        print("sprawdzian sortowania: wpisów CPU \(keys.count), GPU \(m), różnych pozycji \(bad) (pierwsza \(firstBad)), złych liczności kafelków \(badc)")
+        print("sort check: CPU entries \(keys.count), GPU \(m), differing positions \(bad) (first \(firstBad)), wrong tile counts \(badc)")
     }
 
     struct Out { let rgb: [Float]; let A: [Float]; let D: [Float]; let W: Int; let H: Int }
 
-    /// Widok: R, t (świat -> kamera, R wierszami), K = (fx, fy, cx, cy) w pikselach obrazu W×H.
+    /// View: R, t (world -> camera, R row-major), K = (fx, fy, cx, cy) in pixels of the W×H image.
     static func render(_ m: Gaussians, R: [Float], t: [Float], K: [Float], W: Int, H: Int) throws -> Out {
         try kernels(); let g = GPU.shared
         let campos = (0..<3).map { j in -(R[j] * t[0] + R[3 + j] * t[1] + R[6 + j] * t[2]) }
         let cp = g.buf(R + t + K + [Float(W), Float(H)] + campos)
-        // odrzucanie
+        // culling
         let vis = g.zeros(m.n); g.run("cull", m.n, [m.means, m.ls3, cp, vis, Int32(m.n)])
         let vp = vis.ptr(Int8.self); var sel = [Int32](); sel.reserveCapacity(m.n / 2)
         for i in 0..<m.n where vp[i] != 0 { sel.append(Int32(i)) }
         let ns = sel.count, NPL = 11
-        // projekcja
+        // projection
         let bsel = g.buf(sel), ip = g.buf([Int32(ns), Int32(m.deg > 0 ? m.deg : 0), Int32(m.restK), Int32(NPL)])
         let m2 = g.zeros(ns * 8), con = g.zeros(ns * 12), rad = g.zeros(ns * 4), z = g.zeros(ns * 4), vis2 = g.zeros(ns), pl = g.zeros(ns * NPL * 4)
         let col = g.zeros(ns * 12), nc = g.zeros(ns * 12), kd = g.zeros(ns * 4), lrx = g.zeros(ns * 4)
         if ns > 0 { g.run("pfwd", ns, [m.means, m.ls3, m.quats, m.dc, m.rest, bsel, cp, ip, m2, con, rad, z, vis2, pl, col, nc, kd, lrx]) }
         if ProcessInfo.processInfo.environment["LSP_CHECK_SORT"] == "1" && ns > 0 { try checkSort(m2, rad, vis2, kd, ns, W, H) }
-        // kafelki i sortowanie na GPU
+        // tiles and sorting on the GPU
         let tw = (W + TILE - 1) / TILE, th = (H + TILE - 1) / TILE
         let (bg, bs, bc, _) = ns > 0 ? try TileSort.bin(m2, rad, vis2, kd, n: ns, W: W, H: H) : (g.zeros(4), g.zeros(tw * th * 4), g.zeros(tw * th * 4), 0)
-        if let dp = ProcessInfo.processInfo.environment["LIVESPLAT_DUMP_RENDER"] {      // diagnostyka: wyniki projekcji i kafelków
+        if let dp = ProcessInfo.processInfo.environment["LIVESPLAT_DUMP_RENDER"] {      // diagnostics: projection and tile results
             try Data(bytes: m2.contents(), count: ns * 8).write(to: URL(fileURLWithPath: dp + "_m2.f32"))
             try Data(bytes: con.contents(), count: ns * 12).write(to: URL(fileURLWithPath: dp + "_con.f32"))
             try Data(bytes: col.contents(), count: ns * 12).write(to: URL(fileURLWithPath: dp + "_col.f32"))
         }
-        // rasteryzacja
+        // rasterization
         let op = g.zeros(ns * 4), ft = g.zeros(ns * 24)
         if ns > 0 { g.run("gather", ns, [m.opac, bsel, col, nc, op, ft]) }
         let nt = tw * th, F = 6
         let out = g.zeros(nt * 256 * F * 4), outz = g.zeros(nt * 256 * 8 * 4), T = g.zeros(nt * 256 * 4), ncon = g.zeros(nt * 256 * 4), imax = g.zeros(nt * 256 * 3 * 4)
         let cam = g.buf(K + [RANGE.0, RANGE.1]), zc = g.zeros(nt * 256 * 4)
         g.run("fwd4", nt * 256, [m2, con, op, ft, pl, bg, bs, bc, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, zc, imax])
-        // kafelki -> obraz
+        // tiles -> image
         var rgb = [Float](repeating: 0, count: W * H * 3), A = [Float](repeating: 0, count: W * H), D = [Float](repeating: 0, count: W * H)
         let o = out.ptr(Float.self), oz = outz.ptr(Float.self), tp = T.ptr(Float.self)
         for y in 0..<H { for x in 0..<W {

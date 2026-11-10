@@ -1,9 +1,9 @@
-// Najbliżsi sąsiedzi punktów 3D (zamiast scipy cKDTree): siatka kubełków, k najbliższych w promieniu albo bez ograniczenia
-// (pierścienie kubełków aż do pewności). Wynik jak cKDTree.query: odległości rosnąco, brak sąsiada = (inf, n).
+// Nearest neighbors of 3D points (instead of scipy cKDTree): bucket grid, k nearest within a radius or unbounded
+// (rings of buckets until certain). Result like cKDTree.query: distances ascending, missing neighbor = (inf, n).
 import Foundation
 
 struct Grid {
-    let cell: Double, P: [Float]                                                // punkty (n, 3) płasko
+    let cell: Double, P: [Float]                                                // points (n, 3) flat
     var head = [Int64: [Int32]]()
 
     init(_ P: [Float], cell: Double) {
@@ -15,7 +15,7 @@ struct Grid {
     @inline(__always) func cellOf(_ x: Double, _ y: Double, _ z: Double) -> (Int, Int, Int) { (Int(floor(x / cell)), Int(floor(y / cell)), Int(floor(z / cell))) }
     @inline(__always) func key(_ c: (Int, Int, Int)) -> Int64 { (Int64(c.0 + (1 << 20)) << 42) | (Int64(c.1 + (1 << 20)) << 21) | Int64(c.2 + (1 << 20)) }
 
-    /// k najbliższych punktów do q (w promieniu bound, jeśli podany): (odległości, indeksy) długości k.
+    /// k nearest points to q (within radius bound, if given): (distances, indices) of length k.
     func query(_ q: (Double, Double, Double), k: Int, bound: Double = .infinity) -> ([Double], [Int]) {
         let c = cellOf(q.0, q.1, q.2); var best = [(Double, Int)](); best.reserveCapacity(4 * k)
         var ring = 0
@@ -28,7 +28,7 @@ struct Grid {
                     if d < bound { best.append((d, jj)) }
                 }
             } } }
-            // pewność: punkty poza przejrzanymi pierścieniami są dalej niż ring·cell
+            // certainty: points outside the scanned rings are farther than ring·cell
             let reach = Double(ring) * cell
             if reach >= bound { break }
             if best.count >= k { let kth = best.sorted { $0.0 < $1.0 }[k - 1].0; if kth <= reach { break } }

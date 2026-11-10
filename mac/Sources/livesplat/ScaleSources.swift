@@ -1,22 +1,22 @@
-// Krok 4, źródła skali z nagrania aplikacji iPhone'a (8.11). Pliki obok filmu (katalog „source” z video.json, zwykle <D>/capture):
-//   recording.json (klatki t w zegarze hosta, intrinsics, lidarToCamera), depth.bin (LiDAR, format w ios/.../RoomRecorder.swift),
-//   motion.json (IMU 100 Hz). (ARKit usunięty 8.11 z aplikacji i stąd.)
-// Czas klatki filmu = t pierwszej klatki nagrania + czas klatki z naszego video.json (Frames: od pierwszego znacznika w pliku).
-// Kolejność: LiDAR (głębia w metrach kontra głębia punktów COLMAP), IMU (przyspieszenia
-// z akcelerometru kontra druga różnica położeń COLMAP), potem dotychczasowe założenie odległości filmowania. Każde źródło zwraca
-// skalę [m / jedn. COLMAP] i opis; nil, gdy danych brak albo są niepewne.
+// Step 4, scale sources from an iPhone app recording (2026-11-08). Files next to the video (the “source” directory from video.json, usually <D>/capture):
+//   recording.json (frames t in host clock, intrinsics, lidarToCamera), depth.bin (LiDAR, format in ios/.../RoomRecorder.swift),
+//   motion.json (IMU 100 Hz). (ARKit removed 2026-11-08 from the app and from here.)
+// Video frame time = t of the first recording frame + frame time from our video.json (Frames: from the first timestamp in the file).
+// Order: LiDAR (depth in meters vs. COLMAP point depth), IMU (accelerations
+// from the accelerometer vs. the second difference of COLMAP positions), then the existing filming-distance assumption. Each source returns
+// a scale [m / COLMAP unit] and a description; nil when data is missing or unreliable.
 import Foundation
 
 extension Scale {
     struct CapFrame { let t: Double; let K: [Double]? }
     struct Capture { let dir: String; var frames: [CapFrame]; var lidarToCam: [Double]?; var rotation: Int? }
 
-    /// Klatki nagrania z recording.json obok filmu.
+    /// Recording frames from recording.json next to the video.
     static func capture(_ D: String) -> Capture? {
         guard let v = try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))) as? [String: Any],
               let src0 = v["source"] as? String else { return nil }
         let src = Paths.relocate(src0, D: D)
-        var isDir: ObjCBool = false                                             // katalog zdjęć: bez nagrania z iPhone'a
+        var isDir: ObjCBool = false                                             // photo directory: no iPhone recording
         if FileManager.default.fileExists(atPath: src, isDirectory: &isDir), isDir.boolValue { return nil }
         let dir = (src as NSString).deletingLastPathComponent
         for name in ["recording.json"] {
@@ -32,7 +32,7 @@ extension Scale {
         return nil
     }
 
-    /// COLMAP: obrazy z czasem w zegarze nagrania: (czas, środek kamery, obrót świat -> kamera, nazwa).
+    /// COLMAP: images with time in the recording clock: (time, camera center, rotation world -> camera, name).
     static func colmapTimes(_ D: String, _ cap: Capture) throws -> [(t: Double, C: V3, R: M3, name: String)] {
         let video = try JSONDecoder().decode(Frames.Video.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json")))
         var time = [String: Double](); for f in video.frames { time[f.file] = f.time }
@@ -44,7 +44,7 @@ extension Scale {
         }.sorted { $0.0 < $1.0 }
     }
 
-    /// Najbliższa klatka nagrania w czasie (do 25 ms).
+    /// Nearest recording frame in time (up to 25 ms).
     static func nearest(_ fr: [CapFrame], _ t: Double) -> CapFrame? {
         var lo = 0, hi = fr.count - 1
         while lo < hi { let m = (lo + hi) / 2; if fr[m].t < t { lo = m + 1 } else { hi = m } }
@@ -71,25 +71,25 @@ extension Scale {
         return out
     }
 
-    /// Skala z LiDAR-u: punkt COLMAP obrazu (piksel, głębokość) -> promień kamery nagrania (intrinsics klatki) -> układ LiDAR-u (obrót
-    /// z lidarToCamera; przesunięcie 1-2 cm pominięte) -> piksel mapy głębi; mediana po obrazach z median d_LiDAR / z_COLMAP.
+    /// Scale from LiDAR: image COLMAP point (pixel, depth) -> recording camera ray (frame intrinsics) -> LiDAR frame (rotation
+    /// from lidarToCamera; 1-2 cm translation ignored) -> depth map pixel; median over images of the medians of d_LiDAR / z_COLMAP.
     static func fromLiDAR(_ D: String, _ ims: [(t: Double, C: V3, R: M3, name: String)], _ cap: Capture) -> (Double, String)? {
         guard let data = FileManager.default.contents(atPath: "\(cap.dir)/depth.bin") else { return nil }
         let dfs = depthIndex(data)
         guard dfs.count >= 10 else { return nil }
-        if let r = cap.rotation, r != 0 && r != 90 { return nil }                       // klatki Frames obrócone względem sensora (rzadkie)
+        if let r = cap.rotation, r != 0 && r != 90 { return nil }                       // Frames frames rotated relative to the sensor (rare)
         guard let video = try? JSONDecoder().decode(Frames.Video.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))),
               let pts = try? JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/colmap/points_colmap.json"))),
               let rec = try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(cap.dir)/recording.json"))) as? [String: Any],
               let cw = rec["width"] as? Double, let ch = rec["height"] as? Double else { return nil }
-        // obrót LiDAR -> kamera (kolumny macierzy 4×3; simd: kolumny po 4 liczby z wypełnieniem)
+        // rotation LiDAR -> camera (columns of a 4×3 matrix; simd: columns of 4 numbers with padding)
         var Rlc: M3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
         if let e = cap.lidarToCam, e.count == 16 || e.count == 12 {
             let st = e.count == 16 ? 4 : 3
             Rlc = (0..<3).map { r in (0..<3).map { c in e[c * st + r] } }
         }
         let Rcl = tr(Rlc), r0 = Double(video.valid_rows[0]), r1 = Double(video.valid_rows[1]), W = Double(video.width)
-        // klatki bez intrinsics (iOS ich nie dał): kalibracja COLMAP-a (f, cx, cy w pikselach klatek) przeliczona na piksele nagrania
+        // frames without intrinsics (iOS didn't provide them): COLMAP calibration (f, cx, cy in frame pixels) converted to recording pixels
         var Kc: [Double]? = nil
         if let c = (try? Colmap.load("\(D)/colmap/model"))?.cameras.values.first {
             let f = c.params[0], cx = c.params[1], cy = c.params[2]
@@ -118,19 +118,19 @@ extension Scale {
         }
         guard per.count >= 10 else { return nil }
         let s = per.sorted(), med = median(per)
-        return (med, String(format: "LiDAR: %d obrazów (%d klatek głębi), stosunek p10/p50/p90 %.4f/%.4f/%.4f", per.count, dfs.count,
+        return (med, String(format: "LiDAR: %d images (%d depth frames), ratio p10/p50/p90 %.4f/%.4f/%.4f", per.count, dfs.count,
                             s[s.count / 10], med, s[s.count * 9 / 10])
-                + (fromColmap > 0 ? ", kalibracja COLMAP-a" : "") + (cap.lidarToCam == nil ? ", bez obrotu LiDAR -> kamera" : ""))
+                + (fromColmap > 0 ? ", COLMAP calibration" : "") + (cap.lidarToCam == nil ? ", no LiDAR -> camera rotation" : ""))
     }
 
     // MARK: IMU
 
-    /// Skala z IMU. Obrót telefon -> kamera R_cd z żyroskopu (prędkości kątowe kamer COLMAP między sąsiednimi obrazami kontra średni
-    /// odczyt żyroskopu, Kabsch, oba znaki). Potem trójki obrazów (i, j, k) odległe o ~T: druga różnica położeń COLMAP
-    /// x = (C_k - C_j)/Δ₂ - (C_j - C_i)/Δ₁ [jedn./s] = (1/s)·∫ w(τ) a_świat(τ) dτ, w = (τ - t_i)/Δ₁ na lewo, (t_k - τ)/Δ₂ na prawo,
-    /// a_świat = R(τ)ᵀ R_cd (b - a_tel) · g (userAcceleration z CoreMotion ma znak przeciwny do przyspieszenia: sprawdzone 10.11
-    /// na nagraniu z LiDAR-em - z a_tel wprost skala wychodziła -0,996 skali z LiDAR-u, R² 0,92, i była po cichu odrzucana). Niewiadome: s i stały błąd akcelerometru b (układ telefonu): najmniejsze kwadraty,
-    /// 2 przejścia z odrzuceniem odstających. Wynik tylko przy R² >= 0,5 i >= 30 trójkach.
+    /// Scale from IMU. Rotation phone -> camera R_cd from the gyroscope (angular velocities of COLMAP cameras between neighboring images vs. the mean
+    /// gyroscope reading, Kabsch, both signs). Then image triples (i, j, k) ~T apart: second difference of COLMAP positions
+    /// x = (C_k - C_j)/Δ₂ - (C_j - C_i)/Δ₁ [units/s] = (1/s)·∫ w(τ) a_world(τ) dτ, w = (τ - t_i)/Δ₁ on the left, (t_k - τ)/Δ₂ on the right,
+    /// a_world = R(τ)ᵀ R_cd (b - a_phone) · g (CoreMotion userAcceleration has the opposite sign to acceleration: verified 2026-11-10
+    /// on a LiDAR recording - using a_phone directly, the scale came out as -0.996 of the LiDAR scale, R² 0.92, and was silently rejected). Unknowns: s and the constant accelerometer bias b (phone frame): least squares,
+    /// 2 passes with outlier rejection. Result only with R² >= 0.5 and >= 30 triples.
     static func fromIMU(_ ims: [(t: Double, C: V3, R: M3, name: String)], _ cap: Capture) -> (Double, String)? {
         guard let d = FileManager.default.contents(atPath: "\(cap.dir)/motion.json"),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let sm = j["samples"] as? [[Double]], sm.count > 500 else { return nil }
@@ -139,7 +139,7 @@ extension Scale {
             func lb(_ x: Double) -> Int { var lo = 0, hi = ts.count; while lo < hi { let m = (lo + hi) / 2; if ts[m] < x { lo = m + 1 } else { hi = m } }; return lo }
             return lb(a)..<lb(b)
         }
-        // 1. R_cd z żyroskopu
+        // 1. R_cd from the gyroscope
         var best: (M3, Double)? = nil
         for sign in [1.0, -1.0] {
             var H = [Double](repeating: 0, count: 9), pairs = [(V3, V3)]()
@@ -163,8 +163,8 @@ extension Scale {
             if best == nil || res < best!.1 { best = (R, res) }
         }
         guard let (Rcd, gres) = best, gres < 0.3 else { return nil }
-        // 2. trójki
-        var rows = [([Double], Double)]()                                     // (współczynniki [x, M wiersz], y) po składowych
+        // 2. triples
+        var rows = [([Double], Double)]()                                     // (coefficients [x, M row], y) per component
         var nTrip = 0
         for jn in 0..<ims.count {
             let tj = ims[jn].t
@@ -181,7 +181,7 @@ extension Scale {
                     let t = ts[q], dt = q + 1 < ts.count ? min(ts[q + 1] - t, 0.05) : 0.01
                     while near + 1 <= k && abs(ims[near + 1].t - t) < abs(ims[near].t - t) { near += 1 }
                     let w = t < tj ? (t - ims[i].t) / d1 : (ims[k].t - t) / d2
-                    let Rwd = mm(tr(ims[near].R), Rcd)                                    // telefon -> świat COLMAP
+                    let Rwd = mm(tr(ims[near].R), Rcd)                                    // phone -> COLMAP world
                     y = add(y, scale(mv(Rwd, [sm[q][1], sm[q][2], sm[q][3]]), -G * w * dt))
                     for r in 0..<3 { for c in 0..<3 { M[r][c] += Rwd[r][c] * G * w * dt } }
                 }
@@ -201,7 +201,7 @@ extension Scale {
             return (0..<4).map { A[$0][4] / A[$0][$0] }
         }
         guard var sol = solve(rows) else { return nil }
-        for _ in 0..<2 {                                                       // odrzucenie odstających (3 × mediana |reszty|)
+        for _ in 0..<2 {                                                       // outlier rejection (3 × median |residual|)
             let res = rows.map { abs(zip($0.0, sol).map(*).reduce(0, +) - $0.1) }, lim = 3 * median(res)
             guard let s2 = solve(zip(rows, res).filter { $0.1 <= lim }.map { $0.0 }) else { break }
             sol = s2
@@ -209,19 +209,19 @@ extension Scale {
         let res = rows.map { zip($0.0, sol).map(*).reduce(0, +) - $0.1 }, yy = rows.map { $0.1 * $0.1 }.reduce(0, +)
         let r2 = 1 - res.map { $0 * $0 }.reduce(0, +) / max(yy, 1e-12)
         let s = sol[0]
-        let note = String(format: "IMU: %d trójek, R² %.2f, błąd żyroskop/COLMAP %.2f, stały błąd akcelerometru %.3f %.3f %.3f g",
+        let note = String(format: "IMU: %d triples, R² %.2f, gyroscope/COLMAP error %.2f, constant accelerometer bias %.3f %.3f %.3f g",
                           nTrip, r2, gres, sol[1], sol[2], sol[3])
-        guard s > 0 else { print(String(format: "skala imu: ujemna (%.4f), pominięta; ", s) + note); return nil }
-        return r2 >= 0.5 ? (s, note) : (-s, note)                              // ujemna: niepewna (tylko do logu)
+        guard s > 0 else { print(String(format: "imu scale: negative (%.4f), skipped; ", s) + note); return nil }
+        return r2 >= 0.5 ? (s, note) : (-s, note)                              // negative: unreliable (for the log only)
     }
 
-    /// Wszystkie źródła z nagrania; zwraca wybraną skalę (pierwsza pewna w kolejności LiDAR, IMU) albo nil.
+    /// All sources from the recording; returns the chosen scale (the first reliable one in the order LiDAR, IMU) or nil.
     static func fromRecording(_ D: String) -> (Double, String, [String: Any])? {
         guard let cap = capture(D), let ims = try? colmapTimes(D, cap), ims.count >= 20 else { return nil }
         var all = [String: Any](), pick: (Double, String)? = nil
         for (name, f) in [("lidar", { fromLiDAR(D, ims, cap) }), ("imu", { fromIMU(ims, cap) })] as [(String, () -> (Double, String)?)] {
             guard let (s, note) = f() else { continue }
-            print("skala \(name): " + (s > 0 ? String(format: "%.4f m/jedn.", s) : String(format: "%.4f m/jedn. (niepewna, pominięta)", -s)) + "; " + note)
+            print("scale \(name): " + (s > 0 ? String(format: "%.4f m/unit", s) : String(format: "%.4f m/unit (unreliable, skipped)", -s)) + "; " + note)
             all[name] = ["scale": abs(s), "ok": s > 0, "note": note]
             if pick == nil && s > 0 { pick = (s, name) }
         }

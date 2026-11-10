@@ -1,18 +1,18 @@
-// Komunikacja między procesami (10.11): wyłącznie przez dedykowane pliki, nigdy przez logi ani standardowe wyjście (te są tylko dla ludzi
-// i mogą mieć dowolną treść):
-// - proces kroku -> przebieg: <D>/.steps/<krok>.json - osobny plik każdego kroku (ścieżka w LIVESPLAT_STEP_FILE, ustawia Pipeline): postęp
-//   kroku i komunikat błędu (Progress); zostaje po przebiegu (ostatni stan kroku);
-// - przebieg -> okno: <D>/status.json (RunStatus): stan przebiegu, stany i czasy kroków, postęp bieżącego kroku, błąd.
-// Każdy plik ma dokładnie jeden proces piszący; zapis zawsze atomowy (plik tymczasowy + zamiana), więc czytający nie widzi połowy pliku.
+// Inter-process communication (2026-11-10): only through dedicated files, never through logs or stdout (those are for humans only
+// and may contain anything):
+// - step process -> run: <D>/.steps/<step>.json - a separate file per step (path in LIVESPLAT_STEP_FILE, set by Pipeline): step
+//   progress and error message (Progress); kept after the run (last state of the step);
+// - run -> window: <D>/status.json (RunStatus): run state, step states and times, progress of the current step, error.
+// Each file has exactly one writing process; writes are always atomic (temporary file + swap), so a reader never sees half a file.
 import Foundation
 
-/// Postęp i błąd kroku (proces kroku). Bez LIVESPLAT_STEP_FILE (wiersz poleceń) nic nie robi.
+/// Step progress and error (step process). Without LIVESPLAT_STEP_FILE (command line) it does nothing.
 enum Progress {
     struct Step: Codable { var progress: Double? = nil; var error: String? = nil }
     static let file = ProcessInfo.processInfo.environment["LIVESPLAT_STEP_FILE"]
     private static let lock = NSLock()
     nonisolated(unsafe) private static var state = Step(), last = Date.distantPast
-    /// Ułamek 0...1 bieżącego kroku (zapis najwyżej co 0,25 s, koniec zawsze).
+    /// Fraction 0...1 of the current step (written at most every 0.25 s, the end always).
     static func report(_ f: Double) {
         guard let file else { return }
         lock.withLock {
@@ -21,7 +21,7 @@ enum Progress {
             last = Date(); write(state, file)
         }
     }
-    /// Komunikat błędu kroku (main.swift przy wyjątku), dla okna: Details › Problem.
+    /// Step error message (main.swift on an exception), for the window: Details › Problem.
     static func fail(_ message: String) {
         guard let file else { return }
         lock.withLock { state.error = message; write(state, file) }
@@ -30,32 +30,32 @@ enum Progress {
     private static func write(_ s: Step, _ path: String) { try? JSONEncoder().encode(s).write(to: URL(fileURLWithPath: path), options: .atomic) }
 }
 
-/// Stan przebiegu w <D>/status.json: pisze tylko Pipeline.run, czyta okno (Job, RunReport). Czasy zrobionych kroków przechodzą do kolejnych
-/// przebiegów (dokończenie pomija je). pid: proces przebiegu - okno pomija plik z poprzedniego przebiegu, zanim nowy go nadpisze.
+/// Run state in <D>/status.json: written only by Pipeline.run, read by the window (Job, RunReport). Times of finished steps carry over to later
+/// runs (resuming skips them). pid: the run process - the window ignores a file from a previous run until the new one overwrites it.
 struct RunStatus: Codable {
     enum State: String, Codable { case running, done, skipped, failed, stopped }
     struct Step: Codable { var state: State; var seconds: Double? = nil }
     var pid: Int32 = 0
     var state = State.running
-    var step: String? = nil                                                   // bieżący, przerwany albo nieudany krok
-    var progress = 0.0                                                        // ułamek bieżącego kroku
+    var step: String? = nil                                                   // current, interrupted or failed step
+    var progress = 0.0                                                        // fraction of the current step
     var steps = [String: Step]()
-    var code: Int32? = nil, signal: Int32? = nil, message: String? = nil       // nieudany krok: kod wyjścia albo sygnał, komunikat kroku
+    var code: Int32? = nil, signal: Int32? = nil, message: String? = nil       // failed step: exit code or signal, step message
     static func path(_ D: String) -> String { "\(D)/status.json" }
     static func load(_ D: String) -> RunStatus? { (try? Data(contentsOf: URL(fileURLWithPath: path(D)))).flatMap { try? JSONDecoder().decode(RunStatus.self, from: $0) } }
     func save(_ D: String) { try? JSONEncoder().encode(self).write(to: URL(fileURLWithPath: RunStatus.path(D)), options: .atomic) }
 }
 
-/// Zasoby: kernele wbudowane (wtyczka EmbedKernels); modele na razie poza programem: zmienna środowiska, potem bieżący katalog (korzeń projektu), potem drzewo źródeł
-/// tego pliku (okno uruchomione z Findera / dowolnego katalogu).
+/// Resources: embedded kernels (EmbedKernels plugin); models outside the program for now: environment variable, then the current directory (project root), then the source tree
+/// of this file (window launched from Finder / any directory).
 enum Paths {
-    /// Prawdziwy katalog domowy (w piaskownicy homeDirectoryForCurrentUser to kontener aplikacji).
+    /// The real home directory (in the sandbox homeDirectoryForCurrentUser is the app container).
     static let home: URL = {
         if let pw = getpwuid(getuid()), let d = String(validatingCString: pw.pointee.pw_dir) { return URL(fileURLWithPath: d) }
         return FileManager.default.homeDirectoryForCurrentUser
     }()
-    /// Ścieżka zapisana w place.json / video.json, ale folder miejsca się przeniósł (10.11: piaskownica przenosi Application Support
-    /// do kontenera aplikacji): ta sama ścieżka względem folderu miejsca D.
+    /// A path saved in place.json / video.json, but the place folder has moved (2026-11-10: the sandbox moves Application Support
+    /// into the app container): the same path relative to the place folder D.
     static func relocate(_ p: String, D: String) -> String {
         if FileManager.default.fileExists(atPath: p) { return p }
         let key = "/" + (D as NSString).lastPathComponent + "/"
@@ -70,17 +70,17 @@ enum Paths {
         let cwd = FileManager.default.currentDirectoryPath + "/" + rel
         return FileManager.default.fileExists(atPath: cwd) ? cwd : root + "/" + rel
     }
-    /// Modele: LIVESPLAT_MODELS, katalog projektu (wersja deweloperska, jeśli istnieje), inaczej ~/Library/Application Support/Memorooms/Models
-    /// (pobierane przy pierwszym przebiegu, ModelStore.swift).
+    /// Models: LIVESPLAT_MODELS, the project directory (development version, if it exists), otherwise ~/Library/Application Support/Memorooms/Models
+    /// (downloaded on the first run, ModelStore.swift).
     static var models: String {
         let p = find("LIVESPLAT_MODELS", "mac/models")
         if ProcessInfo.processInfo.environment["LIVESPLAT_MODELS"] != nil || FileManager.default.fileExists(atPath: p) { return p }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Memorooms/Models").path
     }
-    /// Źródło kernela (project, raster, util): wbudowane w program; LIVESPLAT_KERNELS=<katalog> - z plików (próby bez przebudowy).
+    /// Kernel source (project, raster, util): embedded in the program; LIVESPLAT_KERNELS=<directory> - from files (experiments without rebuilding).
     static func kernel(_ name: String) throws -> String {
         if let d = ProcessInfo.processInfo.environment["LIVESPLAT_KERNELS"] { return try String(contentsOfFile: "\(d)/\(name).metal", encoding: .utf8) }
-        guard let s = EmbeddedKernels.files[name] else { throw Fail("brak wbudowanego kernela \(name)") }
+        guard let s = EmbeddedKernels.files[name] else { throw Fail("no embedded kernel \(name)") }
         return s
     }
 }

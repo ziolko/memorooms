@@ -1,7 +1,7 @@
-// Dogęszczanie na GPU (zamiast pętli CPU w Train.swift densify): flagi gaussianów (usuwany / gorący / duży), progi, listy klonów i
-// podziałów (skan), nowe wiersze z szumem SplitMix64 liczonym na GPU (ten sam ciąg co CPU: wartość t od stanu s = mix(s + γ·(t+1))),
-// zwarcie tablic (zachowane wiersze -> bufor roboczy -> z powrotem) i dopisanie nowych na końcu. Bufory robocze z puli, bez alokacji
-// po pierwszym razie.
+// Densification on the GPU (instead of the CPU loop in Train.swift densify): gaussian flags (pruned / hot / large), thresholds, lists of clones and
+// splits (scan), new rows with SplitMix64 noise computed on the GPU (the same sequence as on the CPU: value t from state s = mix(s + γ·(t+1))),
+// array compaction (kept rows -> scratch buffer -> back) and appending new ones at the end. Scratch buffers from a pool, no allocations
+// after the first time.
 import Foundation
 import Metal
 
@@ -9,7 +9,7 @@ extension Trainer {
     static let densSrc = """
     #include <metal_stdlib>
     using namespace metal;
-    // fl: bit 0 zostaje (krycie > PRUNE, rozmiar < MAX), bit 1 gorący (średni gradient > THR), bit 2 duży (> 1 % sceny)
+    // fl: bit 0 kept (opacity > PRUNE, size < MAX), bit 1 hot (mean gradient > THR), bit 2 large (> 1 % of the scene)
     kernel void dens_flags(device const float* ga [[buffer(0)]], device const float* gc [[buffer(1)]], device const float* op [[buffer(2)]],
                            device const float* ls [[buffer(3)]], device float* g [[buffer(4)]], device uchar* fl [[buffer(5)]], constant int& n [[buffer(6)]],
                            constant float& thr [[buffer(7)]], constant float& lmax [[buffer(8)]], constant float& lbig [[buffer(9)]], constant float& prune [[buffer(10)]],
@@ -19,7 +19,7 @@ extension Trainer {
         bool keep = 1.0f / (1.0f + exp(-op[i])) > prune && mx < lmax, hot = gi > thr && keep;
         g[i] = gi; fl[i] = uchar((keep ? 1 : 0) | (hot ? 2 : 0) | (mx > lbig ? 4 : 0));
     }
-    // ostateczne flagi (próg największych gradientów, miejsce): zostaje / klon / podział jako 0-1 do skanów
+    // final flags (top-gradient threshold, room): keep / clone / split as 0-1 for the scans
     kernel void dens_final(device const float* g [[buffer(0)]], device const uchar* fl [[buffer(1)]], device uint* kU [[buffer(2)]], device uint* cU [[buffer(3)]],
                            device uint* sU [[buffer(4)]], constant int& n [[buffer(5)]], constant float& g2 [[buffer(6)]], constant int& useG2 [[buffer(7)]],
                            constant int& room [[buffer(8)]], uint i [[thread_position_in_grid]]) {
@@ -31,7 +31,7 @@ extension Trainer {
     kernel void dens_index(device const uint* f [[buffer(0)]], device const uint* off [[buffer(1)]], device uint* idx [[buffer(2)]], constant int& n [[buffer(3)]],
                            uint i [[thread_position_in_grid]]) { if ((int)i < n && f[i]) idx[off[i]] = i; }
     inline ulong smix(ulong z) { z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul; z = (z ^ (z >> 27)) * 0x94D049BB133111EBul; return z ^ (z >> 31); }
-    // q-ta liczba normalna ciągu od stanu s (dwie wartości SplitMix na liczbę, Box-Muller, tylko cos)
+    // q-th normal number of the sequence from state s (two SplitMix values per number, Box-Muller, cos only)
     inline float snormal(ulong s, uint q) {
         ulong v1 = smix(s + 0x9E3779B97F4A7C15ul * ulong(2 * q + 1)), v2 = smix(s + 0x9E3779B97F4A7C15ul * ulong(2 * q + 2));
         float u1 = (float(v1 >> 11) + 1.0f) * 1.1102230246251565e-16f, u2 = float(v2 >> 11) * 1.1102230246251565e-16f;
@@ -39,7 +39,7 @@ extension Trainer {
     }
     inline float half_opac(float o) { float al = clamp(1.0f / (1.0f + exp(-o)), 1e-4f, 0.999f); float an = clamp(1.0f - sqrt(1.0f - al), 1e-4f, 0.999f); return log(an / (1.0f - an)); }
     struct DP { uint nC, nS; ulong sC, sS0, sS1; int KR; };
-    // nowe wiersze: klony (szum ·0.5·oś), potem podziały j = 0, 1 (szum ·oś, rozmiar / 1.6); zapis do buforów dopisków
+    // new rows: clones (noise ·0.5·axis), then splits j = 0, 1 (noise ·axis, size / 1.6); written to the append buffers
     kernel void dens_new(device const float* means [[buffer(0)]], device const float* ls [[buffer(1)]], device const float* q [[buffer(2)]],
                          device const float* op [[buffer(3)]], device const float* dc [[buffer(4)]], device const float* rest [[buffer(5)]],
                          device const uint* cIdx [[buffer(6)]], device const uint* sIdx [[buffer(7)]], constant DP& P [[buffer(8)]],
@@ -74,7 +74,7 @@ extension Trainer {
         let n = model.n, KR = model.restK * 3; var tt = [Double](); var tq = Date(); func lap() { tt.append(Date().timeIntervalSince(tq)); tq = Date() }
         let g = buf("d_g", 4 * n), fl = buf("d_fl", n)
         gpu.run("dens_flags", n, [gacc, gcnt, model.opac, model.ls3, g, fl, Int32(n), Trainer.GRAD_THR, Float(log(Trainer.MAX_SIZE * 2)), Float(log(0.01 * ext)), Trainer.PRUNE_OPAC])
-        // próg: najwyżej DENSIFY_MAX_FRAC naraz (największe gradienty) - wartości gorących na CPU (pamięć współdzielona)
+        // threshold: at most DENSIFY_MAX_FRAC at once (largest gradients) - hot values on the CPU (shared memory)
         let lim = Int(Trainer.DENSIFY_MAX_FRAC * Double(n)), gp = g.ptr(Float.self), fp = fl.ptr(UInt8.self)
         hotVals.removeAll(keepingCapacity: true)
         for i in 0..<n where fp[i] & 2 != 0 { hotVals.append(gp[i]) }
@@ -91,8 +91,8 @@ extension Trainer {
         }
         lap()
         let nK = Int(tk.ptr(UInt32.self)[0]), nC = Int(tc.ptr(UInt32.self)[0]), nS = Int(ts.ptr(UInt32.self)[0]), nAdd = nC + 2 * nS
-        precondition(nK + nAdd <= max(Trainer.MAX_GAUSS, n), "dogęszczanie: ponad MAX_GAUSS")   // room <= 0: bez nowych (nAdd = 0)
-        if nK + nAdd > cap {                                                    // za mało miejsca: pojemność ×1.5 (jednorazowa realokacja)
+        precondition(nK + nAdd <= max(Trainer.MAX_GAUSS, n), "densification: over MAX_GAUSS")   // room <= 0: no new ones (nAdd = 0)
+        if nK + nAdd > cap {                                                    // not enough room: capacity ×1.5 (one-off reallocation)
             let nc = max(nK + nAdd, min(Trainer.MAX_GAUSS, cap * 3 / 2)); model.reserve(nc)
             for (nm, k) in dims() where k > 0 {
                 for d in [mBufs, vBufs].indices {
@@ -102,14 +102,14 @@ extension Trainer {
             }
             let ga = gpu.zeros(4 * nc), gc2 = gpu.zeros(4 * nc); memcpy(ga.contents(), gacc.contents(), 4 * n); memcpy(gc2.contents(), gcnt.contents(), 4 * n)
             gacc = ga; gcnt = gc2; cap = nc
-            print("  pojemność modelu -> \(nc)")
+            print("  model capacity -> \(nc)")
         }
-        // stany generatora: klony (4 wartości na wiersz), podziały j = 0 i 1 (jak kolejne wywołania normals na CPU)
+        // generator states: clones (4 values per row), splits j = 0 and 1 (like successive normals calls on the CPU)
         let G: UInt64 = 0x9E3779B97F4A7C15, sC = srng.s, sS0 = sC &+ G &* UInt64(4 * nC), sS1 = sS0 &+ G &* UInt64(4 * nS)
         srng.s = sS1 &+ G &* UInt64(4 * nS)
         var dp = DP(nC: UInt32(nC), nS: UInt32(nS), sC: sC, sS0: sS0, sS1: sS1, KR: Int32(KR))
         let aM = buf("d_aM", 12 * nAdd), aL = buf("d_aL", 12 * nAdd), aQ = buf("d_aQ", 16 * nAdd), aO = buf("d_aO", 4 * nAdd), aD = buf("d_aD", 12 * nAdd), aR = buf("d_aR", 4 * KR * nAdd)
-        let tmp = buf("d_tmp", 4 * max(KR, 4) * n)                                 // roboczy: zachowane wiersze najdłuższej tablicy
+        let tmp = buf("d_tmp", 4 * max(KR, 4) * n)                                 // scratch: kept rows of the longest array
         let adds: [String: MTLBuffer] = ["means": aM, "ls3": aL, "quats": aQ, "opac": aO, "dc": aD, "rest": aR]
         gpu.batch { cb in
             if nAdd > 0 {
@@ -117,7 +117,7 @@ extension Trainer {
                                            aM, aL, aQ, aO, aD, aR], cmd: cb)
                 if nC > 0 { gpu.run("dens_halve", nC, [model.opac, cIdx, UInt32(nC)], cmd: cb) }
             }
-            // zwarcie: param -> tmp (zachowane), tmp -> param, dopiski na końcu; stany Adama tak samo, nowe wiersze 0
+            // compaction: param -> tmp (kept), tmp -> param, appended at the end; Adam states likewise, new rows 0
             for (nm, k) in dims() where k > 0 {
                 for (bi, b) in [params().first { $0.0 == nm }!.1, mBufs[nm]!, vBufs[nm]!].enumerated() {
                     gpu.run("dens_rows", n, [b, tmp, kU, kO, Int32(k), Int32(n)], cmd: cb)
@@ -133,9 +133,9 @@ extension Trainer {
             let bl = cb.makeBlitCommandEncoder()!
             bl.fill(buffer: gacc, range: 0..<(4 * (nK + nAdd)), value: 0); bl.fill(buffer: gcnt, range: 0..<(4 * (nK + nAdd)), value: 0); bl.endEncoding()
         }
-        lap(); if ProcessInfo.processInfo.environment["LSP_PROF"] == "1" { print("  dogęszczanie: flagi+próg \(Int(tt[0] * 1000)) ms, skany \(Int(tt[1] * 1000)) ms, wiersze \(Int(tt[2] * 1000)) ms; gorących \(hotVals.count)") }
+        lap(); if ProcessInfo.processInfo.environment["LSP_PROF"] == "1" { print("  densification: flags+threshold \(Int(tt[0] * 1000)) ms, scans \(Int(tt[1] * 1000)) ms, rows \(Int(tt[2] * 1000)) ms; hot \(hotVals.count)") }
         model.n = nK + nAdd
-        return (n - nK, nC, nS)                                                     // usunięte (z oryginałami podziałów), klony, podziały
+        return (n - nK, nC, nS)                                                     // pruned (including split originals), clones, splits
     }
 
     struct DP { var nC: UInt32, nS: UInt32; var sC: UInt64, sS0: UInt64, sS1: UInt64; var KR: Int32 }

@@ -17,7 +17,7 @@ constant float C34 = -0.4570457994644658f;
 constant float C35 = 1.445305721320277f;
 constant float C36 = -0.5900435899266435f;
 constant float BLURV = 0.3f;
-// cp: R (9, wierszami), t (3), fx, fy, cx, cy, W, H, położenie kamery (3)
+// cp: R (9, row-major), t (3), fx, fy, cx, cy, W, H, camera position (3)
 
 kernel void cull(constant float* means [[buffer(0)]], constant float* ls [[buffer(1)]], constant float* cp [[buffer(2)]],
                  device char* vis [[buffer(3)]], constant int& n [[buffer(4)]], uint i [[thread_position_in_grid]]) {
@@ -39,7 +39,7 @@ inline void q2r(float w, float x, float y, float z, thread float* R) {
   R[6] = 2 * (x * z - w * y); R[7] = 2 * (y * z + w * x); R[8] = 1 - 2 * (x * x + y * y);
 }
 
-// baza SH (kolejność jak Flat.colors) i jej pochodne po kierunku
+// SH basis (ordering as in Flat.colors) and its derivatives w.r.t. direction
 inline int shb(float x, float y, float z, int deg, thread float* b, thread float* bx, thread float* by, thread float* bz) {
   int nb = 0;
   if (deg >= 1) {
@@ -70,7 +70,7 @@ inline int shb(float x, float y, float z, int deg, thread float* b, thread float
   return nb;
 }
 
-// wspólne obliczenia przodu (wywoływane w obu kernelach)
+// shared forward computations (called from both kernels)
 struct Fw {
   float p[3], Xc[3], zc, J[6], tx, ty, cxv, cyv, qn[4], qlen, Rg[9], l[3], s[3], cov[9], T[6], TC[6], a, b, c, det, Rc[9], wq[3], P[9], Am[3], sgn, d[3], dn;
   int imin;
@@ -133,14 +133,14 @@ kernel void pfwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
   float r = ceil(3 * sqrt(lam));
   float u = cp[12] * f.Xc[0] / f.zc + cp[14], v = cp[13] * f.Xc[1] / f.zc + cp[15];
   m2[2 * i] = u; m2[2 * i + 1] = v; rad[i] = r; zo[i] = f.Xc[2];
-  kd[i] = sqrt(f.Xc[0] * f.Xc[0] + f.Xc[1] * f.Xc[1] + f.Xc[2] * f.Xc[2]);            // klucz sortowania SORT="radial"
+  kd[i] = sqrt(f.Xc[0] * f.Xc[0] + f.Xc[1] * f.Xc[1] + f.Xc[2] * f.Xc[2]);            // sort key SORT="radial"
   vis[i] = (f.Xc[2] > NEAR) && (u + r > 0) && (u - r < cp[16]) && (v + r > 0) && (v - r < cp[17]);
   device float* q = pl + NPL * i;
   q[0] = f.P[0]; q[1] = f.P[1]; q[2] = f.P[2]; q[3] = f.P[4]; q[4] = f.P[5]; q[5] = f.P[8];
   q[6] = f.Am[0]; q[7] = f.Am[1]; q[8] = f.Am[2]; q[9] = f.Xc[2];
   if (NPL == 11) q[10] = exp(f.l[f.imin]);
   for (int k = 0; k < 3; k++) nc[3 * i + k] = f.sgn * f.Rc[3 * k + f.imin];
-  // kara za igły: ½ log(σ_r² / σ_p²), σ_r = zasięg wzdłuż promienia, σ_p² = (tr Σ - σ_r²) / 2 (depth_extent_loss)
+  // needle penalty: ½ log(σ_r² / σ_p²), σ_r = extent along the ray, σ_p² = (tr Σ - σ_r²) / 2 (depth_extent_loss)
   float sr2 = 0, tr = 0;
   for (int k = 0; k < 3; k++) {
     float lc = f.Rg[k] * f.d[0] + f.Rg[3 + k] * f.d[1] + f.Rg[6 + k] * f.d[2], s2 = f.s[k] * f.s[k];
@@ -207,7 +207,7 @@ kernel void pbwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
     gRg[3 * p + k] += 2 * H * s2;
     gl[k] += 2 * s2 * f.Rg[3 * p + k] * H;
   }
-  // płaszczyzna: P = Rc W Rcᵀ, Am = P Xc
+  // plane: P = Rc W Rcᵀ, Am = P Xc
   constant float* gq = gpl + NPL * i;
   float GP[9] = {gq[0], gq[1], gq[2], 0, gq[3], gq[4], 0, 0, gq[5]};
   float gAm[3] = {gq[6], gq[7], gq[8]};
@@ -224,7 +224,7 @@ kernel void pbwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
     gl[k] -= 2 * f.wq[k] * gw; gl[im] += 2 * f.wq[k] * gw;
   }
   if (NPL == 11) gl[im] += gq[10] * exp(f.l[im]);
-  // normalna
+  // normal
   for (int p = 0; p < 3; p++) gRc[3 * p + im] += f.sgn * gnc[3 * i + p];
   // Rc = R Rg
   for (int k = 0; k < 3; k++) for (int j = 0; j < 3; j++) {
@@ -234,7 +234,7 @@ kernel void pbwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
   // Xc = R p + t
   float gp[3];
   for (int j = 0; j < 3; j++) gp[j] = R[j] * gX[0] + R[3 + j] * gX[1] + R[6 + j] * gX[2];
-  // kara za igły
+  // needle penalty
   float gdx[3] = {0, 0, 0};
   float glr = glrx[i];
   if (glr != 0) {
@@ -252,7 +252,7 @@ kernel void pbwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
       for (int p = 0; p < 3; p++) { gRg[3 * p + k] += glc * f.d[p]; gdx[p] += f.Rg[3 * p + k] * glc; }
     }
   }
-  // kwaternion
+  // quaternion
   float w = f.qn[0], x = f.qn[1], y = f.qn[2], z = f.qn[3];
   float G[9]; for (int k = 0; k < 9; k++) G[k] = gRg[k];
   float gqn[4];
@@ -262,7 +262,7 @@ kernel void pbwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
   gqn[3] = 2 * (-2 * z * G[0] - w * G[1] + x * G[2] + w * G[3] - 2 * z * G[4] + y * G[5] + x * G[6] + y * G[7]);
   float dq = gqn[0] * w + gqn[1] * x + gqn[2] * y + gqn[3] * z;
   for (int k = 0; k < 4; k++) dquats[4 * g + k] = (gqn[k] - f.qn[k] * dq) / f.qlen;
-  // kolor SH
+  // SH color
   float b[15], bx[15], by[15], bz[15];
   int nb = shb(f.d[0], f.d[1], f.d[2], deg, b, bx, by, bz);
   float graw[3];

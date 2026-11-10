@@ -1,20 +1,20 @@
-# Modele CoreML dla Memorooms na Maca
+# CoreML models for Memorooms for Mac
 
-Aplikacja używa dwóch sieci w CoreML. Użytkownicy pobierają je przy pierwszym wspomnieniu jako skompilowane `*.mlmodelc`
-(`~/Library/Application Support/Memorooms/Models`, z `https://files.memorooms.app/v1`, lista i sumy w
-`Sources/livesplat/ModelManifest.swift`). Ten poradnik odtwarza je od wag Hugging Face aż do nowej wersji na serwerze.
-Pliki źródłowe modeli (`*.mlpackage`) nie są w repozytorium ani na serwerze - powstają tylko z tych skryptów.
+The app uses two networks in CoreML. Users download them with their first memory as compiled `*.mlmodelc`
+(`~/Library/Application Support/Memorooms/Models`, from `https://files.memorooms.app/v1`, list and checksums in
+`Sources/livesplat/ModelManifest.swift`). This guide recreates them from the Hugging Face weights all the way to a new version on the server.
+The model source files (`*.mlpackage`) are neither in the repository nor on the server - they are produced only by these scripts.
 
-| model | skrypt | wagi HF | krok pipeline'u |
+| model | script | HF weights | pipeline step |
 |---|---|---|---|
-| `Mask2FormerPerson` | `mask2former.py` | `facebook/mask2former-swin-tiny-coco-panoptic` (181 MB) | 2: maski osób |
-| `DA3` | `da3.py` | `depth-anything/DA3-LARGE-1.1` (1,6 GB) | 7: głębia |
+| `Mask2FormerPerson` | `mask2former.py` | `facebook/mask2former-swin-tiny-coco-panoptic` (181 MB) | 2: person masks |
+| `DA3` | `da3.py` | `depth-anything/DA3-LARGE-1.1` (1.6 GB) | 7: depth |
 
-## 1. Środowiska (raz)
+## 1. Environments (once)
 
-Dwa osobne, bo Depth Anything 3 potrzebuje nowszego torcha niż konwersja modeli transformers. Oba na Pythonie 3.12 z Homebrew
-(`brew install python@3.12`; 9.11 sprawdzone: Mask2Former na 3.12 - wagi identyczne jak na 3.9, wynik zgodny z torchem; Python 3.9
-jest w Homebrew wyłączony). Z głównego katalogu repozytorium:
+Two separate ones, because Depth Anything 3 needs a newer torch than the transformers model conversion. Both on Python 3.12 from Homebrew
+(`brew install python@3.12`; checked 2026-11-09: Mask2Former on 3.12 - weights identical to 3.9, output matches torch; Python 3.9
+is disabled in Homebrew). From the repository root:
 
 ```
 python3.12 -m venv .venv-hf  && .venv-hf/bin/pip  install -r mac/convert/requirements-hf.txt
@@ -22,19 +22,19 @@ python3.12 -m venv .venv-da3 && .venv-da3/bin/pip install -r mac/convert/require
 .venv-da3/bin/pip install --no-deps "depth_anything_3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4"
 ```
 
-Depth Anything 3 bez zależności: jego pyproject wymaga `numpy<2` (sprzeczne z resztą) i kilkunastu pakietów zbędnych do konwersji
-(xformers, open3d, ...); to, czego naprawdę potrzebuje import, jest w `requirements-da3.txt`.
+Depth Anything 3 without dependencies: its pyproject requires `numpy<2` (conflicting with everything else) and a dozen or so packages not needed for conversion
+(xformers, open3d, ...); what the import really needs is in `requirements-da3.txt`.
 
-## 2. Wagi (raz, wymaga sieci)
+## 2. Weights (once, requires network)
 
-Pobierane do pamięci podręcznej Hugging Face (domyślnie `~/.cache/huggingface/hub`, inny katalog: `HF_HOME`); krok 3 bierze je stamtąd.
+Downloaded to the Hugging Face cache (by default `~/.cache/huggingface/hub`, another directory: `HF_HOME`); step 3 takes them from there.
 
 ```
 .venv-hf/bin/hf download facebook/mask2former-swin-tiny-coco-panoptic
 .venv-da3/bin/hf download depth-anything/DA3-LARGE-1.1
 ```
 
-## 3. Konwersja do `.mlpackage` (bez sieci, z wag pobranych w kroku 2)
+## 3. Conversion to `.mlpackage` (no network, from the weights downloaded in step 2)
 
 ```
 mkdir -p mac/models
@@ -42,7 +42,7 @@ HF_HUB_OFFLINE=1 .venv-hf/bin/python mac/convert/mask2former.py mac/models/Mask2
 HF_HUB_OFFLINE=1 KMP_DUPLICATE_LIB_OK=TRUE .venv-da3/bin/python mac/convert/da3.py mac/models/DA3.mlpackage
 ```
 
-## 4. Kompilacja do `.mlmodelc`
+## 4. Compilation to `.mlmodelc`
 
 ```
 rm -rf mac/models/Mask2FormerPerson.mlmodelc mac/models/DA3.mlmodelc
@@ -51,52 +51,52 @@ for m in Mask2FormerPerson DA3; do
 done
 ```
 
-Kompilacja jest wymaganym etapem: aplikacja używa tylko gotowych `.mlmodelc` i sama niczego nie kompiluje. Uwaga: istniejący
-`mac/models` ma pierwszeństwo przed pobranymi modelami (`Paths.models`), więc wersja deweloperska od razu używa nowych.
+Compilation is a required stage: the app uses only ready `.mlmodelc` and does not compile anything itself. Note: an existing
+`mac/models` takes precedence over downloaded models (`Paths.models`), so the development build uses the new ones right away.
 
-## 5. Sprawdzenie
+## 5. Verification
 
-Jeden przebieg na krótkim filmie (kroki 2 i 7 używają modeli; reszta jak zwykle):
+One run on a short video (steps 2 and 7 use the models; the rest as usual):
 
 ```
-cd mac && swift build -c release && .build/release/livesplat run <film.mov> /tmp/test-modeli
+cd mac && swift build -c release && .build/release/livesplat run <video.mov> /tmp/model-test
 ```
 
-## 6. Paczki na serwer i manifest
+## 6. Server packages and manifest
 
-Nowe modele = **nowy katalog** na serwerze (`v2`, `v3`, ...): wcześniej rozdane wersje aplikacji dalej pobierają swoje pliki z `v1`.
+New models = **a new directory** on the server (`v2`, `v3`, ...): previously distributed app versions keep downloading their files from `v1`.
 
 ```
 cd mac && ./package_models.sh https://files.memorooms.app/v2
 ```
 
-Wynik: `mac/dist/models/*.mlmodelc.zip.partNN` (części po 100 MB) i nowy `Sources/livesplat/ModelManifest.swift` (adres, rozmiary,
-sumy SHA-256 części i całości).
+Result: `mac/dist/models/*.mlmodelc.zip.partNN` (100 MB parts) and a new `Sources/livesplat/ModelManifest.swift` (URL, sizes,
+SHA-256 checksums of the parts and the whole).
 
-## 7. Wysyłka
+## 7. Upload
 
-W panelu Cloudflare R2 (kubełek za `files.memorooms.app`) wgrać **wszystkie** pliki z `mac/dist/models/` do folderu `v2/`.
-Sprawdzenie, że każda część jest pod adresem i ma właściwy rozmiar:
+In the Cloudflare R2 dashboard (the bucket behind `files.memorooms.app`) upload **all** files from `mac/dist/models/` to the `v2/` folder.
+Check that every part is at its URL and has the right size:
 
 ```
 grep -o 'Part(file: "[^"]*", bytes: [0-9]*' mac/Sources/livesplat/ModelManifest.swift | sed 's/Part(file: "\(.*\)", bytes: \(.*\)/\1 \2/' |
 while read f b; do
   n=$(curl -sSI "https://files.memorooms.app/v2/$f" | awk 'tolower($1)=="content-length:"{print $2}' | tr -d '\r')
-  [[ $n == $b ]] && echo "ok  $f" || echo "ZŁY $f: $n zamiast $b"
+  [[ $n == $b ]] && echo "ok  $f" || echo "BAD $f: $n instead of $b"
 done
 ```
 
-Pełna próba pobierania (jak na nowym Macu, do pustego katalogu):
+Full download test (as on a new Mac, into an empty directory):
 
 ```
-LIVESPLAT_MODELS=/tmp/modele-test mac/.build/release/livesplat models
+LIVESPLAT_MODELS=/tmp/models-test mac/.build/release/livesplat models
 ```
 
-## 8. Aplikacja
+## 8. App
 
 ```
 cd mac && ./make_app.sh
 ```
 
-Użytkownicy, którzy mają już modele `v1`, nie pobiorą nowych (aplikacja sprawdza tylko, czy pliki są); żeby wymusić aktualizację,
-trzeba by zmienić nazwy modeli albo dodać wersję do katalogu modeli - tego jeszcze nie ma.
+Users who already have the `v1` models will not download the new ones (the app only checks whether the files exist); to force an update,
+the model names would have to change or a version would have to be added to the models directory - that does not exist yet.

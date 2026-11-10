@@ -1,6 +1,6 @@
-// Render na żywo do tekstury (podgląd w oknie): ścieżka kroku treningu (Trainer.step) - odrzucanie i wybór widocznych na GPU (cull,
-// vis_u32, scan_excl, compact), projekcja pfwd, kafelki TileSort, rasteryzacja fwd4 - a kolor z kafelków kernelem to_tex wprost do
-// tekstury okna (bez CPU, bez kopii). Bufory robocze z puli (rosną w razie potrzeby, nie są przydzielane co klatkę).
+// Live render to a texture (preview in the window): the training step path (Trainer.step) - culling and selecting visible ones on the GPU (cull,
+// vis_u32, scan_excl, compact), projection pfwd, tiles TileSort, rasterization fwd4 - and the color from the tiles via the to_tex kernel directly into
+// the window texture (no CPU, no copy). Scratch buffers from a pool (grow when needed, not allocated every frame).
 import Foundation
 import Metal
 
@@ -8,7 +8,7 @@ final class LiveRender {
     static let src = """
     #include <metal_stdlib>
     using namespace metal;
-    // kolor z kafelków (16×16, F cech na piksel) do tekstury
+    // color from tiles (16×16, F features per pixel) to the texture
     kernel void to_tex(device const float* out [[buffer(0)]], constant int& tw [[buffer(1)]], constant int& F [[buffer(2)]],
                        texture2d<float, access::write> tex [[texture(0)]], uint2 p [[thread_position_in_grid]]) {
         if (p.x >= tex.get_width() || p.y >= tex.get_height()) return;
@@ -30,8 +30,8 @@ final class LiveRender {
         let b = g.zeros(max(bytes, 4)); pool[name] = b; return b
     }
 
-    /// Widok (R wierszami świat -> kamera, t, K = fx, fy, cx, cy) do tekstury W×H; finish: dokodowanie do bufora poleceń z to_tex (np. present).
-    /// Zwraca liczbę widocznych gaussianów.
+    /// View (R row-major world -> camera, t, K = fx, fy, cx, cy) to a W×H texture; finish: additional encoding into the command buffer with to_tex (e.g. present).
+    /// Returns the number of visible gaussians.
     @discardableResult
     func render(R: [Float], t: [Float], K: [Float], into tex: MTLTexture, finish: (MTLCommandBuffer) -> Void) throws -> Int {
         let W = tex.width, H = tex.height, n = m.n

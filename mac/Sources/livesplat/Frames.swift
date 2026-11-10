@@ -1,9 +1,9 @@
-// Krok 1 (stage3/steps/s01_frames.py): klatki z filmu, co EVERY-ta. Dekodowanie AVFoundation do BGRA w przestrzeni Rec.709 (film HDR
-// mapowany do SDR przy dekodowaniu), obrót jak wyświetlany obraz, pionowy dodatkowo w lewo (góra obrazu = lewa strona klatki),
-// szerokość 1920, czarne pasy dopełniające do 4:3 (1920×1440); valid.png = obszar obrazu (255). Ostrość klatki = wariancja
-// laplasjanu szarości (640 px, bez pasów) - do wyboru klatek kluczowych w kroku 2.
-// Zamiast filmu może być katalog zdjęć (runPhotos): każde zdjęcie to klatka, kolejność według nazw.
-// Zapis <D>/video/f_<n>.jpg, <D>/valid.png, <D>/video.json (klatki: plik, czas, ostrość; up_cam = kierunek „w górę” obrazu w układzie kamery).
+// Step 1 (stage3/steps/s01_frames.py): frames from the video, every EVERY-th. AVFoundation decoding to BGRA in Rec.709 space (HDR video
+// mapped to SDR during decoding), rotated like the displayed image, portrait additionally rotated left (image top = left side of the frame),
+// width 1920, black padding bands to 4:3 (1920×1440); valid.png = image area (255). Frame sharpness = variance of the
+// grayscale Laplacian (640 px, without bands) - for keyframe selection in step 2.
+// Instead of a video there can be a photo directory (runPhotos): each photo is a frame, ordered by name.
+// Writes <D>/video/f_<n>.jpg, <D>/valid.png, <D>/video.json (frames: file, time, sharpness; up_cam = image “up” direction in the camera frame).
 import Accelerate
 import AVFoundation
 import CoreVideo
@@ -11,15 +11,15 @@ import Foundation
 import ImageIO
 
 enum Frames {
-    static let W = 1920, H = 1440                                               // największy rozmiar klatek (film co najmniej 1920 szeroki)
-    static let RATE = 15.0                                                      // docelowo klatek/s (30 kl./s: co druga)
-    /// Co która klatka filmu: ~RATE klatek/s niezależnie od kl./s filmu (30 -> 2, 60 -> 4, 10 -> 1).
+    static let W = 1920, H = 1440                                               // largest frame size (video at least 1920 wide)
+    static let RATE = 15.0                                                      // target frames/s (30 fps: every second one)
+    /// Which video frames to take (every n-th): ~RATE frames/s regardless of the video fps (30 -> 2, 60 -> 4, 10 -> 1).
     static func every(_ fps: Double) -> Int { max(1, Int((fps / RATE).rounded())) }
-    /// Szerokość klatek: wielokrotność 640 (tekstury sesji 640×480 = całkowite zmniejszenie), najwyżej W; film może być powiększony
-    /// o najwyżej UPSCALE (7.11: film 1918 px, bo AVFoundation mnoży szerokość przez proporcję piksela, schodził do 1280 zamiast 1920).
+    /// Frame width: a multiple of 640 (session textures 640×480 = integer downscale), at most W; the video may be upscaled
+    /// by at most UPSCALE (2026-11-07: a 1918 px video, because AVFoundation multiplies width by the pixel aspect ratio, dropped to 1280 instead of 1920).
     static let UPSCALE = 0.05
     static func width(_ srcW: Int) -> Int { 640 * max(1, min(W / 640, Int((Double(srcW) / 640 * (1 + UPSCALE)).rounded(.down)))) }
-    static let HFOV = 95.0                                                      // startowy poziomy kąt widzenia (iPhone 0.5×); ogniskową wyznacza COLMAP
+    static let HFOV = 95.0                                                      // initial horizontal field of view (iPhone 0.5×); COLMAP determines the focal length
 
     struct FrameRec: Codable { let file: String; let time: Double; let sharp: Double }
     struct Video: Codable {
@@ -27,12 +27,12 @@ enum Frames {
         let f: Double; let cx: Double; let cy: Double; let frames: [FrameRec]
     }
 
-    /// Wycinek i „góra” klatek od razu przy starcie kroku (<D>/view.json): podgląd w oknie pokazuje klatki prosto, zanim powstanie video.json.
+    /// Frame crop and “up” right at step start (<D>/view.json): the window preview shows frames upright before video.json exists.
     static func writeView(_ D: String, rows: [Int], up: [Double]) throws {
         try JSONSerialization.data(withJSONObject: ["valid_rows": rows, "up_cam": up]).write(to: URL(fileURLWithPath: "\(D)/view.json"))
     }
 
-    /// Obrót klatki o wielokrotność 90° zgodnie z ruchem wskazówek (BGR).
+    /// Rotate a frame clockwise by a multiple of 90° (BGR).
     static func rotate(_ im: Image8, cw: Int) -> Image8 {
         let r = ((cw % 360) + 360) % 360
         if r == 0 { return im }
@@ -47,7 +47,7 @@ enum Frames {
         return o
     }
 
-    /// Zmiana rozmiaru wysokiej jakości (vImage, Lanczos).
+    /// High-quality resize (vImage, Lanczos).
     static func resize(_ im: Image8, _ w: Int, _ h: Int) -> Image8 {
         if im.w == w && im.h == h { return im }
         var argb = [UInt8](repeating: 255, count: im.w * im.h * 4)
@@ -72,17 +72,17 @@ enum Frames {
         try fm.createDirectory(atPath: "\(D)/video", withIntermediateDirectories: true)
         for f in try fm.contentsOfDirectory(atPath: "\(D)/video") { try fm.removeItem(atPath: "\(D)/video/\(f)") }
         let asset = AVURLAsset(url: URL(fileURLWithPath: src))
-        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Fail("brak ścieżki wideo w \(src)") }
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Fail("no video track in \(src)") }
         let (tf, size, fpsF) = try await track.load(.preferredTransform, .naturalSize, .nominalFrameRate)
         let fps = Double(fpsF), total = max(1, Int(try await asset.load(.duration).seconds * fps))
-        // obrót wyświetlania z macierzy (wielokrotność 90°), potem pionowy obraz w lewo
+        // display rotation from the matrix (multiple of 90°), then portrait image rotated left
         let disp = Int((atan2(Double(tf.b), Double(tf.a)) * 180 / .pi).rounded())
         let dw = abs(disp) % 180 == 90 ? Int(size.height) : Int(size.width), dh = abs(disp) % 180 == 90 ? Int(size.width) : Int(size.height)
         let portrait = dh > dw
         let rot = disp - (portrait ? 90 : 0)
         let upCam: [Double] = portrait ? [-1, 0, 0] : [0, -1, 0]
         let (lw, lh) = portrait ? (dh, dw) : (dw, dh)
-        let W = Frames.width(lw), H = W * 3 / 4, EVERY = Frames.every(fps)          // (zasłaniają stałe: rozmiar i krok z tego filmu)
+        let W = Frames.width(lw), H = W * 3 / 4, EVERY = Frames.every(fps)          // (shadow the constants: size and step from this video)
         let hs = Int((Double(lh) * Double(W) / Double(lw) / 2).rounded()) * 2, top = (H - hs) / 2
         let reader = try AVAssetReader(asset: asset)
         let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
@@ -92,7 +92,7 @@ enum Frames {
                                         AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2]])
         out.alwaysCopiesSampleData = false
         reader.add(out)
-        guard reader.startReading() else { throw Fail("dekodowanie nieudane: \(String(describing: reader.error))") }
+        guard reader.startReading() else { throw Fail("decoding failed: \(String(describing: reader.error))") }
         var valid = Image8(w: W, h: H, c: 1)
         for y in top..<(top + hs) { for x in 0..<W { valid.px[y * W + x] = 255 } }
         try valid.write("\(D)/valid.png")
@@ -110,7 +110,7 @@ enum Frames {
             for y in 0..<bh { for x in 0..<bw { for ch in 0..<3 { raw.px[(y * bw + x) * 3 + ch] = base[y * rb + 4 * x + ch] } } }
             CVPixelBufferUnlockBaseAddress(pb, .readOnly)
             let pts = CMSampleBufferGetPresentationTimeStamp(sb).seconds; if t0 == nil { t0 = pts }
-            let time = pts - t0!                                                // czas z znacznika klatki (nie z zaokrąglonej liczby klatek na sekundę)
+            let time = pts - t0!                                                // time from the frame timestamp (not from the rounded frames-per-second)
             let idx = k; k += 1
             lock.lock(); recs.append(nil); lock.unlock()
             sem.wait(); group.enter()
@@ -126,18 +126,18 @@ enum Frames {
             }
         }
         group.wait()
-        if reader.status == .failed { throw Fail("dekodowanie przerwane: \(String(describing: reader.error))") }
+        if reader.status == .failed { throw Fail("decoding interrupted: \(String(describing: reader.error))") }
         let fx = Double(W) / 2 / tan(HFOV * .pi / 180 / 2)
         let v = Video(source: (src as NSString).standardizingPath.hasPrefix("/") ? src : fm.currentDirectoryPath + "/" + src, fps: fps, width: W, height: H,
                       valid_rows: [top, top + hs], up_cam: upCam, f: fx, cx: Double(W) / 2, cy: Double(H) / 2, frames: recs.map { $0! })
         try JSONEncoder().encode(v).write(to: URL(fileURLWithPath: "\(D)/video.json"))
-        print("GOTOWE: \(k) klatek \(W)×\(H) (obraz \(W)×\(hs), pasy \(top) px; film \(lw)×\(lh)\(W > lw ? ", powiększony" : "")), \(String(format: "%.2f", fps)) kl./s -> \(D)")
+        print("DONE: \(k) frames \(W)×\(H) (image \(W)×\(hs), bands \(top) px; video \(lw)×\(lh)\(W > lw ? ", upscaled" : "")), \(String(format: "%.2f", fps)) fps -> \(D)")
     }
 
-    // MARK: katalog zdjęć (8.11: np. rozpakowane Zip-NeRF zamiast filmu)
+    // MARK: photo directory (2026-11-08: e.g. unpacked Zip-NeRF instead of a video)
 
     static let PHOTO_EXT: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff"]
-    /// Zdjęcia katalogu w kolejności nazw (jak w Finderze: 2 przed 10); kolejność = kolejność ujęć (dopasowanie sąsiadów w kroku 3).
+    /// Directory photos in name order (like Finder: 2 before 10); order = shot order (neighbor matching in step 3).
     static func photos(_ dir: String) -> [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
             .filter { !$0.hasPrefix(".") && PHOTO_EXT.contains(($0 as NSString).pathExtension.lowercased()) }
@@ -145,13 +145,13 @@ enum Frames {
             .map { "\(dir)/\($0)" }
     }
 
-    /// Zdjęcie jako BGR, obrócone wg EXIF, dłuższy bok najwyżej maxSide (dekodowanie ImageIO od razu w mniejszym rozmiarze).
+    /// Photo as BGR, rotated per EXIF, longer side at most maxSide (ImageIO decodes directly at the smaller size).
     static func loadPhoto(_ path: String, maxSide: Int) throws -> Image8 {
         guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
               let im = CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                                                     kCGImageSourceCreateThumbnailWithTransform: true,
                                                                     kCGImageSourceThumbnailMaxPixelSize: maxSide] as CFDictionary)
-        else { throw Fail("nie da się odczytać \(path)") }
+        else { throw Fail("cannot read \(path)") }
         let w = im.width, h = im.height
         var rgba = [UInt8](repeating: 0, count: w * h * 4)
         let ctx = CGContext(data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 4 * w, space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -162,15 +162,15 @@ enum Frames {
         return o
     }
 
-    /// Krok 1 dla katalogu zdjęć: każde zdjęcie = klatka (jak film), te same pasy/obrót/szerokość co dla filmu według pierwszego zdjęcia;
-    /// czas i-tego zdjęcia = i / Masks.KEY_RATE, więc krok 2 bierze wszystkie zdjęcia (bez wyboru najostrzejszej z okna).
+    /// Step 1 for a photo directory: each photo = a frame (like a video), the same bands/rotation/width as for a video, based on the first photo;
+    /// time of the i-th photo = i / Masks.KEY_RATE, so step 2 takes all photos (no picking of the sharpest in a window).
     static func runPhotos(dir: String, D: String) throws {
         let fm = FileManager.default
         try fm.createDirectory(atPath: "\(D)/video", withIntermediateDirectories: true)
         for f in try fm.contentsOfDirectory(atPath: "\(D)/video") { try fm.removeItem(atPath: "\(D)/video/\(f)") }
         let files = photos(dir)
-        guard files.count >= 10 else { throw Fail("za mało zdjęć w \(dir): \(files.count)") }
-        let first = try loadPhoto(files[0], maxSide: 100_000)                 // rozmiar i orientacja zdjęć z pierwszego
+        guard files.count >= 10 else { throw Fail("too few photos in \(dir): \(files.count)") }
+        let first = try loadPhoto(files[0], maxSide: 100_000)                 // photo size and orientation from the first one
         let portrait = first.h > first.w
         let (lw, lh) = portrait ? (first.h, first.w) : (first.w, first.h)
         let W = Frames.width(lw), H = W * 3 / 4
@@ -185,9 +185,9 @@ enum Frames {
         DispatchQueue.concurrentPerform(iterations: files.count) { i in
             do {
                 var im = try loadPhoto(files[i], maxSide: 2 * W)
-                if (im.h > im.w) != portrait { throw Fail("inna orientacja niż pierwsze zdjęcie") }
+                if (im.h > im.w) != portrait { throw Fail("orientation differs from the first photo") }
                 if portrait { im = rotate(im, cw: -90) }
-                if abs(Double(im.h) / Double(im.w) - Double(lh) / Double(lw)) > 0.01 { throw Fail("inne proporcje niż pierwsze zdjęcie") }
+                if abs(Double(im.h) / Double(im.w) - Double(lh) / Double(lw)) > 0.01 { throw Fail("aspect ratio differs from the first photo") }
                 let img = resize(im, W, hs)
                 var full = Image8(w: W, h: H, c: 3)
                 full.px.replaceSubrange((top * W * 3)..<((top + hs) * W * 3), with: img.px)
@@ -200,11 +200,11 @@ enum Frames {
             }
             if i % 20 == 0 { Progress.report(Double(i) / Double(files.count)) }
         }
-        if !bad.isEmpty { throw Fail("\(bad.count) zdjęć nie pasuje albo nie da się odczytać, np. \(bad.sorted()[0])") }
+        if !bad.isEmpty { throw Fail("\(bad.count) photos don't match or cannot be read, e.g. \(bad.sorted()[0])") }
         let fx = Double(W) / 2 / tan(HFOV * .pi / 180 / 2)
         let v = Video(source: dir, fps: rate, width: W, height: H, valid_rows: [top, top + hs], up_cam: upCam, f: fx,
                       cx: Double(W) / 2, cy: Double(H) / 2, frames: recs.map { $0! })
         try JSONEncoder().encode(v).write(to: URL(fileURLWithPath: "\(D)/video.json"))
-        print("GOTOWE: \(files.count) zdjęć -> klatki \(W)×\(H) (obraz \(W)×\(hs), pasy \(top) px; zdjęcia \(lw)×\(lh)\(W > lw ? ", powiększone" : "")) -> \(D)")
+        print("DONE: \(files.count) photos -> frames \(W)×\(H) (image \(W)×\(hs), bands \(top) px; photos \(lw)×\(lh)\(W > lw ? ", upscaled" : "")) -> \(D)")
     }
 }

@@ -1,7 +1,7 @@
 """
-Depth Anything 3 LARGE 1.1 (lokalna pamięć HF, bez sieci) -> CoreML do kroku 7 Swift. Sieć dla grupy 5 widoków 378×504 ze znanymi
-pozami (z pozami model nie wybiera widoku odniesienia - graf statyczny). Wejście jak w api.inference po _preprocess_inputs,
-_prepare_model_inputs i _normalize_extrinsics; wyjście: głębia (1, 5, 378, 504) i przewidziane pozy (1, 5, 3, 4) - do skali Umeyamy.
+Depth Anything 3 LARGE 1.1 (local HF cache, no network) -> CoreML for Swift step 7. Network for a group of 5 views 378×504 with known
+poses (with poses the model does not pick a reference view - static graph). Input as in api.inference after _preprocess_inputs,
+_prepare_model_inputs and _normalize_extrinsics; output: depth (1, 5, 378, 504) and predicted poses (1, 5, 3, 4) - for the Umeyama scale.
     HF_HUB_OFFLINE=1 KMP_DUPLICATE_LIB_OK=TRUE .venv-da3/bin/python mac/convert/da3.py mac/models/DA3.mlpackage
 """
 import sys
@@ -20,7 +20,7 @@ S, H, W = 5, 378, 504
 _cast0 = OPS._cast
 
 
-def _cast(context, node, dtype, name):                                          # int() z tablicy 1-elementowej (rozmiary liczone przez einops)
+def _cast(context, node, dtype, name):                                          # int() from a 1-element array (sizes computed by einops)
     x = context[node.inputs[0]]
     v = getattr(x, "val", None)
     if v is not None and np.ndim(v) > 0 and np.size(v) == 1:
@@ -31,7 +31,7 @@ def _cast(context, node, dtype, name):                                          
 OPS._cast = _cast
 
 
-def meshgrid(*ts, indexing="ij"):                                               # coremltools: meshgrid tylko z wektorów 1-D
+def meshgrid(*ts, indexing="ij"):                                               # coremltools: meshgrid only from 1-D vectors
     ts = ts[0] if len(ts) == 1 and isinstance(ts[0], (list, tuple)) else ts
     ts = [t.reshape(-1) for t in ts]; n = [t.numel() for t in ts]
     if indexing == "xy" and len(ts) >= 2: n[0], n[1] = n[1], n[0]
@@ -44,11 +44,11 @@ def meshgrid(*ts, indexing="ij"):                                               
 
 
 torch.meshgrid = meshgrid
-torch.cartesian_prod = lambda a, b: torch.stack([a.reshape(-1, 1).expand(-1, b.numel()), b.reshape(1, -1).expand(a.numel(), -1)], -1).reshape(-1, 2)   # pozycje RoPE
+torch.cartesian_prod = lambda a, b: torch.stack([a.reshape(-1, 1).expand(-1, b.numel()), b.reshape(1, -1).expand(a.numel(), -1)], -1).reshape(-1, 2)   # RoPE positions
 
 
 @register_torch_op
-def mt(context, node):                                                          # Tensor.mT: zamiana dwóch ostatnich osi
+def mt(context, node):                                                          # Tensor.mT: swap the last two axes
     x = _get_inputs(context, node, expected=1)[0]; p = list(range(x.rank)); p[-1], p[-2] = p[-2], p[-1]
     context.add(mb.transpose(x=x, perm=p, name=node.name))
 
@@ -66,7 +66,7 @@ class Net(torch.nn.Module):
 net = Net().eval()
 x = torch.randn(1, S, 3, H, W); ext = torch.eye(4)[None, None].repeat(1, S, 1, 1); ext[0, :, 0, 3] = torch.linspace(0, 0.4, S)
 intr = torch.tensor([[230.0, 0, 252], [0, 230, 189], [0, 0, 1]])[None, None].repeat(1, S, 1, 1)
-for mod in net.modules():                                                       # stały rozmiar: interpolacja dwusześcienna pozycji policzona raz
+for mod in net.modules():                                                       # fixed size: bicubic position interpolation computed once
     if hasattr(mod, "interpolate_pos_encoding") and hasattr(mod, "pos_embed"):
         def fixed(xx, w, h, _f=mod.interpolate_pos_encoding, _c={}):
             k = (int(xx.shape[1]), int(w), int(h))
@@ -75,7 +75,7 @@ for mod in net.modules():                                                       
             return _c[k]
         mod.interpolate_pos_encoding = fixed
 with torch.no_grad():
-    ref = [t.numpy() for t in net(x, ext, intr)]                               # także: stała policzona przed śledzeniem
+    ref = [t.numpy() for t in net(x, ext, intr)]                               # also: the constant is computed before tracing
     tr = torch.jit.trace(net, (x, ext, intr), check_trace=False)
 ml = ct.convert(tr, inputs=[ct.TensorType(name="images", shape=x.shape), ct.TensorType(name="extrinsics", shape=ext.shape),
                             ct.TensorType(name="intrinsics", shape=intr.shape)],
@@ -83,5 +83,5 @@ ml = ct.convert(tr, inputs=[ct.TensorType(name="images", shape=x.shape), ct.Tens
                 compute_precision=ct.precision.FLOAT16, minimum_deployment_target=ct.target.macOS15)
 ml.save(sys.argv[1])
 o = ml.predict({"images": x.numpy(), "extrinsics": ext.numpy(), "intrinsics": intr.numpy()})
-print("zgodność z torch: głębia maks |Δ| względnie", float(np.abs(o["depth"] - ref[0]).max() / np.abs(ref[0]).max()),
-      "średnio", float(np.abs(o["depth"] - ref[0]).mean() / np.abs(ref[0]).mean()))
+print("match with torch: depth max |Δ| relative", float(np.abs(o["depth"] - ref[0]).max() / np.abs(ref[0]).max()),
+      "mean", float(np.abs(o["depth"] - ref[0]).mean() / np.abs(ref[0]).mean()))

@@ -1,14 +1,14 @@
-// Krok 5 (stage3/steps/s05_session.py): sesja treningowa z modelu COLMAP.
-// - świat: oś y w górę, metry, początek = pierwsze zdjęcie. Pion: nagranie z iPhone'a - grawitacja IMU (motion.json) przeniesiona do świata
-//   pozami kamer, średnia po zdjęciach (imuUp; 9.11: pion zgadywany niżej mylił się o 7-55° przy zbliżeniach z kamerą pochyloną w dół);
-//   bez IMU - średni kierunek „w górę” obrazu (up_cam) po zdjęciach, doprecyzowany normalną największej płaszczyzny punktów odchylonej od
-//   niego o < PLANE_DEG (podłoga albo sufit; RANSAC); skala z kroku 4;
-// - klatka sesji img_<n> = zdjęcie COLMAP (kolejność czasu), c2w w osiach OpenCV;
-// - tex/ 640×480 (głębia, init), frames/ = dowiązania do klatek 1920×1440 (trening), masks/ 640×480 (255 = piksel używany),
-//   points.json: punkty COLMAP zdjęcia w pikselach tex z głębią w metrach (bliżej 10 cm = błędny punkt);
-// - K w pikselach tex z konwencją środka piksela (cx - 1) · 640 / 1920 (jak sesje stage2).
-// Zapis <D>/session/{index.json, tex/, frames/, masks/, points.json, world.json (COLMAP -> świat sesji, do kroku 6)}.
-// RANSAC płaszczyzny z generatorem SplitMix64 jak w Pythonie (ten sam ciąg prób, punkty w kolejności identyfikatorów).
+// Step 5 (stage3/steps/s05_session.py): training session from the COLMAP model.
+// - world: y axis up, meters, origin = first image. Vertical: iPhone recording - IMU gravity (motion.json) carried into the world
+//   via camera poses, averaged over images (imuUp; 2026-11-09: the vertical guessed below was off by 7-55° in close-ups with the camera tilted down);
+//   without IMU - mean image “up” direction (up_cam) over images, refined by the normal of the largest plane of points deviating from
+//   it by < PLANE_DEG (floor or ceiling; RANSAC); scale from step 4;
+// - session frame img_<n> = COLMAP image (time order), c2w in OpenCV axes;
+// - tex/ 640×480 (depth, init), frames/ = links to 1920×1440 frames (training), masks/ 640×480 (255 = pixel used),
+//   points.json: the image's COLMAP points in tex pixels with depth in meters (closer than 10 cm = bad point);
+// - K in tex pixels with the pixel-center convention (cx - 1) · 640 / 1920 (like stage2 sessions).
+// Writes <D>/session/{index.json, tex/, frames/, masks/, points.json, world.json (COLMAP -> session world, for step 6)}.
+// Plane RANSAC with the SplitMix64 generator like in Python (same sample sequence, points in identifier order).
 import Foundation
 
 enum Session {
@@ -19,7 +19,7 @@ enum Session {
     struct World: Codable { let A: [[Double]]; let s: Double; let C0: [Double] }
 
 
-    /// Normalna największej płaszczyzny odchylonej od up o < PLANE_DEG (RANSAC 3000 prób, potem dopasowanie do wszystkich jej punktów).
+    /// Normal of the largest plane deviating from up by < PLANE_DEG (RANSAC with 3000 samples, then a fit to all its points).
     static func planeUp(_ X: [V3], _ up: V3, _ tol: Double) -> (V3?, Int) {
         var rng = SplitMix(0); var best = 0; var bn: V3? = nil; var ba: V3 = [0, 0, 0]
         let cosLim = cos(PLANE_DEG * .pi / 180)
@@ -42,10 +42,10 @@ enum Session {
         return (dot(n, up) > 0 ? n : scale(n, -1), inl.count)
     }
 
-    /// Pion z grawitacji IMU nagrania z iPhone'a: dla zdjęcia (czas w filmie t, obrót świat -> kamera R) grawitacja telefonu z motion.json
-    /// w chwili t0 + t (t0 = pierwsza klatka nagrania), obrócona telefon -> kamera (M) i kamera -> świat; pion = minus średnia.
-    /// M: obrót osi telefonu o ±90°/180° (24 możliwe) - ten, przy którym pion najmniej różni się między zdjęciami (aplikacja: pionowo, kamera
-    /// tylna). Wynik tylko przy medianie rozrzutu < IMU_MAX_SPREAD; zwraca (pion, rozrzut [°]).
+    /// Vertical from the IMU gravity of an iPhone recording: for an image (time in video t, rotation world -> camera R) the phone gravity from motion.json
+    /// at time t0 + t (t0 = first frame of the recording), rotated phone -> camera (M) and camera -> world; vertical = minus the mean.
+    /// M: rotation of the phone axes by ±90°/180° (24 possible) - the one for which the vertical varies least between images (app: portrait, back
+    /// camera). Result only when the median spread < IMU_MAX_SPREAD; returns (vertical, spread [°]).
     static let IMU_MAX_SPREAD = 3.0
     static func imuUp(D: String, times: [Double], Rs: [M3]) -> (V3, Double)? {
         guard let cap = Scale.capture(D), let t0 = cap.frames.first?.t,
@@ -63,7 +63,7 @@ enum Session {
         for p in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
             for sx in [1.0, -1.0] { for sy in [1.0, -1.0] { for sz in [1.0, -1.0] {
                 var M: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; M[0][p[0]] = sx; M[1][p[1]] = sy; M[2][p[2]] = sz
-                guard abs(Geom.det(M.flatMap { $0 }) - 1) < 1e-9 else { continue }                    // tylko obroty (bez odbić)
+                guard abs(Geom.det(M.flatMap { $0 }) - 1) < 1e-9 else { continue }                    // rotations only (no reflections)
                 let ups = zip(Rs, gs).map { R, g -> V3 in let u = scale(mv(tr(R), mv(M, g)), -1); return scale(u, 1 / max(norm(u), 1e-12)) }
                 var m: V3 = [0, 0, 0]; for u in ups { m = add(m, u) }; m = scale(m, 1 / max(norm(m), 1e-12))
                 let spread = median(ups.map { acos(max(-1, min(1, dot($0, m)))) * 180 / .pi })
@@ -81,9 +81,9 @@ enum Session {
         let m = try Colmap.load("\(D)/colmap/model")
         var idxOf = [String: Int](); for (k, f) in fr.enumerated() { idxOf[f.file] = k }
         let ims = m.images.values.map { (idxOf[$0.name]!, $0) }.sorted { $0.0 < $1.0 }
-        let Rs = ims.map { Colmap.Model.rot($0.1.q) }                           // świat -> kamera
+        let Rs = ims.map { Colmap.Model.rot($0.1.q) }                           // world -> camera
         let Cs = zip(Rs, ims).map { (R, im) in scale(mv(tr(R), im.1.t), -1) }
-        // pion
+        // vertical
         var up0: V3 = [0, 0, 0]; for R in Rs { up0 = add(up0, mv(tr(R), video.up_cam)) }
         up0 = scale(up0, 1 / Double(Rs.count)); let spread = norm(up0); up0 = scale(up0, 1 / spread)
         let X = m.points.keys.sorted().map { let p = m.points[$0]!; return [p.0, p.1, p.2] }
@@ -92,17 +92,17 @@ enum Session {
         let imu = imuUp(D: D, times: ims.map { fr[$0.0].time }, Rs: Rs)
         let up = imu?.0 ?? n ?? up0
         if let (u, sp) = imu {
-            print(String(format: "pion z grawitacji IMU (rozrzut między zdjęciami %.2f°); zgadywany byłby odchylony o %.1f°", sp, acos(max(-1, min(1, dot(u, n ?? up0)))) * 180 / .pi))
+            print(String(format: "vertical from IMU gravity (spread between images %.2f°); the guessed one would be off by %.1f°", sp, acos(max(-1, min(1, dot(u, n ?? up0)))) * 180 / .pi))
         }
-        let A = alignRot(from: up, to: [0, 1, 0])                               // świat COLMAP -> świat y w górę
+        let A = alignRot(from: up, to: [0, 1, 0])                               // COLMAP world -> y-up world
         let s = (try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/colmap/metric_scale.json"))) as! [String: Any])["scale"] as! Double
         let C0 = Cs[0]
-        print(String(format: "pion z ułożenia telefonu (zgodność %.2f); płaszczyzna pozioma: %d punktów, poprawka %.1f°; skala %.4f m/jedn. COLMAP",
+        print(String(format: "vertical from phone orientation (agreement %.2f); horizontal plane: %d points, correction %.1f°; scale %.4f m/COLMAP unit",
                      spread, ninl, acos(max(-1, min(1, dot(up, up0)))) * 180 / .pi, s))
         for d in ["tex", "frames", "masks"] { try fm.createDirectory(atPath: "\(O)/\(d)", withIntermediateDirectories: true) }
-        let cam = m.cameras.values.first!, cp = cam.params                       // model bez zniekształceń (dawne sesje): prostowanie tożsamościowe
+        let cam = m.cameras.values.first!, cp = cam.params                       // model without distortion (old sessions): identity undistortion
         let dist = cam.dist ?? [cp[0], cp[0], cp[1], cp[2], 0, 0, 0, 0]
-        let donePath = "\(D)/video/.undistorted"                                // klatki już wyprostowane (po nazwie pliku)
+        let donePath = "\(D)/video/.undistorted"                                // frames already undistorted (by file name)
         if !fm.fileExists(atPath: donePath) { fm.createFile(atPath: donePath, contents: nil) }
         var done = Set((try? String(contentsOfFile: donePath, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? [])
         let doneLog = try FileHandle(forWritingTo: URL(fileURLWithPath: donePath)); defer { try? doneLog.close() }
@@ -114,7 +114,7 @@ enum Session {
             out.append(Img(name: "\(name).jpg", src: f.file, c2w: [Rw[0][0], Rw[0][1], Rw[0][2], Cw[0], Rw[1][0], Rw[1][1], Rw[1][2], Cw[1],
                                                                  Rw[2][0], Rw[2][1], Rw[2][2], Cw[2], 0, 0, 0, 1], t: f.time))
             let link = "\(O)/frames/\(name).jpg"
-            // samokalibracja: klatka wyprostowana w miejscu (video/; lista wyprostowanych - wznowienie nie prostuje drugi raz), maska też (poza obrazem 0)
+            // self-calibration: frame undistorted in place (video/; list of undistorted ones - a resume doesn't undistort twice), mask too (outside the image 0)
             let vp = "\(D)/video/\(f.file)"
             var ud = try Image8.read(vp)
             if !done.contains(f.file) {
@@ -145,6 +145,6 @@ enum Session {
         try JSONSerialization.data(withJSONObject: pts).write(to: URL(fileURLWithPath: "\(O)/points.json"))
         var path = 0.0
         for i in 1..<out.count { let a = out[i - 1].c2w, b = out[i].c2w; path += norm([b[3] - a[3], b[7] - a[7], b[11] - a[11]]) }
-        print(String(format: "GOTOWE: sesja %@: %d klatek, trasa %.1f m, punkty na zdjęcie mediana %.0f", O, out.count, path, median(pts.values.map { Double($0.count) })))
+        print(String(format: "DONE: session %@: %d frames, path %.1f m, median points per image %.0f", O, out.count, path, median(pts.values.map { Double($0.count) })))
     }
 }

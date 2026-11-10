@@ -1,17 +1,17 @@
-// Podgląd splata w oknie: render ścieżką treningu (LiveRender) wprost do tekstury MTKView, gdy zmieni się kamera (co najwyżej 60 razy/s).
-// Start z pozy pierwszej klatki nagrania (metadane w nagłówku PLY, Library.swift; dawne miejsca: session/index.json); świat y w górę, kamera
-// jak OpenCV (x w prawo, y w dół, z do przodu). Splaty z innych programów (bez metadanych) nie są otwierane (AppModel.open).
-// Sterowanie: przeciąganie - rozglądanie, W S / kółko - przód i tył poziomo (kierunek patrzenia bez pochylenia), A D - w bok, Q E - w dół
-// i w górę w świecie (zawsze pionowo; płynnie, dopóki wciśnięte; Shift szybciej), spacja - chodzenie /
-// lot (9.11: zamiast skoku; G nic nie robi). Prędkość z suwaka w pasku, zapisywana w <miejsce>/viewer.json. Chodzenie (domyślne, Walk.swift): ruch poziomo, kamera na
-// wysokości oczu nad podłożem, po stopniach do 0,25 m, blokuje tylko przeszkoda na wysokości oczu (po 0,6 s dymek, że przez nią
-// przechodzi się lotem - spacja; kto w niej stoi, np. po locie przez ścianę, wychodzi bez kolizji); lot: jak dotąd, bez kolizji.
+// Splat preview in the window: rendered with the training path (LiveRender) directly into the MTKView texture when the camera changes (at most 60 times/s).
+// Starts from the pose of the recording's first frame (metadata in the PLY header, Library.swift; old places: session/index.json); world y up, camera
+// as in OpenCV (x right, y down, z forward). Splats from other programs (without metadata) are not opened (AppModel.open).
+// Controls: drag - look around, W S / scroll wheel - forward and back horizontally (view direction without pitch), A D - sideways, Q E - down
+// and up in the world (always vertical; smooth while held; Shift is faster), Space - walk /
+// fly (2026-11-09: instead of jump; G does nothing). Speed from the slider in the bar, saved in <place>/viewer.json. Walking (default, Walk.swift): horizontal movement, camera at
+// eye height above the ground, over steps up to 0.25 m, only an obstacle at eye height blocks (after 0.6 s a bubble says you can go through it
+// by flying - Space; anyone standing inside one, e.g. after flying through a wall, gets out without collision); flying: as before, no collision.
 import AppKit
 import MetalKit
 import SwiftUI
 
 @MainActor final class PreviewModel: ObservableObject {
-    var info = ""                                                           // diagnostyka (czas klatki)
+    var info = ""                                                           // diagnostics (frame time)
     @Published var loading = false
     @Published var failed = false
     var model: Gaussians? = nil
@@ -20,31 +20,31 @@ import SwiftUI
     var settingsDir: URL? = nil
     var poses = [[Double]]()
     private var means = [Float](), opacH = [Float](), lsH = [Float]()
-    var fx0 = 0.0, w0 = 1.0                                                   // ogniskowa nagrania (piksele tekstury o szerokości w0)
+    var fx0 = 0.0, w0 = 1.0                                                   // recording focal length (pixels of a texture of width w0)
     var C: [Double] = [0, 0, 0], yaw = 0.0, pitch = 0.0
-    @Published var walking = true                                             // chodzenie (siatka zajętości) / lot
-    @Published var flyHint: String? = nil                                     // dymek na dole na środku: jak przejść na lot (Q / E, ściana)
+    @Published var walking = true                                             // walking (occupancy grid) / flying
+    @Published var flyHint: String? = nil                                     // bubble at the bottom center: how to switch to flying (Q / E, wall)
     private var flyHintTask: Task<Void, Never>? = nil
-    @Published var speed = 1.0                                                // jedn. świata/s (Shift ×3); suwak, zapis w <miejsce>/viewer.json
+    @Published var speed = 1.0                                                // world units/s (Shift ×3); slider, saved in <place>/viewer.json
     var walker: Walker? = nil
-    var feet = 0.0, feetT = 0.0, eyeH = Walker.EYE                            // stopy: bieżące (wygładzane) i docelowe (podłoże); wysokość oczu
-    private let q = DispatchQueue(label: "podgląd")
+    var feet = 0.0, feetT = 0.0, eyeH = Walker.EYE                            // feet: current (smoothed) and target (ground); eye height
+    private let q = DispatchQueue(label: "preview")
     private var dirty = false, infoT = Date.distantPast, snapped = false
 
     func load(_ place: Place) {
         let p = place.splat
         guard p != path, !loading else { return }
         loading = true; live = nil; settingsDir = place.dir
-        if !FileManager.default.fileExists(atPath: place.thumb.path) {        // brak miniatury (splat obcy): pierwszy widok podglądu
+        if !FileManager.default.fileExists(atPath: place.thumb.path) {        // no thumbnail (foreign splat): first preview view
             try? FileManager.default.createDirectory(at: place.dir, withIntermediateDirectories: true); thumbOut = place.thumb.path
         }
         let dir = place.dir.path
         q.async {
-            var oldCams = [[Double]]()                                         // dawne miejsca bez metadanych: kamery do wysokości oczu
+            var oldCams = [[Double]]()                                         // old places without metadata: cameras for eye height
             let m = try? Gaussians(ply: p)
             var lr: LiveRender? = nil
             if let m { lr = try? LiveRender(m) }
-            // poza startowa, ogniskowa, kamery nagrania: z nagłówka PLY, dawne miejsca - z session/index.json folderu
+            // starting pose, focal length, recording cameras: from the PLY header; old places - from the folder's session/index.json
             var meta = Library.meta(p)
             if meta.start == nil, let d = try? Data(contentsOf: URL(fileURLWithPath: dir + "/session/index.json")),
                let idx = try? JSONDecoder().decode(Session.Index.self, from: d), let f = idx.images.first {
@@ -68,14 +68,14 @@ import SwiftUI
     }
     var cams = [[Double]](), savedEye: Double? = nil, thumbOut: String? = nil
 
-    /// Siatka chodzenia z gaussianów; wysokość oczu z metadanych (eye), dawne miejsca - z kamer nagrania.
+    /// Walking grid from the gaussians; eye height from metadata (eye), old places - from the recording cameras.
     func buildWalker() {
         let w = Walker(means: means, opac: opacH, ls: lsH)
         if let e = savedEye { w.unit = min(2.5, max(0.25, e / Walker.EYE)); eyeH = w.eye } else { eyeH = w.calibrate(poses: cams) }
         walker = w
     }
 
-    /// Kamera w pozie pierwszej klatki nagrania (start podglądu).
+    /// Camera at the pose of the recording's first frame (preview start).
     func toStart() {
         guard let c = poses.first else { C = [0, 0, 0]; yaw = 0; pitch = 0; render(); return }
         C = [c[3], c[7], c[11]]
@@ -84,18 +84,18 @@ import SwiftUI
         snap(); render()
     }
 
-    /// Chodzenie: stopy na podłożu pod kamerą (albo na globalnej podłodze), kamera na wysokości oczu.
+    /// Walking: feet on the ground under the camera (or on the global floor), camera at eye height.
     func snap() {
         guard walking, let w = walker else { return }
         feetT = w.feet(under: C); feet = feetT; C[1] = feet + eyeH
     }
     func toggleWalk() {
-        let fromWall = walking && flyHint == Self.WALL_HINT                   // lot po dymku o przeszkodzie: jak wrócić do chodzenia
+        let fromWall = walking && flyHint == Self.WALL_HINT                   // flying after the obstacle bubble: how to go back to walking
         walking.toggle(); snap(); render()
         if fromWall { showFlyHint("Press Space again to walk") } else { flyHintTask?.cancel(); flyHint = nil }
     }
 
-    /// Ustawienia podglądu wspomnienia (<folder>/viewer.json): prędkość.
+    /// Memory preview settings (<folder>/viewer.json): speed.
     var settingsURL: URL? { settingsDir?.appendingPathComponent("viewer.json") }
     func loadSettings() {
         guard let u = settingsURL, let d = try? Data(contentsOf: u), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
@@ -109,17 +109,17 @@ import SwiftUI
 
     func look(_ dx: Double, _ dy: Double) { yaw -= dx * 0.005; pitch = max(-1.5, min(1.5, pitch - dy * 0.005)); render() }
 
-    // płynny ruch klawiszami: wciśnięte klawisze -> prędkość docelowa (m/s, z Shift 3×), prędkość dochodzi do niej wykładniczo (rozpędzanie
-    // i hamowanie ~0,1 s), położenie z prędkości i rzeczywistego czasu między taktami (120 Hz); render tylko najnowszego widoku
+    // smooth keyboard movement: pressed keys -> target velocity (m/s, 3× with Shift), velocity approaches it exponentially (acceleration
+    // and braking ~0.1 s), position from velocity and the real time between ticks (120 Hz); only the latest view is rendered
     var held = Set<Character>(), fast = false
     private var vel = [0.0, 0.0, 0.0], tick: Timer? = nil, lastT = Date()
     static let RAMP = 0.1
     static let WALL_HINT = "Something's in the way. Press Space to fly through it"
-    static let BLOCKED_HINT = 0.6                                             // s zablokowanego chodzenia, po których dymek „Space to fly through”
+    static let BLOCKED_HINT = 0.6                                             // s of blocked walking after which the “Space to fly through” bubble appears
     private var blockedSince: Date? = nil, lastBlocked = Date.distantPast
 
     func press(_ c: Character, down: Bool, shift: Bool) {
-        if down && walking && (c == "q" || c == "e") { showFlyHint("Press Space to fly up and down") }   // w chodzeniu Q / E nic nie robią
+        if down && walking && (c == "q" || c == "e") { showFlyHint("Press Space to fly up and down") }   // Q / E do nothing while walking
         if down { held.insert(c) } else { held.remove(c) }
         fast = shift
         if !held.isEmpty { startTick() }
@@ -133,7 +133,7 @@ import SwiftUI
         guard tick == nil else { return }
         lastT = Date()
         let t = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.stepMove() } }
-        RunLoop.main.add(t, forMode: .common)                                     // także podczas przeciągania myszą (tryb śledzenia zdarzeń)
+        RunLoop.main.add(t, forMode: .common)                                     // also while dragging the mouse (event tracking mode)
         tick = t
     }
 
@@ -147,26 +147,26 @@ import SwiftUI
         if held.isEmpty && vel.allSatisfy({ abs($0) < 0.01 }) && !settling { vel = [0, 0, 0]; tick?.invalidate(); tick = nil; return }
         move(fwd: vel[0] * dt, side: vel[1] * dt, up: vel[2] * dt)
         if walking {
-            feet += (feetT - feet) * (1 - exp(-dt / 0.15))                       // stopy dochodzą do podłoża (~0,15 s): stopnie bez szarpnięć
+            feet += (feetT - feet) * (1 - exp(-dt / 0.15))                       // feet approach the ground (~0.15 s): steps without jerks
             C[1] = feet + eyeH; render()
         }
     }
 
-    /// W S i A D zawsze poziomo (kierunek patrzenia bez pochylenia głowy), Q E zawsze pionowo w świecie - niezależnie od obrotu widza.
+    /// W S and A D always horizontal (view direction without head pitch), Q E always vertical in the world - regardless of the viewer's rotation.
     func move(fwd: Double, side: Double = 0, up: Double = 0) {
         let (_, r) = axes()
         let dx = sin(yaw) * fwd + r[0] * side, dz = cos(yaw) * fwd + r[2] * side
-        if walking, let w = walker, w.body(x: C[0], z: C[2], feet: feetT) >= Walker.BLOCK {   // głowa w przeszkodzie (np. po locie): wyjście bez kolizji,
-            C[0] += dx; C[2] += dz; render(); return                                  // stopy bez zmiany (w ścianie nie ma podłoża)
+        if walking, let w = walker, w.body(x: C[0], z: C[2], feet: feetT) >= Walker.BLOCK {   // head inside an obstacle (e.g. after flying): exit without collision,
+            C[0] += dx; C[2] += dz; render(); return                                  // feet unchanged (there's no ground inside a wall)
         }
-        if walking, let w = walker {                                              // z kolizją; zablokowany krok próbuje ślizgu po jednej osi
+        if walking, let w = walker {                                              // with collision; a blocked step tries sliding along one axis
             guard dx != 0 || dz != 0 else { render(); return }
-            var best: (Double, Double, Double)? = nil                              // krok (ex, ez, nowe stopy): prosto albo ślizg po jednej osi
+            var best: (Double, Double, Double)? = nil                              // step (ex, ez, new feet): straight or sliding along one axis
             for (ex, ez) in [(dx, dz), (dx, 0), (0, dz)] where best == nil && (ex != 0 || ez != 0) {
                 if let nf = w.tryStep(x: C[0] + ex, z: C[2] + ez, feet: feetT) { best = (ex, ez, nf) }
             }
-            // zablokowany = postęp w zamierzonym kierunku poniżej połowy (ślizg wzdłuż ściany pod ostrym kątem też); po BLOCKED_HINT s
-            // takich prób dymek, że przez przeszkodę przechodzi się lotem; przerwa w próbach dłuższa niż 0,3 s liczy od nowa
+            // blocked = progress in the intended direction below half (also sliding along a wall at a sharp angle); after BLOCKED_HINT s
+            // of such attempts a bubble says you go through the obstacle by flying; a pause in attempts longer than 0.3 s restarts the count
             var progress = 0.0
             if let b = best { let along: Double = b.0 * dx + b.1 * dz, len2: Double = dx * dx + dz * dz; progress = along / len2 }
             let now = Date()
@@ -188,14 +188,14 @@ import SwiftUI
         return (f, rr.map { $0 / n })
     }
 
-    /// Widok do odświeżenia (rysuje MTKView w najbliższej klatce ekranu).
+    /// View needs refreshing (MTKView draws on the next screen frame).
     func render() { dirty = true }
 
-    /// Klatka ekranu: render, jeśli kamera się zmieniła (tekstura okna, bez CPU); rozdzielczość = rozmiar widoku w punktach.
+    /// Screen frame: render if the camera changed (window texture, no CPU); resolution = view size in points.
     func draw(_ v: MTKView) {
         guard dirty, let lr = live, let m = model, let dr = v.currentDrawable else { return }
         dirty = false
-        let (f, r) = axes(), d = [f[1] * r[2] - f[2] * r[1], f[2] * r[0] - f[0] * r[2], f[0] * r[1] - f[1] * r[0]]   // y kamery = z × x
+        let (f, r) = axes(), d = [f[1] * r[2] - f[2] * r[1], f[2] * r[0] - f[0] * r[2], f[0] * r[1] - f[1] * r[0]]   // camera y = z × x
         let Rr = r + d + f, C = self.C, tex = dr.texture, W = tex.width, H = tex.height
         let R = Rr.map { Float($0) }, t = (0..<3).map { i in Float(-(Rr[3 * i] * C[0] + Rr[3 * i + 1] * C[1] + Rr[3 * i + 2] * C[2])) }
         let fx = Float(fx0 * Double(W) / w0), K: [Float] = [fx, fx, Float(W) / 2, Float(H) / 2]
@@ -207,12 +207,12 @@ import SwiftUI
         let ms = Date().timeIntervalSince(t0) * 1000
         if Date().timeIntervalSince(infoT) > 0.25 || !dirty {
             infoT = Date()
-            info = String(format: "%d gaussianów (widocznych %d) · %d×%d · %.1f ms", m.n, ns, W, H, ms)
+            info = String(format: "%d gaussians (%d visible) · %d×%d · %.1f ms", m.n, ns, W, H, ms)
         }
     }
 }
 
-/// Zrzut tekstury okna do PNG po zakończeniu bufora poleceń (diagnostyka: LIVESPLAT_SNAPSHOT=<plik>).
+/// Dumps the window texture to PNG after the command buffer completes (diagnostics: LIVESPLAT_SNAPSHOT=<file>).
 func snapshotTexture(_ tex: MTLTexture, _ cb: MTLCommandBuffer, _ path: String) {
     let W = tex.width, H = tex.height, b = GPU.shared.zeros(W * H * 4), bl = cb.makeBlitCommandEncoder()!
     bl.copy(from: tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: MTLSize(width: W, height: H, depth: 1),
@@ -226,7 +226,7 @@ func snapshotTexture(_ tex: MTLTexture, _ cb: MTLCommandBuffer, _ path: String) 
     }
 }
 
-/// Widok Metal podglądu: rysowanie w takt ekranu (do 60 razy/s), tekstura w rozmiarze widoku w punktach, kolory sRGB.
+/// Metal preview view: draws in step with the display (up to 60 times/s), texture at the view size in points, sRGB colors.
 struct MetalView: NSViewRepresentable {
     let pm: PreviewModel
     final class V: MTKView {
@@ -250,7 +250,7 @@ struct MetalView: NSViewRepresentable {
     func updateNSView(_ v: V, context: Context) {}
 }
 
-/// Spacer po gotowym miejscu: pełny ekran, pasek u góry (powrót, nazwa, pokazanie pliku), podpowiedź sterowania znikająca po chwili.
+/// Walk through a finished place: full screen, top bar (back, name, show file), a controls hint that disappears after a moment.
 struct PlaceViewer: View {
     let place: Place
     let onBack: () -> Void
@@ -278,12 +278,12 @@ struct PlaceViewer: View {
                 Spacer()
                 Button { pm.toggleWalk() } label: { Label(pm.walking ? "Walking" : "Flying", systemImage: pm.walking ? "figure.walk" : "paperplane") }
                     .help("Space: switch between walking and flying")
-                HStack(spacing: 6) {                                          // prędkość (zapisywana w viewer.json miejsca po puszczeniu suwaka)
+                HStack(spacing: 6) {                                          // speed (saved in the place's viewer.json when the slider is released)
                     Image(systemName: "hare")
                     Slider(value: $pm.speed, in: 0.2...5, onEditingChanged: { if !$0 { pm.saveSettings() } }).frame(width: 110)
                     Text(String(format: "%.1f", pm.speed)).monospacedDigit().frame(width: 28, alignment: .leading)
                 }.help("Walking speed")
-                if let v = place.video {                                      // oryginalne nagranie w domyślnym odtwarzaczu (jeśli plik wciąż istnieje)
+                if let v = place.video {                                      // original recording in the default player (if the file still exists)
                     let ok = FileManager.default.fileExists(atPath: v)
                     Button { NSWorkspace.shared.open(URL(fileURLWithPath: v)) } label: { Label("Open video", systemImage: "play.rectangle") }
                         .disabled(!ok).help(ok ? v : "The original video is no longer at \(v)")
@@ -295,7 +295,7 @@ struct PlaceViewer: View {
             .background(LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .top, endPoint: .bottom))
             .foregroundStyle(.white).buttonStyle(.borderless)
         }
-        .overlay(alignment: .top) {                                           // uwaga o obiektywie (film nie z 0,5×), zamykana
+        .overlay(alignment: .top) {                                           // lens notice (video not shot at 0.5×), dismissible
             if place.narrowLens && !lensSeen {
                 HStack(spacing: 10) {
                     Image(systemName: "camera.aperture").foregroundStyle(.orange)
@@ -315,7 +315,7 @@ struct PlaceViewer: View {
                 }
                 .padding(.horizontal, 22).padding(.vertical, 14).background(.ultraThinMaterial, in: Capsule()).padding(24)
                 .transition(.opacity)
-            } else if let t = pm.flyHint {                                    // Q / E albo ściana w chodzeniu: jak przejść na lot
+            } else if let t = pm.flyHint {                                    // Q / E or a wall while walking: how to switch to flying
                 HStack(spacing: 10) { Image(systemName: "space"); Text(t) }
                     .font(.title3).padding(.horizontal, 24).padding(.vertical, 14)
                     .background(.ultraThinMaterial, in: Capsule()).padding(24)
@@ -334,9 +334,9 @@ struct HintItem: View {
     var body: some View { HStack(spacing: 8) { Image(systemName: symbol).font(.title3); Text(text) }.foregroundStyle(.primary) }
 }
 
-/// Klawiatura, Shift i kółko myszy z monitora zdarzeń okna (nie przez fokus SwiftUI: Shift nie daje zdarzenia klawisza, a kliknięcie
-/// myszą zabierało fokus i zatrzymywało chodzenie). W S A D Q E - ruch (z powtórzeniami), Shift - flagsChanged, spacja - chodzenie / lot,
-/// przy dezaktywacji aplikacji wszystkie klawisze puszczone.
+/// Keyboard, Shift and scroll wheel from the window's event monitor (not via SwiftUI focus: Shift doesn't produce a key event, and a mouse
+/// click took away focus and stopped walking). W S A D Q E - movement (with repeats), Shift - flagsChanged, Space - walk / fly,
+/// all keys released when the app is deactivated.
 struct InputCatcher: NSViewRepresentable {
     let pm: PreviewModel
     let onInput: () -> Void
@@ -363,7 +363,7 @@ struct InputCatcher: NSViewRepresentable {
                 }
                 guard down, !e.isARepeat else { return e }
                 switch e.keyCode {
-                case 49: MainActor.assumeIsolated { pm.toggleWalk() }                               // spacja: chodzenie / lot
+                case 49: MainActor.assumeIsolated { pm.toggleWalk() }                               // Space: walk / fly
                 default: return e
                 }
                 s.onInput?(); return nil

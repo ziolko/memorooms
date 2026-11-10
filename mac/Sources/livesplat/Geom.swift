@@ -1,12 +1,12 @@
-// Geometria dwóch widoków (6.11, zamiast colmap geometric_verifier): dla pary zdjęć z dopasowaniami macierz podstawowa F
-// (7-punktowy w RANSAC-u, 8-punktowy w optymalizacji lokalnej), homografia H (DLT), dla znanej kamery macierz E (8-punktowy na
-// promieniach); LO-RANSAC z losowym próbkowaniem i miarą M-estymatora (suma uciętych residuów), wybór konfiguracji (skalibrowana,
-// nieskalibrowana, płaska/panoramiczna, znak wodny, zdegenerowana) z progami COLMAP-a (estimators/two_view_geometry.cc), poza
-// względna z E (rozkład + cheiralność) albo z H (rozkład Malisa-Vargasa). Algebra 3×3 i rozkłady własne Jacobiego zamiast LAPACK.
+// Two-view geometry (2026-11-06, replacing colmap geometric_verifier): for an image pair with matches, the fundamental matrix F
+// (7-point in RANSAC, 8-point in local optimization), homography H (DLT), and for a known camera the matrix E (8-point on
+// rays); LO-RANSAC with random sampling and an M-estimator measure (sum of truncated residuals), configuration choice (calibrated,
+// uncalibrated, planar/panoramic, watermark, degenerate) with COLMAP's thresholds (estimators/two_view_geometry.cc), relative
+// pose from E (decomposition + cheirality) or from H (Malis-Vargas decomposition). 3×3 algebra and Jacobi eigendecompositions instead of LAPACK.
 import Foundation
 
 enum Geom {
-    typealias M3 = [Double]                                                   // 3×3 wierszowo
+    typealias M3 = [Double]                                                   // 3×3 row-major
     typealias V3 = (Double, Double, Double)
     typealias P2 = (Double, Double)
 
@@ -30,12 +30,12 @@ enum Geom {
     static func add(_ a: V3, _ b: V3) -> V3 { (a.0 + b.0, a.1 + b.1, a.2 + b.2) }
     static func smul(_ a: V3, _ s: Double) -> V3 { (a.0 * s, a.1 * s, a.2 * s) }
     static func crossMat(_ t: V3) -> M3 { [0, -t.2, t.1, t.2, 0, -t.0, -t.1, t.0, 0] }
-    /// Macierz kalibracji [f, 0, cx; 0, f, cy; 0, 0, 1].
+    /// Calibration matrix [f, 0, cx; 0, f, cy; 0, 0, 1].
     static func K(_ fx: Double, _ fy: Double, _ cx: Double, _ cy: Double) -> M3 { [fx, 0, cx, 0, fy, cy, 0, 0, 1] }
     static func Kinv(_ fx: Double, _ fy: Double, _ cx: Double, _ cy: Double) -> M3 { [1 / fx, 0, -cx / fx, 0, 1 / fy, -cy / fy, 0, 0, 1] }
 
-    /// Rozkład własny symetrycznej n×n (cykliczny Jacobi; A wierszowo): wartości rosnąco, wektory w kolumnach (vecs[n * i + k] = i-ta
-    /// składowa k-tego wektora).
+    /// Eigendecomposition of a symmetric n×n matrix (cyclic Jacobi; A row-major): values ascending, vectors in columns (vecs[n * i + k] = i-th
+    /// component of the k-th vector).
     static func symEig(_ A0: [Double], _ n: Int) -> (vals: [Double], vecs: [Double]) {
         var A = A0, V = [Double](repeating: 0, count: n * n)
         for i in 0..<n { V[n * i + i] = 1 }
@@ -57,7 +57,7 @@ enum Geom {
         return (vals, vecs)
     }
 
-    /// SVD 3×3: A = U diag(s) Vᵀ, s malejąco; z rozkładu własnego AᵀA, U z A V / s (trzecia kolumna z iloczynu wektorowego, gdy s₃ ≈ 0).
+    /// SVD 3×3: A = U diag(s) Vᵀ, s descending; from the eigendecomposition of AᵀA, U from A V / s (third column from the cross product when s₃ ≈ 0).
     static func svd3(_ A: M3) -> (U: M3, s: [Double], V: M3) {
         let AtA = mul(tr(A), A), e = symEig(AtA, 3)
         var V = [Double](repeating: 0, count: 9), s = [Double](repeating: 0, count: 3)
@@ -66,7 +66,7 @@ enum Geom {
         var cols = [V3]()
         for k in 0..<3 {
             let v = (V[k], V[3 + k], V[6 + k]), av = mulv(A, v)
-            if k == 2 {                                                       // trzecia kolumna z iloczynu wektorowego (s₃ bywa ~0: E, F)
+            if k == 2 {                                                       // third column from the cross product (s₃ can be ~0: E, F)
                 var u = unit(cross(cols[0], cols[1])); if s[2] > 1e-6 * s[0] && dot(u, av) < 0 { u = smul(u, -1) }; cols.append(u)
             } else if s[k] > 1e-9 * max(s[0], 1e-300) { cols.append(smul(av, 1 / s[k])) } else {
                 cols.append(unit(k == 1 ? cross(cols[0], abs(cols[0].0) < 0.9 ? (1, 0, 0) : (0, 1, 0)) : (1, 0, 0)))
@@ -76,7 +76,7 @@ enum Geom {
         return (U, s, V)
     }
 
-    /// k najmniejszych wektorów własnych AᵀA dla A o wierszach rows (DLT: przestrzeń zerowa).
+    /// The k smallest eigenvectors of AᵀA for A with rows `rows` (DLT: null space).
     static func nullSpace(_ rows: [[Double]], _ n: Int, k: Int) -> [[Double]] {
         var AtA = [Double](repeating: 0, count: n * n)
         for r in rows { for i in 0..<n { for j in i..<n { AtA[n * i + j] += r[i] * r[j] } } }
@@ -85,7 +85,7 @@ enum Geom {
         return (0..<k).map { c in (0..<n).map { e.vecs[n * $0 + c] } }
     }
 
-    /// Pierwiastki rzeczywiste x³ + c2 x² + c1 x + c0 (jak FindCubicPolynomialRoots, z jedną iteracją Newtona).
+    /// Real roots of x³ + c2 x² + c1 x + c0 (like FindCubicPolynomialRoots, with one Newton iteration).
     static func cubicRoots(_ c2: Double, _ c1: Double, _ c0: Double) -> [Double] {
         let c2o3 = c2 / 3, a = c1 - c2 * c2o3
         var b = (2 * c2 * c2 * c2 - 9 * c2 * c1) / 27 + c0, c = b * b / 4 + a * a * a / 27
@@ -98,7 +98,7 @@ enum Geom {
         return real.map { x in let x2 = x * x; let dn = 3 * x2 + 2 * c2 * x + c1; return dn != 0 ? x - (x2 * x + c2 * x2 + c1 * x + c0) / dn : x }
     }
 
-    /// Kwadrat błędu Sampsona pary (x1, x2) dla F (x2ᵀ F x1); max, gdy mianownik zerowy.
+    /// Squared Sampson error of a pair (x1, x2) for F (x2ᵀ F x1); max when the denominator is zero.
     @inline(__always) static func sampsonSq(_ x1: V3, _ x2: V3, _ F: M3) -> Double {
         let l1 = mulv(F, x1), num = dot(x2, l1)
         let c0 = x2.0 * F[0] + x2.1 * F[3] + x2.2 * F[6], c1 = x2.0 * F[1] + x2.1 * F[4] + x2.2 * F[7]
@@ -106,7 +106,7 @@ enum Geom {
         return den == 0 ? .greatestFiniteMagnitude : num * num / den
     }
 
-    /// Normalizacja Hartleya: środek w 0, średnia odległość √2; zwraca punkty i macierz T (p' = T p).
+    /// Hartley normalization: centroid at 0, mean distance √2; returns the points and matrix T (p' = T p).
     static func normalize(_ p: [P2]) -> ([P2], M3) {
         let n = Double(p.count); var cx = 0.0, cy = 0.0
         for q in p { cx += q.0; cy += q.1 }; cx /= n; cy /= n
@@ -115,11 +115,11 @@ enum Geom {
         return (p.map { (f * ($0.0 - cx), f * ($0.1 - cy)) }, [f, 0, -f * cx, 0, f, -f * cy, 0, 0, 1])
     }
 
-    // MARK: estymatory
+    // MARK: estimators
 
-    /// 7-punktowy F (jak FundamentalMatrixSevenPointEstimator): przestrzeń zerowa 2-wymiarowa, det(λ f1 + f2) = 0.
+    /// 7-point F (like FundamentalMatrixSevenPointEstimator): 2-dimensional null space, det(λ f1 + f2) = 0.
     static func f7(_ p1: [P2], _ p2: [P2]) -> [M3] {
-        // ograniczenia: e indeksowane kolumnowo (F(r, c) = e[3c + r]), wiersz i: x1 ⊗ x2h
+        // constraints: e indexed column-major (F(r, c) = e[3c + r]), row i: x1 ⊗ x2h
         var rows = [[Double]]()
         for i in 0..<7 { let (x1, y1) = p1[i], (x2, y2) = p2[i]; rows.append([x1 * x2, x1 * y2, x1, y1 * x2, y1 * y2, y1, x2, y2, 1]) }
         let ns = nullSpace(rows, 9, k: 2)
@@ -136,11 +136,11 @@ enum Geom {
         let c3 = f2[0] * t3 - f2[1] * t4 + f2[2] * t5
         return cubicRoots(c1 / c0, c2 / c0, c3 / c0).map { r in
             let e = (0..<9).map { f1[$0] * r + f2[$0] }, n = e.reduce(0) { $0 + $1 * $1 }.squareRoot()
-            return [e[0], e[3], e[6], e[1], e[4], e[7], e[2], e[5], e[8]].map { $0 / n }   // kolumnowo -> wierszowo
+            return [e[0], e[3], e[6], e[1], e[4], e[7], e[2], e[5], e[8]].map { $0 / n }   // column-major -> row-major
         }
     }
 
-    /// 8-punktowy F (znormalizowany, rząd 2) dla n >= 8 punktów.
+    /// 8-point F (normalized, rank 2) for n >= 8 points.
     static func f8(_ p1: [P2], _ p2: [P2]) -> [M3] {
         let (n1, T1) = normalize(p1), (n2, T2) = normalize(p2)
         var rows = [[Double]]()
@@ -151,7 +151,7 @@ enum Geom {
         return [mul(mul(tr(T2), F), T1)]
     }
 
-    /// Homografia DLT (jak HomographyMatrixEstimator): dla 4 punktów odrzuca trójki współliniowe; |det H| < 1e-8 odrzuca.
+    /// DLT homography (like HomographyMatrixEstimator): for 4 points rejects collinear triples; |det H| < 1e-8 is rejected.
     static func hDLT(_ p1: [P2], _ p2: [P2]) -> [M3] {
         func collinear(_ p: [P2]) -> Bool {
             func c(_ i: Int, _ j: Int, _ k: Int) -> Bool {
@@ -168,17 +168,17 @@ enum Geom {
             rows.append([x1, y1, 1, 0, 0, 0, -x2 * x1, -x2 * y1, -x2]); rows.append([0, 0, 0, x1, y1, 1, -y2 * x1, -y2 * y1, -y2])
         }
         let H = nullSpace(rows, 9, k: 1)[0]
-        if abs(det(H)) < 1e-8 * pow(H.reduce(0) { $0 + $1 * $1 }, 1.5) { return [] }   // skala H dowolna: względem normy³
+        if abs(det(H)) < 1e-8 * pow(H.reduce(0) { $0 + $1 * $1 }, 1.5) { return [] }   // scale of H is arbitrary: relative to norm³
         return [H]
     }
-    /// Kwadrat błędu przeniesienia p2 - H p1 (jak HomographyMatrixEstimator::Residuals).
+    /// Squared transfer error p2 - H p1 (like HomographyMatrixEstimator::Residuals).
     @inline(__always) static func hResidual(_ p1: P2, _ p2: P2, _ H: M3) -> Double {
         let w = H[6] * p1.0 + H[7] * p1.1 + H[8], iw = 1 / w
         let dx = p2.0 - (H[0] * p1.0 + H[1] * p1.1 + H[2]) * iw, dy = p2.1 - (H[3] * p1.0 + H[4] * p1.1 + H[5]) * iw
         return dx * dx + dy * dy
     }
 
-    /// 8-punktowy E na promieniach (jak EssentialMatrixEightPointEstimator): rząd 2 (s₃ = 0).
+    /// 8-point E on rays (like EssentialMatrixEightPointEstimator): rank 2 (s₃ = 0).
     static func e8(_ r1: [V3], _ r2: [V3]) -> [M3] {
         var rows = [[Double]]()
         for i in 0..<r1.count { let a = r1[i], b = r2[i]; rows.append([b.0 * a.0, b.0 * a.1, b.0 * a.2, b.1 * a.0, b.1 * a.1, b.1 * a.2, b.2 * a.0, b.2 * a.1, b.2 * a.2]) }
@@ -186,7 +186,7 @@ enum Geom {
         return [mul(mul(U, [s[0], 0, 0, 0, s[1], 0, 0, 0, 0]), tr(V))]
     }
 
-    // MARK: LO-RANSAC (optim/loransac.h z RandomSampler i MEstimatorSupportMeasurer)
+    // MARK: LO-RANSAC (optim/loransac.h with RandomSampler and MEstimatorSupportMeasurer)
 
     struct RansacOpts { var maxError = 4.0, confidence = 0.999, minInlierRatio = 0.25, dynMult = 3.0; var minTrials = 100, maxTrials = 10000 }
     struct Report<M> { var model: M? = nil; var numInliers = 0; var score = Double.greatestFiniteMagnitude; var mask = [Bool](); var trials = 0; var success: Bool { model != nil } }
@@ -197,9 +197,9 @@ enum Geom {
         return Int(min(ceil(log(1 - conf) / log(pout) * mult), 1e9))
     }
 
-    /// LO-RANSAC: próbki minimalne minSamples (losowo, bez powtórzeń), wynik lepszy przy mniejszej sumie uciętych residuów;
-    /// przy poprawie do 10 kroków optymalizacji lokalnej na inlierach (estymator local, >= localMin próbek); koniec, gdy próby >=
-    /// dynamiczna liczba (z udziału inlierów) i >= minTrials. estimate/local zwracają 0..n modeli, residuals - kwadraty błędów.
+    /// LO-RANSAC: minimal samples of minSamples (random, without repetition), a result is better when the sum of truncated residuals is smaller;
+    /// on improvement up to 10 local optimization steps on the inliers (local estimator, >= localMin samples); stops when trials >=
+    /// the dynamic count (from the inlier ratio) and >= minTrials. estimate/local return 0..n models, residuals - squared errors.
     static func loransac<M>(_ n: Int, minSamples: Int, localMin: Int, opts: RansacOpts, seed: UInt64,
                             estimate: ([Int]) -> [M], residuals: (M) -> [Double], local: ([Int]) -> [M]) -> Report<M> {
         var best = Report<M>()
@@ -227,7 +227,7 @@ enum Geom {
         best.mask = residuals(m).map { $0 <= maxRes }
         return best
     }
-    /// Optymalizacja lokalna (do 10 kroków estymatora local na inlierach, krok zostaje tylko przy poprawie wsparcia).
+    /// Local optimization (up to 10 steps of the local estimator on the inliers; a step is kept only if support improves).
     static func localSteps<M>(_ m: M, _ res0: [Double], _ sup: (Int, Double), n: Int, minSamples: Int, localMin: Int, maxRes: Double,
                               residuals: (M) -> [Double], local: ([Int]) -> [M]) -> (M, (Int, Double)) {
         var lbest = sup, lmodel = m, res = res0
@@ -246,7 +246,7 @@ enum Geom {
         }
         return (lmodel, lbest)
     }
-    /// Dokończenie LO-RANSAC-a po próbkowaniu na GPU (Ransac.swift): optymalizacja lokalna najlepszego modelu i maska inlierów.
+    /// Finishes LO-RANSAC after sampling on the GPU (Ransac.swift): local optimization of the best model and the inlier mask.
     static func localOpt(_ raw: Ransac.Raw, n: Int, minSamples: Int, localMin: Int, opts: RansacOpts,
                          residuals: (M3) -> [Double], local: ([Int]) -> [M3]) -> Report<M3> {
         var best = Report<M3>(); best.trials = raw.trials
@@ -261,7 +261,7 @@ enum Geom {
         var k = 0, s = 0.0; for v in r { if v <= maxRes { k += 1; s += v } else { s += maxRes } }; return (k, s)
     }
 
-    /// F z LO-RANSAC (7-punktowy, lokalnie 8-punktowy; jak EstimateFundamentalMatrix bez udoskonalenia Sampsona).
+    /// F from LO-RANSAC (7-point, 8-point locally; like EstimateFundamentalMatrix without Sampson refinement).
     static func ransacF(_ p1: [P2], _ p2: [P2], _ o: RansacOpts, seed: UInt64) -> Report<M3> {
         let h1 = p1.map { ($0.0, $0.1, 1.0) }, h2 = p2.map { ($0.0, $0.1, 1.0) }
         return loransac(p1.count, minSamples: 7, localMin: 8, opts: o, seed: seed,
@@ -275,7 +275,7 @@ enum Geom {
                  residuals: { H in (0..<p1.count).map { hResidual(p1[$0], p2[$0], H) } },
                  local: { s in hDLT(s.map { p1[$0] }, s.map { p2[$0] }) })
     }
-    /// E z LO-RANSAC na promieniach (8-punktowy; COLMAP: 5-punktowy); residua Sampsona w jednostkach promieni × f (≈ piksele).
+    /// E from LO-RANSAC on rays (8-point; COLMAP: 5-point); Sampson residuals in ray units × f (≈ pixels).
     static func ransacE(_ r1: [V3], _ r2: [V3], f: Double, _ o: RansacOpts, seed: UInt64) -> Report<M3> {
         var op = o; op.maxError = o.maxError / f
         return loransac(r1.count, minSamples: 8, localMin: 8, opts: op, seed: seed,
@@ -284,9 +284,9 @@ enum Geom {
                         local: { s in e8(s.map { r1[$0] }, s.map { r2[$0] }) })
     }
 
-    // MARK: pozy względne
+    // MARK: relative poses
 
-    /// Rozkład E na (R1, R2, t) jak DecomposeEssentialMatrix.
+    /// Decomposes E into (R1, R2, t) like DecomposeEssentialMatrix.
     static func decomposeE(_ E: M3) -> (M3, M3, V3) {
         var (U, _, V) = svd3(E); var Vt = tr(V)
         if det(U) < 0 { U = scale(U, -1) }
@@ -294,7 +294,7 @@ enum Geom {
         let W: M3 = [0, 1, 0, -1, 0, 0, 0, 0, 1]
         return (mul(mul(U, W), Vt), mul(mul(U, tr(W)), Vt), unit((U[2], U[5], U[8])))
     }
-    /// Indeksy promieni przed obiema kamerami (jak CheckCheirality, promienie jednostkowe).
+    /// Indices of rays in front of both cameras (like CheckCheirality, unit rays).
     static func cheirality(_ R: M3, _ t: V3, _ r1: [V3], _ r2: [V3]) -> [Int] {
         var ok = [Int]()
         for i in 0..<r1.count {
@@ -303,7 +303,7 @@ enum Geom {
         }
         return ok
     }
-    /// Poza (R, t) z E i promieni inlierów: z czterech kandydatów ta z największą liczbą punktów przed kamerami.
+    /// Pose (R, t) from E and the inlier rays: of the four candidates, the one with the most points in front of the cameras.
     static func poseFromE(_ E: M3, _ r1: [V3], _ r2: [V3]) -> (R: M3, t: V3, valid: [Int]) {
         let (R1, R2, t) = decomposeE(E); var best: (M3, V3, [Int]) = (R1, t, [])
         for (R, tt) in [(R1, t), (R2, t), (R1, smul(t, -1)), (R2, smul(t, -1))] {
@@ -312,7 +312,7 @@ enum Geom {
         return best
     }
 
-    /// Punkt środkowy triangulacji (jak TriangulateMidPoint) w układzie kamery 1; nil gdy zdegenerowany.
+    /// Midpoint triangulation (like TriangulateMidPoint) in camera 1's frame; nil when degenerate.
     static func midPoint(_ R: M3, _ t: V3, _ r1: V3, _ r2: V3) -> V3? {
         let Rt = tr(R), r2in1 = mulv(Rt, r2), c2 = mulv(Rt, smul(t, -1))
         let A: M3 = [r1.0, -r2in1.0, -c2.0, r1.1, -r2in1.1, -c2.1, r1.2, -r2in1.2, -c2.2]
@@ -324,14 +324,14 @@ enum Geom {
         return smul(add(p1, p2), 0.5)
     }
 
-    /// Rozkład homografii (Malis, Vargas; jak DecomposeHomographyMatrix): cztery (R, t, n) albo czysty obrót.
+    /// Homography decomposition (Malis, Vargas; like DecomposeHomographyMatrix): four (R, t, n) or a pure rotation.
     static func decomposeH(_ H: M3, _ K1: M3, _ K2inv: M3) -> [(M3, V3, V3)] {
         var Hn = mul(mul(K2inv, H), K1)
         let s = svd3(Hn).s; Hn = scale(Hn, 1 / s[1])
         if det(Hn) < 0 { Hn = scale(Hn, -1) }
         var S = mul(tr(Hn), Hn); for k in 0..<3 { S[4 * k] -= 1 }
         if S.map({ abs($0) }).max()! < 1e-3 { return [(Hn, (0, 0, 0), (0, 0, 0))] }
-        func m(_ r: Int, _ c: Int) -> Double {                                   // minus minor
+        func m(_ r: Int, _ c: Int) -> Double {                                   // negated minor
             let c1 = c == 0 ? 1 : 0, c2 = c == 2 ? 1 : 2, r1 = r == 0 ? 1 : 0, r2 = r == 2 ? 1 : 2
             return S[3 * r1 + c2] * S[3 * r2 + c1] - S[3 * r1 + c1] * S[3 * r2 + c2]
         }
@@ -354,7 +354,7 @@ enum Geom {
         let R1 = rot(t1s, n1), R2 = rot(t2s, n2), t1 = mulv(R1, t1s), t2 = mulv(R2, t2s)
         return [(R1, t1, smul(n1, -1)), (R1, smul(t1, -1), n1), (R2, t2, smul(n2, -1)), (R2, smul(t2, -1), n2)]
     }
-    /// Poza z H (jak PoseFromHomographyMatrix): kandydat z największą liczbą punktów przed kamerami, przy remisie z najmniejszym błędem.
+    /// Pose from H (like PoseFromHomographyMatrix): the candidate with the most points in front of the cameras; on a tie, the one with the smallest error.
     static func poseFromH(_ H: M3, _ K1: M3, _ K2inv: M3, _ r1: [V3], _ r2: [V3]) -> (R: M3, t: V3, points: [V3]) {
         var best: (M3, V3, [V3], Double) = (I3, (0, 0, 0), [], .greatestFiniteMagnitude)
         for (R, t, _) in decomposeH(H, K1, K2inv) {
@@ -369,7 +369,7 @@ enum Geom {
         return (best.0, best.1, best.2)
     }
 
-    // MARK: geometria pary
+    // MARK: pair geometry
 
     enum Config: Int { case undefined = 0, degenerate = 1, calibrated = 2, uncalibrated = 3, planar = 4, panoramic = 5, planarOrPanoramic = 6, watermark = 7, multiple = 8 }
     struct TVG {
@@ -384,18 +384,18 @@ enum Geom {
         var wmMinInlierRatio = 0.7, wmBorder = 0.1, wmMaxError = 4.0, computePose = false
         var ransac = RansacOpts()
     }
-    /// Obiektyw OPENCV (fx, fy, cx, cy, k1, k2, p1, p2) i wymiary zdjęcia.
+    /// OPENCV lens (fx, fy, cx, cy, k1, k2, p1, p2) and image dimensions.
     struct Lens { var K: [Double]; var w: Double, h: Double
         var f: Double { (K[0] + K[1]) / 2 }
         var Kmat: M3 { Geom.K(K[0], K[1], K[2], K[3]) }
         var Kinv: M3 { Geom.Kinv(K[0], K[1], K[2], K[3]) }
-        /// Promień jednostkowy (wyprostowany); nil gdy prostowanie się nie zbiegło.
+        /// Unit ray (undistorted); nil if undistortion did not converge.
         func ray(_ p: P2) -> V3? { guard let u = BA.undistort(K, p) else { return nil }; return unit((u.0, u.1, 1)) }
     }
 
     static func extract(_ p1: [P2], _ p2: [P2], _ m: [(UInt32, UInt32)]) -> ([P2], [P2]) { (m.map { p1[Int($0.0)] }, m.map { p2[Int($0.1)] }) }
 
-    /// Znak wodny (jak DetectWatermarkMatches): inliery na obrzeżu obu zdjęć opisane czystym przesunięciem.
+    /// Watermark (like DetectWatermarkMatches): inliers on the border of both images explained by a pure translation.
     static func watermark(_ q1: [P2], _ q2: [P2], _ mask: [Bool], lens: Lens, _ o: Opts, seed: UInt64) -> Bool {
         let diag = (lens.w * lens.w + lens.h * lens.h).squareRoot(), b = o.wmBorder * diag
         func inside(_ p: P2) -> Bool { p.0 >= b && p.0 <= lens.w - b && p.1 >= b && p.1 <= lens.h - b }
@@ -412,7 +412,7 @@ enum Geom {
 
     static func inlierMatches(_ m: [(UInt32, UInt32)], _ mask: [Bool]) -> [(UInt32, UInt32)] { (0..<m.count).filter { mask[$0] }.map { m[$0] } }
 
-    /// Poza względna z geometrii (jak EstimateTwoViewGeometryPose): E (skalibrowana), F -> E (nieskalibrowana), H (płaska/panoramiczna).
+    /// Relative pose from the geometry (like EstimateTwoViewGeometryPose): E (calibrated), F -> E (uncalibrated), H (planar/panoramic).
     static func relativePose(_ g: inout TVG, lens: Lens, _ p1: [P2], _ p2: [P2]) -> Bool {
         if g.inliers.isEmpty { return false }
         var r1 = [V3](), r2 = [V3]()
@@ -441,7 +441,7 @@ enum Geom {
         return true
     }
 
-    /// Para bez znanej ogniskowej (jak EstimateUncalibratedTwoViewGeometry): F i H, konfiguracja, inliery, znak wodny, poza.
+    /// Pair without a known focal length (like EstimateUncalibratedTwoViewGeometry): F and H, configuration, inliers, watermark, pose.
     static func uncalibrated(_ p1: [P2], _ p2: [P2], matches: [(UInt32, UInt32)], lens: Lens, _ o: Opts, seed: UInt64) -> TVG {
         var g = TVG()
         if matches.count < o.minNumInliers { g.config = .degenerate; return g }
@@ -451,7 +451,7 @@ enum Geom {
         let Hr = ransacH(q1, q2, hOpts(ro, o, Fr.numInliers, matches.count), seed: seed &+ 1)
         return uncalibratedFrom(p1, p2, q1, q2, matches: matches, lens: lens, o, Fr: Fr, Hr: Hr, seed: seed)
     }
-    /// Opcje RANSAC-a homografii: minimalny udział inlierów z progu płaskości i inlierów F (albo E).
+    /// Homography RANSAC options: minimum inlier ratio from the planarity threshold and the inliers of F (or E).
     static func hOpts(_ ro: RansacOpts, _ o: Opts, _ nF: Int, _ n: Int) -> RansacOpts { var ho = ro; ho.minInlierRatio = max(ro.minInlierRatio, o.maxH * Double(nF) / Double(n)); return ho }
     static func uncalibratedFrom(_ p1: [P2], _ p2: [P2], _ q1: [P2], _ q2: [P2], matches: [(UInt32, UInt32)], lens: Lens, _ o: Opts, Fr: Report<M3>, Hr: Report<M3>, seed: UInt64) -> TVG {
         var g = TVG(); g.F = Fr.model; g.H = Hr.model
@@ -470,7 +470,7 @@ enum Geom {
         return g
     }
 
-    /// Para ze znaną kamerą (jak EstimateCalibratedTwoViewGeometry): E na promieniach, F, H; wybór E/F/H z progami 0.95 i 0.8.
+    /// Pair with a known camera (like EstimateCalibratedTwoViewGeometry): E on rays, F, H; choice of E/F/H with thresholds 0.95 and 0.8.
     static func calibrated(_ p1: [P2], _ p2: [P2], matches: [(UInt32, UInt32)], lens: Lens, _ o: Opts, seed: UInt64) -> TVG {
         var g = TVG()
         if matches.count < o.minNumInliers { g.config = .degenerate; return g }
@@ -506,8 +506,8 @@ enum Geom {
         return g
     }
 
-    /// Geometria wielu par naraz: próbkowanie RANSAC-a na GPU (Ransac.swift), reszta jak uncalibrated / calibrated, równolegle.
-    /// pairs[i] = (punkty zdjęcia a, zdjęcia b, dopasowania); seeds[i] jak seed pary.
+    /// Geometry of many pairs at once: RANSAC sampling on the GPU (Ransac.swift), the rest like uncalibrated / calibrated, in parallel.
+    /// pairs[i] = (points of image a, of image b, matches); seeds[i] like the pair's seed.
     static func verifyBatch(_ pairs: [([P2], [P2], [(UInt32, UInt32)])], lens: Lens, calibrated: Bool, _ o: Opts, seeds: [UInt64]) -> [TVG] {
         let np = pairs.count
         var ro = o.ransac; if o.minInlierRatio > 0 { ro.minInlierRatio = o.minInlierRatio }
@@ -532,11 +532,11 @@ enum Geom {
         return out
     }
 
-    // MARK: sprawdzian (jak estimators/two_view_geometry_test.cc: scena syntetyczna, szum, błędne dopasowania)
+    // MARK: check (like estimators/two_view_geometry_test.cc: synthetic scene, noise, wrong matches)
 
     static func test() throws {
         var g = SplitMix(21), ok = 0
-        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("NIE: \(what)") }; ok += 1; print("  ok: \(what)") }
+        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("FAILED: \(what)") }; ok += 1; print("  ok: \(what)") }
         func u() -> Double { Double(g.next() >> 11) / Double(1 << 53) }
         let lens = Lens(K: [800, 800, 640, 480, 0, 0, 0, 0], w: 1280, h: 960)
         func rotY(_ a: Double) -> M3 { [cos(a), 0, sin(a), 0, 1, 0, -sin(a), 0, cos(a)] }
@@ -544,7 +544,7 @@ enum Geom {
             let c = add(mulv(R, X), t); if c.2 <= 0.1 { return nil }
             let p = (800 * c.0 / c.2 + 640, 800 * c.1 / c.2 + 480); return p.0 >= 0 && p.0 < 1280 && p.1 >= 0 && p.1 < 960 ? p : nil
         }
-        // scena 3D: punkty w sześcianie przed kamerami; kamera 2 obrócona o 10° i przesunięta
+        // 3D scene: points in a cube in front of the cameras; camera 2 rotated by 10° and translated
         let R2 = rotY(10 * .pi / 180), t2: V3 = (-0.6, 0.1, 0.2)
         func scene(planar: Bool, noise: Double, outlier: Double, n: Int) -> ([P2], [P2], [(UInt32, UInt32)], Int) {
             var p1 = [P2](), p2 = [P2](), m = [(UInt32, UInt32)]()
@@ -555,7 +555,7 @@ enum Geom {
                 m.append((UInt32(p1.count - 1), UInt32(p2.count - 1)))
             }
             let nIn = m.count
-            for _ in 0..<Int(Double(n) * outlier / (1 - outlier)) { m.append((UInt32(g.next() % UInt64(n)), UInt32(g.next() % UInt64(n)))) }   // losowe błędne pary
+            for _ in 0..<Int(Double(n) * outlier / (1 - outlier)) { m.append((UInt32(g.next() % UInt64(n)), UInt32(g.next() % UInt64(n)))) }   // random wrong pairs
             return (p1, p2, m, nIn)
         }
         let (p1, p2, m, nIn) = scene(planar: false, noise: 0.5, outlier: 0.3, n: 300)
@@ -563,39 +563,39 @@ enum Geom {
         let gu = uncalibrated(p1, p2, matches: m, lens: lens, o, seed: 1)
         let inSet = Set(m.prefix(nIn).map { UInt64($0.0) << 32 | UInt64($0.1) }), good = gu.inliers.filter { inSet.contains(UInt64($0.0) << 32 | UInt64($0.1)) }.count
         try expect(gu.config == .uncalibrated && good >= nIn * 95 / 100 && gu.inliers.count - good <= nIn / 50,
-                   "nieskalibrowana, 30 % błędnych: konfiguracja \(gu.config), inlierów \(gu.inliers.count) (prawdziwych \(good)/\(nIn))")
+                   "uncalibrated, 30 % wrong: configuration \(gu.config), inliers \(gu.inliers.count) (true \(good)/\(nIn))")
         func angDeg(_ A: M3, _ B: M3) -> Double { let M = mul(tr(A), B); return acos(min(1, max(-1, (M[0] + M[4] + M[8] - 1) / 2))) * 180 / .pi }
         let tdeg = acos(min(1, max(-1, dot(unit(gu.t!), unit(t2))))) * 180 / .pi
-        try expect(angDeg(gu.R!, R2) < 0.3 && tdeg < 1.5, String(format: "poza z F -> E: obrót %.3f°, kierunek t %.2f° od prawdy", angDeg(gu.R!, R2), tdeg))
+        try expect(angDeg(gu.R!, R2) < 0.3 && tdeg < 1.5, String(format: "pose from F -> E: rotation %.3f°, t direction %.2f° from truth", angDeg(gu.R!, R2), tdeg))
         let gc = calibrated(p1, p2, matches: m, lens: lens, o, seed: 2)
         let tdegc = acos(min(1, max(-1, dot(unit(gc.t!), unit(t2))))) * 180 / .pi
         try expect(gc.config == .calibrated && angDeg(gc.R!, R2) < 0.3 && tdegc < 1.5,
-                   String(format: "skalibrowana: %@, inlierów %d, obrót %.3f°, kierunek t %.2f°", "\(gc.config)", gc.inliers.count, angDeg(gc.R!, R2), tdegc))
-        // scena płaska -> homografia, poza z H
+                   String(format: "calibrated: %@, inliers %d, rotation %.3f°, t direction %.2f°", "\(gc.config)", gc.inliers.count, angDeg(gc.R!, R2), tdegc))
+        // planar scene -> homography, pose from H
         let (q1, q2, mq, _) = scene(planar: true, noise: 0.5, outlier: 0.2, n: 200)
         let gp = calibrated(q1, q2, matches: mq, lens: lens, o, seed: 3)
-        try expect(gp.config == .planar && angDeg(gp.R!, R2) < 0.5, String(format: "scena płaska: %@, obrót z H %.3f°", "\(gp.config)", gp.R.map { angDeg($0, R2) } ?? -1))
-        // czysty obrót -> panoramiczna
+        try expect(gp.config == .planar && angDeg(gp.R!, R2) < 0.5, String(format: "planar scene: %@, rotation from H %.3f°", "\(gp.config)", gp.R.map { angDeg($0, R2) } ?? -1))
+        // pure rotation -> panoramic
         var r1 = [P2](), r2 = [P2](), mr = [(UInt32, UInt32)]()
         while r1.count < 150 { let X: V3 = (2 * u() - 1, 2 * u() - 1, 3 + 2 * u())
             guard let a = project(X, I3, (0, 0, 0)), let b = project(X, rotY(8 * .pi / 180), (0, 0, 0)) else { continue }
             r1.append(a); r2.append(b); mr.append((UInt32(r1.count - 1), UInt32(r2.count - 1))) }
         let gr = calibrated(r1, r2, matches: mr, lens: lens, o, seed: 4)
-        try expect(gr.config == .panoramic, "czysty obrót: \(gr.config)")
-        // znak wodny: inliery tylko na obrzeżu z jednakowym przesunięciem
+        try expect(gr.config == .panoramic, "pure rotation: \(gr.config)")
+        // watermark: inliers only on the border with a uniform translation
         var w1 = [P2](), w2 = [P2](), mw = [(UInt32, UInt32)]()
         for i in 0..<60 { let p: P2 = i % 2 == 0 ? (20 + 40 * u(), 20 + 900 * u()) : (1200 + 60 * u(), 20 + 900 * u()); w1.append(p); w2.append((p.0 + 1, p.1 + 1)); mw.append((UInt32(i), UInt32(i))) }
         let gw = uncalibrated(w1, w2, matches: mw, lens: lens, o, seed: 5)
-        try expect(gw.config == .watermark, "znak wodny: \(gw.config)")
-        // to samo wsadowo z próbkowaniem na GPU (Ransac.swift): te same konfiguracje i pozy
+        try expect(gw.config == .watermark, "watermark: \(gw.config)")
+        // the same in batch with sampling on the GPU (Ransac.swift): same configurations and poses
         let gb = verifyBatch([(p1, p2, m), (q1, q2, mq), (r1, r2, mr), (w1, w2, mw)], lens: lens, calibrated: false, o, seeds: [1, 3, 4, 5])
         let gc2 = verifyBatch([(p1, p2, m), (q1, q2, mq), (r1, r2, mr)], lens: lens, calibrated: true, o, seeds: [2, 3, 4])
         let goodB = gb[0].inliers.filter { inSet.contains(UInt64($0.0) << 32 | UInt64($0.1)) }.count
         try expect(gb[0].config == .uncalibrated && goodB >= nIn * 95 / 100 && gb[0].inliers.count - goodB <= nIn / 50 && angDeg(gb[0].R!, R2) < 0.3
-                   && gb[1].config == .planar && gb[2].config == .panoramic && gb[3].config == .watermark,   // z pozą: płaska/panoramiczna rozstrzygnięta
-                   "GPU, nieskalibrowane: \(gb.map { "\($0.config)" }), inlierów \(gb[0].inliers.count) (prawdziwych \(goodB)/\(nIn)), obrót \(String(format: "%.3f", angDeg(gb[0].R!, R2)))°")
+                   && gb[1].config == .planar && gb[2].config == .panoramic && gb[3].config == .watermark,   // with pose: planar/panoramic resolved
+                   "GPU, uncalibrated: \(gb.map { "\($0.config)" }), inliers \(gb[0].inliers.count) (true \(goodB)/\(nIn)), rotation \(String(format: "%.3f", angDeg(gb[0].R!, R2)))°")
         try expect(gc2[0].config == .calibrated && angDeg(gc2[0].R!, R2) < 0.3 && gc2[1].config == .planar && gc2[2].config == .panoramic,
-                   "GPU, skalibrowane: \(gc2.map { "\($0.config)" }), obrót \(String(format: "%.3f", angDeg(gc2[0].R!, R2)))°")
-        print("sprawdziany geometrii: \(ok) ok")
+                   "GPU, calibrated: \(gc2.map { "\($0.config)" }), rotation \(String(format: "%.3f", angDeg(gc2[0].R!, R2)))°")
+        print("geometry checks: \(ok) ok")
     }
 }

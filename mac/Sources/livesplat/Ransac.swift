@@ -1,9 +1,9 @@
-// RANSAC na GPU (Metal) dla geometrii dwóch widoków - faza próbkowania LO-RANSAC-a z Geom.swift dla wielu par naraz: grupa wątków na
-// parę, każdy wątek losuje próbki minimalne (7-punktowy F, 4-punktowy H DLT, 8-punktowy E na promieniach), liczy model i jego
-// wsparcie (M-estymator: suma uciętych kwadratów residuów Sampsona / przeniesienia), grupa zostawia najlepszy model rundy.
-// Rundy po 2048 hipotez na parę aż do dynamicznej liczby prób (z udziału inlierów, jak w loransac). Optymalizacja lokalna
-// najlepszego modelu (8-punktowy / DLT na inlierach, do 10 kroków) i maska inlierów dalej na CPU (Geom.localOpt), równolegle.
-// Punkty F/H normalizowane Hartleyem na parę (float32), model odnormalizowany przed oceną w pikselach - te same residua co na CPU.
+// RANSAC on the GPU (Metal) for two-view geometry - the sampling phase of the LO-RANSAC from Geom.swift for many pairs at once: one threadgroup per
+// pair, each thread draws minimal samples (7-point F, 4-point H DLT, 8-point E on rays), computes the model and its
+// support (M-estimator: sum of truncated squared Sampson / transfer residuals), the group keeps the best model of the round.
+// Rounds of 2048 hypotheses per pair up to a dynamic number of trials (from the inlier ratio, as in loransac). Local optimization
+// of the best model (8-point / DLT on inliers, up to 10 steps) and the inlier mask stay on the CPU (Geom.localOpt), in parallel.
+// F/H points Hartley-normalized per pair (float32), model denormalized before scoring in pixels - the same residuals as on the CPU.
 import Foundation
 import Metal
 
@@ -13,9 +13,9 @@ enum Ransac {
     typealias M3 = Geom.M3
     enum Kind { case f, h, e }
 
-    struct PInfo { var off: UInt32, n: UInt32, seed: UInt32, pad: UInt32; var T1: SIMD4<Float>; var T2: SIMD4<Float> }   // 48 B jak w kernelu
-    static let BEST = 16                                                         // floatów na wynik pary: score, nin, 2 wolne, 9 modelu, 3 wolne
-    static let HPT = 8, TG = 256                                                 // hipotez na wątek, wątków w grupie -> 2048 hipotez na rundę
+    struct PInfo { var off: UInt32, n: UInt32, seed: UInt32, pad: UInt32; var T1: SIMD4<Float>; var T2: SIMD4<Float> }   // 48 B as in the kernel
+    static let BEST = 16                                                         // floats per pair result: score, nin, 2 unused, 9 model, 3 unused
+    static let HPT = 8, TG = 256                                                 // hypotheses per thread, threads per group -> 2048 hypotheses per round
 
     static let src = """
     #include <metal_stdlib>
@@ -25,7 +25,7 @@ enum Ransac {
     inline float cbrt(float x) { return x < 0 ? -pow(-x, 1.0f / 3) : pow(x, 1.0f / 3); }
     inline uint hsh(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
 
-    // przestrzeń zerowa r×9 (eliminacja Gaussa z wyborem elementu głównego): k wektorów z kolumn wolnych; 0 gdy rząd != 9 - k
+    // null space of r×9 (Gaussian elimination with pivoting): k vectors from free columns; 0 when rank != 9 - k
     inline int nullspace(thread float* A, int r, thread float* N, int k) {
         int pivcol[8]; int rank = 0;
         for (int c = 0; c < 9 && rank < r; c++) {
@@ -49,7 +49,7 @@ enum Ransac {
         }
         return kk;
     }
-    // pierwiastki rzeczywiste x³ + c2 x² + c1 x + c0 (jak Geom.cubicRoots, z krokiem Newtona)
+    // real roots of x³ + c2 x² + c1 x + c0 (like Geom.cubicRoots, with a Newton step)
     inline int cubic(float c2, float c1, float c0, thread float* out) {
         float c2o3 = c2 / 3, a = c1 - c2 * c2o3, b = (2 * c2 * c2 * c2 - 9 * c2 * c1) / 27 + c0, c = b * b / 4 + a * a * a / 27;
         int n = 0;
@@ -59,7 +59,7 @@ enum Ransac {
         for (int i = 0; i < n; i++) { float x = out[i], x2 = x * x, dn = 3 * x2 + 2 * c2 * x + c1; if (dn != 0) out[i] = x - (x2 * x + c2 * x2 + c1 * x + c0) / dn; }
         return n;
     }
-    // 7-punktowy F (punkty znormalizowane) -> do 3 macierzy wierszowo, unormowane
+    // 7-point F (normalized points) -> up to 3 matrices row-major, normalized
     inline int f7(thread const float2* p1, thread const float2* p2, thread float* out) {
         float A[63];
         for (int i = 0; i < 7; i++) { float x1 = p1[i].x, y1 = p1[i].y, x2 = p2[i].x, y2 = p2[i].y;
@@ -122,7 +122,7 @@ enum Ransac {
             if (r <= maxRes) { k++; s += r; } else s += maxRes; }
         score = s; nin = k;
     }
-    // rozkład własny symetrycznej 3×3 (Jacobi): wartości i wektory w kolumnach V
+    // eigendecomposition of a symmetric 3×3 (Jacobi): values and vectors in the columns of V
     inline void eig3(thread float* A, thread float* V) {
         for (int i = 0; i < 9; i++) V[i] = (i % 4 == 0) ? 1.0f : 0.0f;
         for (int sweep = 0; sweep < 10; sweep++) {
@@ -136,12 +136,12 @@ enum Ransac {
             }
         }
     }
-    // rzut na macierz rzędu 2 (s₃ = 0) jak Geom.e8: E = s₀ u₀ v₀ᵀ + s₁ u₁ v₁ᵀ
+    // projection onto a rank-2 matrix (s₃ = 0) like Geom.e8: E = s₀ u₀ v₀ᵀ + s₁ u₁ v₁ᵀ
     inline void rank2(thread float* E) {
         float A[9], V[9];
         for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) { float s = 0; for (int k = 0; k < 3; k++) s += E[3 * k + i] * E[3 * k + j]; A[3 * i + j] = s; }
         eig3(A, V);
-        int o0 = 0, o1 = 1, o2 = 2;                                           // dwa największe
+        int o0 = 0, o1 = 1, o2 = 2;                                           // two largest
         float l0 = A[0], l1 = A[4], l2 = A[8];
         if (l0 < l1) { int t = o0; o0 = o1; o1 = t; float tl = l0; l0 = l1; l1 = tl; }
         if (l1 < l2) { int t = o1; o1 = o2; o2 = t; float tl = l1; l1 = l2; l2 = tl; }
@@ -242,11 +242,11 @@ enum Ransac {
     static let gpu = GPU.shared
     static var loaded = false
 
-    /// Wynik próbkowania pary: najlepszy model (wierszowo), inliery, wynik (suma uciętych residuów), liczba prób.
+    /// Sampling result for a pair: best model (row-major), inliers, score (sum of truncated residuals), number of trials.
     struct Raw { var model: M3? = nil; var nin = 0; var score = Double.greatestFiniteMagnitude; var trials = 0 }
 
-    /// Faza próbkowania dla wszystkich par: data[i] = punkty pary (F/H: float4 x1 y1 x2 y2 w pikselach; E: 2 × float4 promienie),
-    /// n[i] par punktów, opts[i] (maxError w jednostkach danych), seeds[i]; rundy aż do dynamicznej liczby prób każdej pary.
+    /// Sampling phase for all pairs: data[i] = the pair's points (F/H: float4 x1 y1 x2 y2 in pixels; E: 2 × float4 rays),
+    /// n[i] point pairs, opts[i] (maxError in data units), seeds[i]; rounds up to the dynamic number of trials of each pair.
     static func sample(_ kind: Kind, data: [SIMD4<Float>], n: [Int], opts: [Geom.RansacOpts], seeds: [UInt64], norm: [(SIMD4<Float>, SIMD4<Float>)]? = nil) -> [Raw] {
         if !loaded { try! gpu.load(src); loaded = true }
         let np = n.count, minSamples = kind == .f ? 7 : kind == .h ? 4 : 8, stride = kind == .e ? 2 : 1
@@ -269,7 +269,7 @@ enum Ransac {
             let active = (0..<np).filter { !done[$0] }
             if active.isEmpty { break }
             let bAct = gpu.buf(active.map { UInt32($0) }), bOut = gpu.zeros(4 * BEST * active.count)
-            // maxRes wspólny dla rundy: pary o innym progu w osobnych wywołaniach (tu: ten sam próg dla wszystkich par danego rodzaju)
+            // maxRes shared per round: pairs with a different threshold go in separate calls (here: the same threshold for all pairs of a given kind)
             let maxRes = Float(opts[active[0]].maxError * opts[active[0]].maxError)
             gpu.runGroups(name, active.count, TG, [bData, bInfo, bAct, round, maxRes, UInt32(HPT), bOut])
             let res = bOut.contents().assumingMemoryBound(to: Float.self)
@@ -285,7 +285,7 @@ enum Ransac {
         return out
     }
 
-    /// Normalizacja Hartleya pary (jak Geom.normalize): (s, cx, cy, 0) dla obu obrazów.
+    /// Hartley normalization of a pair (like Geom.normalize): (s, cx, cy, 0) for both images.
     static func hartley(_ p: [P2]) -> SIMD4<Float> {
         let n = Double(p.count); var cx = 0.0, cy = 0.0
         for q in p { cx += q.0; cy += q.1 }; cx /= n; cy /= n
@@ -293,7 +293,7 @@ enum Ransac {
         return SIMD4<Float>(Float(rms > 0 ? 2.0.squareRoot() / rms : 1), Float(cx), Float(cy), 0)
     }
 
-    /// F dla wielu par: próbkowanie na GPU + optymalizacja lokalna na CPU (równolegle); wynik jak Geom.ransacF.
+    /// F for many pairs: sampling on the GPU + local optimization on the CPU (in parallel); result like Geom.ransacF.
     static func F(_ pairs: [([P2], [P2])], opts: [Geom.RansacOpts], seeds: [UInt64]) -> [Geom.Report<M3>] {
         var data = [SIMD4<Float>](); data.reserveCapacity(pairs.reduce(0) { $0 + $1.0.count })
         var norm = [(SIMD4<Float>, SIMD4<Float>)]()
@@ -327,7 +327,7 @@ enum Ransac {
         }
         return out
     }
-    /// E na promieniach; opts[i].maxError w pikselach (dzielone przez f jak Geom.ransacE).
+    /// E on rays; opts[i].maxError in pixels (divided by f like Geom.ransacE).
     static func E(_ pairs: [([V3], [V3])], f: Double, opts: [Geom.RansacOpts], seeds: [UInt64]) -> [Geom.Report<M3>] {
         var data = [SIMD4<Float>]()
         for (r1, r2) in pairs { for i in 0..<r1.count { data.append(SIMD4<Float>(Float(r1[i].0), Float(r1[i].1), Float(r1[i].2), 0)); data.append(SIMD4<Float>(Float(r2[i].0), Float(r2[i].1), Float(r2[i].2), 0)) } }

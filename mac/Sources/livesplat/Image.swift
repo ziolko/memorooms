@@ -1,19 +1,19 @@
-// Obrazy 8-bitowe w pamięci (BGR jak OpenCV, wiersz po wierszu) i podstawowe operacje kroków: zapis / odczyt JPEG i PNG (ImageIO),
-// skala szarości, zmniejszanie uśrednianiem bloków (INTER_AREA przy całkowitej skali), wariancja laplasjanu (ostrość).
+// 8-bit in-memory images (BGR like OpenCV, row by row) and basic step operations: JPEG and PNG write / read (ImageIO),
+// grayscale, downscaling by block averaging (INTER_AREA at an integer scale), variance of the Laplacian (sharpness).
 import CoreGraphics
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
 struct Image8 {
-    var w: Int, h: Int, c: Int                                                  // c = 1 (szarość) albo 3 (BGR)
+    var w: Int, h: Int, c: Int                                                  // c = 1 (grayscale) or 3 (BGR)
     var px: [UInt8]
 
     init(w: Int, h: Int, c: Int, fill: UInt8 = 0) {
         self.w = w; self.h = h; self.c = c; px = [UInt8](repeating: fill, count: w * h * c)
     }
 
-    /// Szarość jak cv2.cvtColor(BGR2GRAY): Y = 0.299 R + 0.587 G + 0.114 B (stałoprzecinkowo, 14 bitów).
+    /// Grayscale like cv2.cvtColor(BGR2GRAY): Y = 0.299 R + 0.587 G + 0.114 B (fixed point, 14 bits).
     func gray() -> Image8 {
         if c == 1 { return self }
         var g = Image8(w: w, h: h, c: 1)
@@ -28,14 +28,14 @@ struct Image8 {
         return g
     }
 
-    /// Wiersze y0..<y1.
+    /// Rows y0..<y1.
     func rows(_ y0: Int, _ y1: Int) -> Image8 {
         var o = Image8(w: w, h: y1 - y0, c: c)
         o.px = Array(px[(y0 * w * c)..<(y1 * w * c)])
         return o
     }
 
-    /// Zmniejszenie o całkowity współczynnik f: średnia bloku f×f z zaokrągleniem (jak cv2.INTER_AREA przy skali całkowitej).
+    /// Downscale by an integer factor f: mean of each f×f block with rounding (like cv2.INTER_AREA at an integer scale).
     func shrink(_ f: Int) -> Image8 {
         let ow = w / f, oh = h / f, n = f * f
         var o = Image8(w: ow, h: oh, c: c)
@@ -51,7 +51,7 @@ struct Image8 {
         return o
     }
 
-    /// Wariancja laplasjanu szarości (jądro [0 1 0; 1 -4 1; 0 1 0], brzeg odbity bez powtórzenia jak cv2.BORDER_REFLECT_101).
+    /// Variance of the grayscale Laplacian (kernel [0 1 0; 1 -4 1; 0 1 0], border reflected without repetition like cv2.BORDER_REFLECT_101).
     func laplacianVar() -> Double {
         let g = gray(); var s = 0.0, s2 = 0.0
         func at(_ x: Int, _ y: Int) -> Double {
@@ -84,17 +84,17 @@ struct Image8 {
         let png = path.hasSuffix(".png")
         guard let dst = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL,
                                                         (png ? UTType.png : UTType.jpeg).identifier as CFString, 1, nil) else {
-            throw Fail("nie da się zapisać \(path)")
+            throw Fail("cannot write \(path)")
         }
         CGImageDestinationAddImage(dst, cgImage(), png ? nil : [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
-        if !CGImageDestinationFinalize(dst) { throw Fail("zapis \(path) nieudany") }
+        if !CGImageDestinationFinalize(dst) { throw Fail("writing \(path) failed") }
     }
 
-    /// Odczyt pliku obrazu (JPEG, PNG, ...) przez ImageIO jako BGR (c = 3) albo szarość (c = 1).
-    /// (8.11: JPEG wcześniej przez libjpeg-turbo, bit w bit jak OpenCV / Pillow w stage3; ImageIO różni się o ±1-2 poziomy.)
+    /// Reads an image file (JPEG, PNG, ...) via ImageIO as BGR (c = 3) or grayscale (c = 1).
+    /// (2026-11-08: JPEG previously via libjpeg-turbo, bit-for-bit like OpenCV / Pillow in stage3; ImageIO differs by ±1-2 levels.)
     static func read(_ path: String, channels: Int = 3) throws -> Image8 {
         guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-              let im = CGImageSourceCreateImageAtIndex(src, 0, nil) else { throw Fail("nie da się odczytać \(path)") }
+              let im = CGImageSourceCreateImageAtIndex(src, 0, nil) else { throw Fail("cannot read \(path)") }
         let w = im.width, h = im.height
         if channels == 1 {
             var o = Image8(w: w, h: h, c: 1)
@@ -114,7 +114,7 @@ struct Image8 {
 }
 
 extension Image8 {
-    /// Zapis JPEG przez ImageIO, jakość 0-100.
+    /// Writes JPEG via ImageIO, quality 0-100.
     func writeJPEG(_ path: String, quality: Int = 95) throws { try write(path, quality: Double(quality) / 100) }
 }
 

@@ -1,4 +1,4 @@
-// Generator losowy wspólny ze stage3 (stage3/lib/rng.py): SplitMix64, te same ciągi prób w Pythonie i w Swifcie.
+// Random generator shared with stage3 (stage3/lib/rng.py): SplitMix64, the same sample sequences in Python and in Swift.
 import Foundation
 
 struct SplitMix {
@@ -11,14 +11,14 @@ struct SplitMix {
         return z ^ (z >> 31)
     }
 
-    /// k różnych indeksów < n w kolejności losowania.
+    /// k distinct indices < n in draw order.
     mutating func distinct(_ n: Int, _ k: Int) -> [Int] {
         var out = [Int]()
         while out.count < k { let i = Int(next() % UInt64(n)); if !out.contains(i) { out.append(i) } }
         return out
     }
 
-    /// n liczb z rozkładu normalnego (Box-Muller z par, tylko cos) jak stage3/lib/rng.py normals.
+    /// n numbers from the normal distribution (Box-Muller from pairs, cos only) like stage3/lib/rng.py normals.
     mutating func normals(_ n: Int) -> [Float] {
         (0..<n).map { _ in
             let u1 = (Double(next() >> 11) + 1) / 9007199254740992.0, u2 = Double(next() >> 11) / 9007199254740992.0
@@ -26,7 +26,7 @@ struct SplitMix {
         }
     }
 
-    /// Fisher-Yates od końca: j = next() % (i + 1) (jak rng.py permutation).
+    /// Fisher-Yates from the end: j = next() % (i + 1) (like rng.py permutation).
     mutating func permutation<T>(_ a0: [T]) -> [T] {
         var a = a0
         if a.count < 2 { return a }

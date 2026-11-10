@@ -1,12 +1,12 @@
-// Krok 9 (stage3/steps/s09_depth_cons.py): spójna głębia wszystkich klatek naraz. Dla każdej dobrej klatki gładka poprawka log-głębi
-// c_k (siatka GW×GH punktów kontrolnych, interpolacja dwuliniowa), liczona wspólnie (Adam, pełna partia, IT iteracji):
-//   - punkty: log(z_k·e^c_k) = log(z_punktu) w pikselach punktów COLMAP klatki, Cauchy SP;
-//   - zgodność par: piksel klatki i -> 3D -> klatka j: log(głębokość w j) = log(z_j·e^c_j) w trafionym pikselu, Cauchy SC, bramka GATE;
-//     pary: sąsiedzi w czasie (±4, ±12) i z innych okrążeń (położenie < PAIR_D m, kierunek < PAIR_A°, odstęp > 60 klatek);
-//   - gładkość siatki (W_SM) i słaby prior c = 0 (W_0).
-// Próbki pikseli i punktów losowane SplitMix64 jak w Pythonie; gradienty policzone ręcznie (te same co autograd torch, łącznie z drogą
-// przez położenie trafionego piksela w klatce j). Zapis <D>/session/depth/da3c/<klatka>.bin (uint16 mm + bajt źródła: 2 = punkt COLMAP
-// w promieniu SRC_R px, 1 = głębia interpolowana).
+// Step 9 (stage3/steps/s09_depth_cons.py): consistent depth for all frames at once. For each good frame a smooth log-depth correction
+// c_k (grid of GW×GH control points, bilinear interpolation), computed jointly (Adam, full batch, IT iterations):
+//   - points: log(z_k·e^c_k) = log(z_point) at the pixels of the frame's COLMAP points, Cauchy SP;
+//   - pair agreement: pixel of frame i -> 3D -> frame j: log(depth in j) = log(z_j·e^c_j) at the hit pixel, Cauchy SC, gate GATE;
+//     pairs: temporal neighbors (±4, ±12) and from other loops (position < PAIR_D m, direction < PAIR_A°, gap > 60 frames);
+//   - grid smoothness (W_SM) and a weak prior c = 0 (W_0).
+// Pixel and point samples drawn with SplitMix64 like in Python; gradients computed by hand (same as torch autograd, including the path
+// through the position of the hit pixel in frame j). Writes <D>/session/depth/da3c/<frame>.bin (uint16 mm + source byte: 2 = COLMAP point
+// within radius SRC_R px, 1 = interpolated depth).
 import Foundation
 import Metal
 
@@ -20,7 +20,7 @@ enum DepthCons {
     using namespace metal;
     struct P { int W, H, GW, GH; float fx, fy, cx, cy, sc, sp, gate; };
 
-    // c_f(u, v): siatka f, u, v w pikselach mapy; wagi i indeksy 4 węzłów, pochodne względem u, v (0 przy obcięciu jak torch.clamp)
+    // c_f(u, v): grid f, u, v in map pixels; weights and indices of 4 nodes, derivatives w.r.t. u, v (0 when clamped, like torch.clamp)
     inline float field(device const float* G, constant P& p, int f, float u, float v, thread int* id, thread float* w, thread float& du, thread float& dv) {
         float gx0 = u / p.W * (p.GW - 1), gy0 = v / p.H * (p.GH - 1);
         float hx = p.GW - 1 - 1e-4f, hy = p.GH - 1 - 1e-4f;
@@ -35,7 +35,7 @@ enum DepthCons {
         return w[0] * g0 + w[1] * g1 + w[2] * g2 + w[3] * g3;
     }
 
-    // para (i, j, p): reszta r, ok; mode 1: gradient do siatek (bez normalizacji), suma straty i liczba ok
+    // pair (i, j, p): residual r, ok; mode 1: gradient into grids (unnormalized), loss sum and ok count
     kernel void pairs(device const int* S [[buffer(0)]], device const float* Z [[buffer(1)]], device const float* G [[buffer(2)]],
                       device const float* M [[buffer(3)]], device const float* Mi [[buffer(4)]], constant P& p [[buffer(5)]],
                       device float* R [[buffer(6)]], device uchar* OK [[buffer(7)]], device atomic_float* dG [[buffer(8)]],
@@ -68,7 +68,7 @@ enum DepthCons {
         atomic_fetch_add_explicit(&acc[0], log(1 + (r / p.sc) * (r / p.sc)), memory_order_relaxed);
         atomic_fetch_add_explicit(&acc[1], 1.0f, memory_order_relaxed);
         float g = 2 * r / (p.sc * p.sc + r * r);
-        // dr/dzi: log q i położenie trafionego piksela w j (u2, v2 przez q i Y)
+        // dr/dzi: log q and the position of the hit pixel in j (u2, v2 via q and Y)
         float du2 = (u2 >= 0 && u2 <= p.W - 1e-3f) ? p.fx * (A.x * q - Y.x * A.z) / (q * q) : 0;
         float dv2 = (v2 >= 0 && v2 <= p.H - 1e-3f) ? p.fy * (A.y * q - Y.y * A.z) / (q * q) : 0;
         float dfj_dzi = duj * du2 + dvj * dv2;
@@ -99,7 +99,7 @@ enum DepthCons {
         for (int k = 0; k < 4; k++) atomic_fetch_add_explicit(&dG[id[k]], g * w[k], memory_order_relaxed);
     }
 
-    // gradient całkowity (pary / liczba, punkty / liczba, gładkość, prior) i krok Adama (jak torch.optim.Adam, lr 0.01)
+    // total gradient (pairs / count, points / count, smoothness, prior) and an Adam step (like torch.optim.Adam, lr 0.01)
     kernel void adam(device float* G [[buffer(0)]], device float* dGp [[buffer(1)]], device float* dGq [[buffer(2)]],
                      device float* acc [[buffer(3)]], device float* m1 [[buffer(4)]], device float* m2 [[buffer(5)]],
                      constant P& p [[buffer(6)]], constant int& N [[buffer(7)]], constant int& t [[buffer(8)]],
@@ -114,7 +114,7 @@ enum DepthCons {
         if (x > 0) gs += 2 * (G[k] - G[k - 1]) / n2;
         if (x < p.GW - 1) gs -= 2 * (G[k + 1] - G[k]) / n2;
         g += cs * gs + w0 / (p.sc * p.sc) * 2 * G[k] / (float(N) * p.GH * p.GW);
-        if (y < p.GH - 1) sm[k] = (G[k + p.GW] - G[k]) * (G[k + p.GW] - G[k]) / n1; else sm[k] = 0;   // do raportu gładkości
+        if (y < p.GH - 1) sm[k] = (G[k + p.GW] - G[k]) * (G[k + p.GW] - G[k]) / n1; else sm[k] = 0;   // for the smoothness report
         if (x < p.GW - 1) sm[k] += (G[k + 1] - G[k]) * (G[k + 1] - G[k]) / n2;
         float b1 = 0.9f, b2 = 0.999f;
         m1[k] = b1 * m1[k] + (1 - b1) * g; m2[k] = b2 * m2[k] + (1 - b2) * g * g;
@@ -136,11 +136,11 @@ enum DepthCons {
         var Z = [Float](repeating: 0, count: N * W * H)
         for (i, im) in ims.enumerated() {
             let z = try Split.readDepth("\(IN)/\(im.name.dropLast(4)).bin", W0 * H0)
-            for y in 0..<H { for x in 0..<W { Z[i * W * H + y * W + x] = z[(y * DS + DS / 2) * W0 + x * DS + DS / 2] } }   // środek bloku DS×DS
+            for y in 0..<H { for x in 0..<W { Z[i * W * H + y * W + x] = z[(y * DS + DS / 2) * W0 + x * DS + DS / 2] } }   // center of the DS×DS block
         }
         let M = ims.map { $0.c2w }
         let C = M.map { [$0[3], $0[7], $0[11]] }, Vd = M.map { [$0[2], $0[6], $0[10]] }
-        // pary
+        // pairs
         var pairs = Set<[Int]>()
         for i in 0..<N {
             for d in [4, 12] where i + d < N { pairs.insert([i, i + d]); pairs.insert([i + d, i]) }
@@ -152,7 +152,7 @@ enum DepthCons {
             for (_, j) in cand.sorted(by: { $0.0 < $1.0 }).prefix(NPAIR) { pairs.insert([i, j]); pairs.insert([j, i]) }
         }
         let pl = pairs.sorted { $0[0] != $1[0] ? $0[0] < $1[0] : $0[1] < $1[1] }
-        print("klatek \(N), par \(pl.count) (w tym z innych okrążeń \(pl.filter { abs($0[0] - $0[1]) > 60 }.count))")
+        print("frames \(N), pairs \(pl.count) (of which from other loops \(pl.filter { abs($0[0] - $0[1]) > 60 }.count))")
         let valid = (0..<N).map { i in (0..<(W * H)).filter { Z[i * W * H + $0] > 0 } }
         var rng = SplitMix(0)
         func samples(_ n: Int) -> [Int32] {
@@ -178,7 +178,7 @@ enum DepthCons {
         var prm = Params(W: Int32(W), H: Int32(H), GW: Int32(GW), GH: Int32(GH), fx: Kd[0], fy: Kd[1], cx: Kd[2], cy: Kd[3], sc: SC, sp: SP, gate: GATE)
         let P = gpu.dev.makeBuffer(bytes: &prm, length: MemoryLayout<Params>.stride, options: .storageModeShared)!
         let Mf = M.flatMap { m in (0..<12).map { Float(m[$0]) } }
-        let Mif = M.flatMap { m -> [Float] in                                   // odwrotność w Double, potem Float (jak np.linalg.inv -> float32)
+        let Mif = M.flatMap { m -> [Float] in                                   // inverse in Double, then Float (like np.linalg.inv -> float32)
             let R: M3 = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], c = [m[3], m[7], m[11]], Rt = tr(R), t = scale(mv(Rt, c), -1)
             return [Rt[0][0], Rt[0][1], Rt[0][2], t[0], Rt[1][0], Rt[1][1], Rt[1][2], t[1], Rt[2][0], Rt[2][1], Rt[2][2], t[2]].map { Float($0) }
         }
@@ -200,10 +200,10 @@ enum DepthCons {
             let rp = rP.floats(nPE), okp = UnsafeBufferPointer(start: okP.ptr(UInt8.self), count: nPE)
             let ap = (0..<nPE).filter { okp[$0] != 0 }.map { Double(abs(rp[$0])) }
             func q(_ x: [Double], _ f: Double) -> Double { let s = x.sorted(); let pos = f * Double(s.count - 1); let i = Int(pos); return i + 1 < s.count ? s[i] + (s[i + 1] - s[i]) * (pos - Double(i)) : s[i] }
-            print(String(format: "%@: rozjazd par mediana %.2f %%, p90 %.2f %% (z innych okrążeń %.2f %%, p90 %.2f %%), w bramce %.0f %%; punkty: mediana |Δ| %.2f %%",
+            print(String(format: "%@: pair mismatch median %.2f %%, p90 %.2f %% (from other loops %.2f %%, p90 %.2f %%), within gate %.0f %%; points: median |Δ| %.2f %%",
                          tag, q(a, 0.5) * 100, q(a, 0.9) * 100, q(cr, 0.5) * 100, q(cr, 0.9) * 100, Double(a.count) / Double(nEv) * 100, q(ap, 0.5) * 100))
         }
-        report("przed")
+        report("before")
         for it in 0..<IT {
             memset(acc.contents(), 0, 16)
             gpu.batch { c in
@@ -214,12 +214,12 @@ enum DepthCons {
             if it % 25 == 0 { Progress.report(Double(it) / Double(IT)) }
             if it % 250 == 0 || it == IT - 1 {
                 let a = acc.floats(4), g = G.floats(nG).map { abs($0) }.sorted(), s = sm.floats(nG).reduce(0, +)
-                print(String(format: "it %d: pary %.3f, punkty %.3f, gładkość %.2e, |c| p95 %.1f %%; %.0f s", it, a[0] / max(a[1], 1), a[2] / max(a[3], 1), s,
+                print(String(format: "it %d: pairs %.3f, points %.3f, smoothness %.2e, |c| p95 %.1f %%; %.0f s", it, a[0] / max(a[1], 1), a[2] / max(a[3], 1), s,
                              g[Int(0.95 * Double(nG - 1))] * 100, Date().timeIntervalSince(t0)))
             }
         }
-        report("po")
-        // zapis w pełnej rozdzielczości: poprawka w górę dwuliniowo (align_corners), bajt źródła z promienia SRC_R wokół punktów
+        report("after")
+        // write at full resolution: correction upscaled bilinearly (align_corners), source byte from radius SRC_R around points
         try FileManager.default.createDirectory(atPath: OUT, withIntermediateDirectories: true)
         let Gv = G.floats(nG)
         for (i, im) in ims.enumerated() {
@@ -237,7 +237,7 @@ enum DepthCons {
                         let gx = Float(x) * Float(GW - 1) / Float(W0 - 1); let x0 = min(Int(gx), GW - 2), ax = gx - Float(x0)
                         let b0 = i * GH * GW + y0 * GW + x0
                         let c = (1 - ax) * (1 - ay) * Gv[b0] + ax * (1 - ay) * Gv[b0 + 1] + (1 - ax) * ay * Gv[b0 + GW] + ax * ay * Gv[b0 + GW + 1]
-                        let v: Float = z[y * W0 + x] > 0 ? z[y * W0 + x] * exp(c) : 0           // Float32 jak numpy w Pythonie
+                        let v: Float = z[y * W0 + x] > 0 ? z[y * W0 + x] * exp(c) : 0           // Float32 like numpy in Python
                         zo[y * W0 + x] = UInt16(max(0, min(65535, v * 1000)))
                         cf[y * W0 + x] = v > 0 ? (src[y * W0 + x] ? 2 : 1) : 0
                     }
@@ -245,6 +245,6 @@ enum DepthCons {
             }
             try out.write(to: URL(fileURLWithPath: "\(OUT)/\(nm).bin"))
         }
-        print(String(format: "GOTOWE: %@: %d klatek; %.0f s", OUT, N, Date().timeIntervalSince(t0)))
+        print(String(format: "DONE: %@: %d frames; %.0f s", OUT, N, Date().timeIntervalSince(t0)))
     }
 }

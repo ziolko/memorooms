@@ -1,16 +1,16 @@
-// Krok 8 (stage3/steps/s08_split.py): ocena póz klatek i podział. Dla każdej klatki 2000 losowych pikseli (SplitMix64) z głębią da3p
-// rzutowane do co trzeciej klatki odległej w nagraniu o >= 40 (inne okrążenia); zgodność = udział widocznych punktów, których głębia
-// zgadza się z głębią sąsiada w 5 %. Dobra klatka: zgodność >= THR albo brak klatek do porównania. Trening na wszystkich dobrych.
-// Pozy odstające (7.11): klatka dalej niż max(OUT_K × mediana, OUT_M m) od mediany położeń kamer w symetrycznym oknie ±OUT_S s
-// (co najmniej OUT_N klatek z każdej strony) = błędna rejestracja SfM (47331177: skoki o 2-167 m, rozmazany korytarz) - wyłączona.
-// Zapis <D>/session/good_frames.json, <D>/session/split.json ({"train": [...]}). Rachunek w Float32 jak w Pythonie (MPS).
+// Step 8 (stage3/steps/s08_split.py): frame pose evaluation and split. For each frame, 2000 random pixels (SplitMix64) with da3p depth
+// projected into every third frame that is >= 40 apart in the recording (other loops); agreement = fraction of visible points whose depth
+// matches the neighbor's depth within 5 %. Good frame: agreement >= THR or no frames to compare with. Training on all good ones.
+// Outlier poses (2026-11-07): frame farther than max(OUT_K × median, OUT_M m) from the median of camera positions in a symmetric window ±OUT_S s
+// (at least OUT_N frames on each side) = wrong SfM registration (47331177: jumps of 2-167 m, smeared corridor) - excluded.
+// Writes <D>/session/good_frames.json, <D>/session/split.json ({"train": [...]}). Computation in Float32 like in Python (MPS).
 import Foundation
 
 enum Split {
     static let THR = 0.3
     static let OUT_S = 3.0, OUT_N = 3, OUT_K = 10.0, OUT_M = 1.0
 
-    /// Indeksy klatek o pozach odstających od lokalnej trasy (patrz nagłówek).
+    /// Indices of frames whose poses are outliers relative to the local trajectory (see header).
     static func poseOutliers(_ ims: [Session.Img]) -> [Int] {
         let n = ims.count, C = ims.map { [$0.c2w[3], $0.c2w[7], $0.c2w[11]] }, t = ims.map { $0.t }
         var dev = [Double?](repeating: nil, count: n)
@@ -29,9 +29,9 @@ enum Split {
 
     struct Good: Codable { let good: [String]; let agree: [String: Double?]; let thr: Double }
 
-    /// Mapa głębi .bin (uint16 mm + bajt źródła): głębia w metrach (Float).
+    /// Depth map .bin (uint16 mm + source byte): depth in meters (Float).
     static func readDepth(_ path: String, _ n: Int) throws -> [Float] {
-        guard let d = FileManager.default.contents(atPath: path) else { throw Fail("brak \(path)") }
+        guard let d = FileManager.default.contents(atPath: path) else { throw Fail("missing \(path)") }
         return d.withUnsafeBytes { b in (0..<n).map { Float(b.loadUnaligned(fromByteOffset: 2 * $0, as: UInt16.self)) / 1000 } }
     }
 
@@ -41,8 +41,8 @@ enum Split {
         let W = idx.tex[0], H = idx.tex[1], N = idx.images.count
         let fx = Float(idx.K[0]), fy = Float(idx.K[1]), cx = Float(idx.K[2]), cy = Float(idx.K[3])
         let Z = try idx.images.map { try readDepth("\(Se)/depth/da3p/\($0.name.dropLast(4)).bin", W * H) }
-        let M = idx.images.map { $0.c2w.map { Float($0) } }                     // c2w wierszami (4×4)
-        let Mi: [[Float]] = M.map { m in                                         // odwrotność: [Rᵀ | -Rᵀ c]
+        let M = idx.images.map { $0.c2w.map { Float($0) } }                     // c2w by rows (4×4)
+        let Mi: [[Float]] = M.map { m in                                         // inverse: [Rᵀ | -Rᵀ c]
             let R = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], c = [m[3], m[7], m[11]]
             var o = [Float](repeating: 0, count: 12)
             for i in 0..<3 { for j in 0..<3 { o[4 * i + j] = R[j][i] }; o[4 * i + 3] = -(R[0][i] * c[0] + R[1][i] * c[1] + R[2][i] * c[2]) }
@@ -81,7 +81,7 @@ enum Split {
         try JSONEncoder().encode(Good(good: good.map { idx.images[$0].name }, agree: ag, thr: THR)).write(to: URL(fileURLWithPath: "\(Se)/good_frames.json"))
         try JSONSerialization.data(withJSONObject: ["train": good]).write(to: URL(fileURLWithPath: "\(Se)/split.json"))
         let a = agr.compactMap { $0 }.sorted(); let pc = { (p: Double) in a.isEmpty ? .nan : a[Int(p * Double(a.count - 1))] }
-        print(String(format: "GOTOWE: zgodność p10/p50/p90 %.2f/%.2f/%.2f; bez porównania %d; pozy odstające %d%@; dobre klatki (>= %.1f): %d/%d", pc(0.1), pc(0.5), pc(0.9),
+        print(String(format: "DONE: agreement p10/p50/p90 %.2f/%.2f/%.2f; without comparison %d; outlier poses %d%@; good frames (>= %.1f): %d/%d", pc(0.1), pc(0.5), pc(0.9),
                      N - a.count, outl.count, outl.isEmpty ? "" : " (" + outl.sorted().map { idx.images[$0].name } .joined(separator: ", ") + ")", THR, good.count, N))
     }
 }

@@ -1,8 +1,8 @@
-// Dopasowanie cech SIFT na GPU (6.11, pierwszy kawałek zastępowania COLMAP-a): dla każdej pary zdjęć pełny przegląd wszystkich par
-// deskryptorów - iloczyny skalarne liczb całkowitych (uint8, długość ~512) jak SiftCPUFeatureMatcher z cpu_brute_force_matcher
-// (COLMAP domyślnie szuka przybliżenie: faiss IVF, nprobe 8). Dla każdej cechy najlepszy i drugi sąsiad, odległość kątowa acos,
-// test ilorazu RATIO, odległość ≤ MAXD, sprawdzenie krzyżowe - progi i kolejność porównań jak FindBestMatchesBruteForce (sift.cc).
-// Wejście i wyjście: baza COLMAP-a (descriptors -> matches); weryfikacja geometryczna dalej w COLMAP (geometric_verifier).
+// SIFT feature matching on the GPU (2026-11-06, the first piece of replacing COLMAP): for every image pair an exhaustive scan of all
+// descriptor pairs - integer dot products (uint8, length ~512) like SiftCPUFeatureMatcher with cpu_brute_force_matcher
+// (by default COLMAP searches approximately: faiss IVF, nprobe 8). For each feature the best and second neighbor, angular distance acos,
+// RATIO test, distance ≤ MAXD, cross-check - thresholds and comparison order as in FindBestMatchesBruteForce (sift.cc).
+// Input and output: COLMAP database (descriptors -> matches); geometric verification afterwards in COLMAP (geometric_verifier).
 import Accelerate
 import Foundation
 import Metal
@@ -10,15 +10,15 @@ import SQLite3
 
 enum Match {
     static let RATIO: Float = 0.8, MAXD: Float = 0.7, NORM2: Float = 512 * 512
-    static let TILE = 64                                                      // wiersze A na grupę wątków (8 grup SIMD po 8)
+    static let TILE = 64                                                      // rows of A per threadgroup (8 SIMD groups of 8)
 
     static let src = """
     #include <metal_stdlib>
     using namespace metal;
-    // początek i liczba deskryptorów A, B; początek wyników wierszy A (na) i częściowych wyników kolumn B (płytki A × nb)
+    // start and count of descriptors A, B; start of A row results (na) and partial B column results (A tiles × nb)
     struct Pair { uint a, na, b, nb, out, part; };
-    // Najlepszy (indeks, iloczyn) i drugi iloczyn. Kolejność jak w COLMAP: indeksy rosnąco, zastąpienie tylko przy ostrym >,
-    // remis z najlepszym spycha go na drugie miejsce (test ilorazu wtedy odrzuca). Łączenie dwóch wyników: remis -> mniejszy indeks.
+    // Best (index, product) and second product. Order as in COLMAP: indices ascending, replacement only on strict >,
+    // a tie with the best pushes it to second place (the ratio test then rejects). Merging two results: tie -> smaller index.
     struct T2 { float b, s; int i; };
     inline void take(thread T2& t, float v, int i) { if (v > t.b) { t.s = t.b; t.b = v; t.i = i; } else if (v > t.s) t.s = v; }
     inline T2 merge(T2 x, T2 y) {
@@ -27,15 +27,15 @@ enum Match {
     }
     inline T2 shuf(T2 t, ushort m) { return T2{simd_shuffle_xor(t.b, m), simd_shuffle_xor(t.s, m), simd_shuffle_xor(t.i, m)}; }
 
-    // Grupa: 64 wiersze A (uchar4 -> half w pamięci grupy, potem w rejestrach: 8 na grupę SIMD) z całym B w płytkach po 32 kolumny
-    // wczytywanych do pamięci grupy. Każda płytka iloczynów służy obu kierunkom: wiersze A zbierają najlepsze kolumny, kolumny B
-    // najlepsze wiersze tej grupy (wynik częściowy, łączony w top2c). Wiersze/kolumny poza zdjęciem (zera) pomijane.
+    // Group: 64 rows of A (uchar4 -> half in threadgroup memory, then in registers: 8 per SIMD group) against all of B in tiles of 32 columns
+    // loaded into threadgroup memory. Each tile of products serves both directions: A rows collect their best columns, B columns
+    // the best rows of this group (a partial result, merged in top2c). Rows/columns beyond the image (zeros) are skipped.
     kernel void top2(device const uchar4* D [[buffer(0)]], device const Pair* P [[buffer(1)]], device int* oi [[buffer(2)]],
                      device float2* od [[buffer(3)]], device int* pi [[buffer(4)]], device float2* pd [[buffer(5)]],
                      uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint l [[thread_index_in_simdgroup]]) {
         const Pair p = P[g.y]; const uint r0 = g.x * 64; if (r0 >= p.na) return;
-        threadgroup half S[8][8 * 128], B[32 * 128];                          // S: wiersze A przy wczytaniu, potem iloczyny (float)
+        threadgroup half S[8][8 * 128], B[32 * 128];                          // S: A rows during loading, then products (float)
         threadgroup float* C = (threadgroup float*)&S[sg][0];
         for (uint i = l; i < 8 * 32; i += 32) {
             uint r = r0 + sg * 8 + i / 32; uchar4 v = r < p.na ? D[(ulong)(p.a + r) * 32 + i % 32] : uchar4(0);
@@ -62,19 +62,19 @@ enum Match {
             for (uint j = 0; j < 4; j++) simdgroup_store(acc[j], C + j * 8, 32);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint c = cq; c < cq + 8; c++) take(row, C[rr * 32 + c], int(c0 + c));
-            // kolumna cc: 8 wątków, każdy 8 wierszy grupy SIMD cs (rosnąco), łączenie przez xor 1, 2, 4
+            // column cc: 8 threads, each 8 rows of SIMD group cs (ascending), merged via xor 1, 2, 4
             threadgroup const float* Cs = (threadgroup const float*)&S[cs][0];
             T2 col = {0, 0, -1};
             for (uint r = 0; r < 8; r++) take(col, Cs[r * 32 + cc], int(r0 + cs * 8 + r));
             for (ushort m = 1; m <= 4; m <<= 1) col = merge(col, shuf(col, m));
             if (cs == 0 && c0 + cc < p.nb) { ulong o = p.part + (ulong)g.x * p.nb + c0 + cc; pi[o] = col.i; pd[o] = float2(col.b, col.s); }
         }
-        for (ushort m = 1; m <= 2; m <<= 1) row = merge(row, shuf(row, m));   // 4 wątki wiersza
+        for (ushort m = 1; m <= 2; m <<= 1) row = merge(row, shuf(row, m));   // 4 threads of a row
         const uint r = r0 + sg * 8 + rr;
         if (l % 4 == 0 && r < p.na) { oi[p.out + r] = row.i; od[p.out + r] = float2(row.b, row.s); }
     }
 
-    // Kolumny B: łączenie wyników częściowych płytek A po kolei (rosnące wiersze) -> wynik kierunku B -> A za wierszami A.
+    // B columns: merging partial results of A tiles in order (ascending rows) -> result of the B -> A direction after the A rows.
     kernel void top2c(device const Pair* P [[buffer(0)]], device int* oi [[buffer(1)]], device float2* od [[buffer(2)]],
                       device const int* pi [[buffer(3)]], device const float2* pd [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
         const Pair p = P[g.y]; const uint c = g.x; if (c >= p.nb) return;
@@ -84,12 +84,12 @@ enum Match {
     }
     """
 
-    /// Baza COLMAP-a: deskryptory wszystkich zdjęć, pary, zapis dopasowań.
+    /// COLMAP database: descriptors of all images, pairs, saving matches.
     final class DB {
         let db: OpaquePointer
         init(_ path: String) throws {
             var d: OpaquePointer?
-            guard sqlite3_open(path, &d) == SQLITE_OK, let d else { throw Fail("baza \(path)") }
+            guard sqlite3_open(path, &d) == SQLITE_OK, let d else { throw Fail("database \(path)") }
             db = d
         }
         deinit { sqlite3_close(db) }
@@ -105,19 +105,19 @@ enum Match {
             while sqlite3_step(s) == SQLITE_ROW { f(s) }
         }
 
-        /// Deskryptory: id zdjęcia -> (początek w tablicy, liczba); wszystkie po kolei w jednej tablicy uint8 (128 na cechę).
+        /// Descriptors: image id -> (start in array, count); all consecutively in one uint8 array (128 per feature).
         func descriptors() throws -> (data: [UInt8], at: [UInt32: (Int, Int)]) {
             var data = [UInt8](), at = [UInt32: (Int, Int)]()
             try rows("SELECT image_id, rows, cols, data FROM descriptors ORDER BY image_id") { s in
                 let id = UInt32(sqlite3_column_int64(s, 0)), n = Int(sqlite3_column_int64(s, 1))
-                precondition(n == 0 || sqlite3_column_int64(s, 2) == 128, "deskryptory nie SIFT 128")
+                precondition(n == 0 || sqlite3_column_int64(s, 2) == 128, "descriptors are not SIFT 128")
                 at[id] = (data.count / 128, n)
                 if n > 0, let b = sqlite3_column_blob(s, 3) { data.append(contentsOf: UnsafeRawBufferPointer(start: b, count: n * 128)) }
             }
             return (data, at)
         }
 
-        /// Cechy (x, y) każdego zdjęcia i nazwy zdjęć.
+        /// Features (x, y) of every image and image names.
         func keypoints() throws -> ([UInt32: [(Double, Double)]], [UInt32: String]) {
             var kp = [UInt32: [(Double, Double)]](), names = [UInt32: String]()
             try rows("SELECT image_id, name FROM images") { s in names[UInt32(sqlite3_column_int64(s, 0))] = String(cString: sqlite3_column_text(s, 1)) }
@@ -130,15 +130,15 @@ enum Match {
             for id in names.keys where kp[id] == nil { kp[id] = [] }
             return (kp, names)
         }
-        /// Jedyna kamera bazy: wymiary, parametry (OPENCV: 8), flaga znanej ogniskowej.
+        /// The database's only camera: dimensions, parameters (OPENCV: 8), known-focal-length flag.
         func camera() throws -> (w: Int, h: Int, params: [Double], prior: Bool) {
             var out: (Int, Int, [Double], Bool)? = nil
             try rows("SELECT model, width, height, params, prior_focal_length FROM cameras") { s in
                 let n = Int(sqlite3_column_bytes(s, 3)) / 8, p = sqlite3_column_blob(s, 3)!.assumingMemoryBound(to: Double.self)
-                precondition(sqlite3_column_int64(s, 0) == 4 && n == 8, "kamera nie OPENCV")
+                precondition(sqlite3_column_int64(s, 0) == 4 && n == 8, "camera is not OPENCV")
                 out = (Int(sqlite3_column_int64(s, 1)), Int(sqlite3_column_int64(s, 2)), (0..<8).map { p[$0] }, sqlite3_column_int64(s, 4) != 0)
             }
-            guard let o = out else { throw Fail("baza bez kamery") }
+            guard let o = out else { throw Fail("database has no camera") }
             return o
         }
         func updateCamera(_ lens: Geom.Lens, prior: Bool = true) throws {
@@ -149,7 +149,7 @@ enum Match {
             sqlite3_bind_int64(s, 2, prior ? 1 : 0)
             guard sqlite3_step(s) == SQLITE_DONE else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(db)))") }
         }
-        /// Zapis geometrii par (zastępuje tabelę two_view_geometries): inliery, konfiguracja, F/E/H wierszowo, qvec (w, x, y, z), tvec.
+        /// Saves pair geometries (replaces the two_view_geometries table): inliers, configuration, F/E/H row-major, qvec (w, x, y, z), tvec.
         func writeGeometries(_ pairs: [Mapper.Pair]) throws {
             try exec("DELETE FROM two_view_geometries; BEGIN")
             var s: OpaquePointer?
@@ -172,7 +172,7 @@ enum Match {
             try exec("COMMIT")
         }
 
-        /// Geometrie par z bazy (np. po COLMAP-owym view_graph_calibrator): konfiguracja, inliery, F/E/H, poza (qvec w,x,y,z; tvec).
+        /// Pair geometries from the database (e.g. after COLMAP's view_graph_calibrator): configuration, inliers, F/E/H, pose (qvec w,x,y,z; tvec).
         func geometries() throws -> [Mapper.Pair] {
             var r = [Mapper.Pair]()
             try rows("SELECT pair_id, rows, data, config, F, E, H, qvec, tvec FROM two_view_geometries") { s in
@@ -194,8 +194,8 @@ enum Match {
             return r
         }
 
-        /// Nowa baza w układzie COLMAP 4.2 (schemat jak database_sqlite.cc): jedna kamera OPENCV, zdjęcia w podanej kolejności (id od 1),
-        /// jeden rig z kamerą, klatka na zdjęcie (frame_id = image_id).
+        /// New database in the COLMAP 4.2 layout (schema as in database_sqlite.cc): one OPENCV camera, images in the given order (ids from 1),
+        /// one rig with the camera, one frame per image (frame_id = image_id).
         static func create(_ path: String, w: Int, h: Int, params: [Double], prior: Bool, names: [String]) throws {
             if FileManager.default.fileExists(atPath: path) { try FileManager.default.removeItem(atPath: path) }
             let d = try DB(path)
@@ -238,7 +238,7 @@ enum Match {
         static let MAXIMG: UInt64 = 2147483647                                // kMaxNumImages (util/types.h)
         static func pairId(_ a: UInt32, _ b: UInt32) -> Int64 { Int64(a > b ? MAXIMG * UInt64(b) + UInt64(a) : MAXIMG * UInt64(a) + UInt64(b)) }
 
-        /// Pary z tabeli matches (zapisanej przez COLMAP) i ich dopasowania (indeksy cech: mniejsze id zdjęcia pierwsze).
+        /// Pairs from the matches table (written by COLMAP) and their matches (feature indices: smaller image id first).
         func matches() throws -> [(UInt32, UInt32, [(UInt32, UInt32)])] {
             var r = [(UInt32, UInt32, [(UInt32, UInt32)])]()
             try rows("SELECT pair_id, rows, data FROM matches") { s in
@@ -252,7 +252,7 @@ enum Match {
             return r
         }
 
-        /// Zapis dopasowań (zastępuje istniejące dla tych par); id1 < id2.
+        /// Saves matches (replaces existing ones for these pairs); id1 < id2.
         func write(_ ms: [(UInt32, UInt32, [(UInt32, UInt32)])]) throws {
             try exec("BEGIN")
             var s: OpaquePointer?
@@ -272,8 +272,8 @@ enum Match {
         }
     }
 
-    /// Pary zdjęć jak colmap sequential_matcher (SEQ sąsiadów kwadratowo: +1, +2, +4, … w kolejności nazw) + pętle na GPU (loopsGPU) dla
-    /// co loop-tego zdjęcia. Pary (mniejsze id, większe). (8.11: wariant z drzewem słów przez zewnętrzny program colmap usunięty.)
+    /// Image pairs like colmap sequential_matcher (SEQ neighbors quadratically: +1, +2, +4, … in name order) + GPU loops (loopsGPU) for
+    /// every loop-th image. Pairs (smaller id, larger). (2026-11-08: the vocabulary-tree variant via the external colmap program was removed.)
     static func pairs(db path: String, seq: Int, loop: Int) throws -> [(UInt32, UInt32)] {
         let d = try DB("file:\(path)?immutable=1")
         var im = [(UInt32, String)]()
@@ -288,14 +288,14 @@ enum Match {
         for i in im.indices { for k in 0..<seq { let j = i + (1 << k); if j >= im.count { break }; add(im[i].0, im[j].0) } }
         let nseq = out.count
         if loop > 0 { for (a, b) in try loopsGPU(d, im.map { $0.0 }, period: loop) { add(a, b) } }
-        print("pary: \(nseq) kolejnych + \(out.count - nseq) z pętli = \(out.count)")
+        print("pairs: \(nseq) sequential + \(out.count - nseq) from loops = \(out.count)")
         return out
     }
 
     static let LOOP_FEAT = 512, LOOP_N = 50
 
-    /// Pętle na GPU (zamiast drzewa słów): co period-te zdjęcie (w kolejności nazw) dopasowane do wszystkich pozostałych na LOOP_FEAT
-    /// cechach o największej skali (jak ExtractTopScaleFeatures); LOOP_N zdjęć z największą liczbą dopasowań -> pary.
+    /// GPU loops (instead of a vocabulary tree): every period-th image (in name order) matched against all others on the LOOP_FEAT
+    /// largest-scale features (like ExtractTopScaleFeatures); the LOOP_N images with the most matches -> pairs.
     static func loopsGPU(_ d: DB, _ order: [UInt32], period: Int) throws -> [(UInt32, UInt32)] {
         var scale = [UInt32: [Float]]()
         try d.rows("SELECT image_id, rows, cols, data FROM keypoints") { s in
@@ -327,21 +327,21 @@ enum Match {
             let best = (0..<(order.count - 1)).sorted { m[base + $0].count > m[base + $1].count || (m[base + $0].count == m[base + $1].count && $0 < $1) }.prefix(LOOP_N)
             for j in best where m[base + j].count > 0 { out.append((q, qp[base + j].1)) }
         }
-        print(String(format: "pętle GPU: %d zapytań × %d zdjęć po %d cech, %.1f s -> %d par", queries.count, order.count - 1, LOOP_FEAT, Date().timeIntervalSince(t), out.count))
+        print(String(format: "GPU loops: %d queries × %d images of %d features, %.1f s -> %d pairs", queries.count, order.count - 1, LOOP_FEAT, Date().timeIntervalSince(t), out.count))
         return out
     }
 
-    /// Wynik jednego kierunku dla cechy: najlepszy indeks, najlepszy i drugi iloczyn.
+    /// One-direction result for a feature: best index, best and second product.
     typealias Top2 = (i: Int32, b: Float, s: Float)
 
-    /// Wybór najlepszego dopasowania jak FindBestMatchesOneWayBruteForce: odległość acos(iloczyn / 512²) ≤ MAXD, test ilorazu (>= odrzuca).
+    /// Picks the best match like FindBestMatchesOneWayBruteForce: distance acos(product / 512²) ≤ MAXD, ratio test (>= rejects).
     @inline(__always) static func pass(_ t: Top2, _ ratio: Float) -> Bool {
         if t.i < 0 { return false }
         let d1 = acosf(min(t.b / NORM2, 1)); if d1 > MAXD { return false }
         return d1 < ratio * acosf(min(t.s / NORM2, 1))
     }
 
-    /// Dopasowania z obu kierunków ze sprawdzeniem krzyżowym (check = false: tylko a -> b, jak cross_check 0 w COLMAP).
+    /// Matches from both directions with cross-check (check = false: only a -> b, like cross_check 0 in COLMAP).
     static func cross(_ ab: ArraySlice<Top2>, _ ba: ArraySlice<Top2>, ratio: Float = RATIO, check: Bool = true) -> [(UInt32, UInt32)] {
         var m = [(UInt32, UInt32)](); let b0 = ba.startIndex
         for (k, t) in ab.enumerated() where pass(t, ratio) {
@@ -350,16 +350,16 @@ enum Match {
         return m
     }
 
-    /// Dopasowanie par zdjęć na GPU (paczki do MAXPART wyników częściowych, oba kierunki w jednym przebiegu); dla każdej pary lista (cecha a, cecha b).
+    /// Matches image pairs on the GPU (batches of up to MAXPART partial results, both directions in one pass); for each pair a list of (feature a, feature b).
     static func run(_ data: [UInt8], _ at: [UInt32: (Int, Int)], _ pairs: [(UInt32, UInt32)], ratio: Float = RATIO, check: Bool = true,
                     progress: ((Int) -> Void)? = nil) throws -> [[(UInt32, UInt32)]] {
         let gpu = GPU.shared; try gpu.load(src)
         let D = gpu.buf(data), pipe = gpu.pipeline("top2"), pipeC = gpu.pipeline("top2c")
-        let MAXPART = 96 << 20                                                // wyniki częściowe kolumn na paczkę (×12 B)
+        let MAXPART = 96 << 20                                                // partial column results per batch (×12 B)
         var out = [[(UInt32, UInt32)]](repeating: [], count: pairs.count)
         var s = 0
-        while s < pairs.count { try autoreleasepool {                       // bufory paczki zwalniane od razu (inaczej GB na paczkę)
-            var P = [UInt32](), n = 0, part = 0, maxA = 0, maxB = 0, off = [(Int, Int)](), e0 = s   // wyniki: wiersze A, potem kolumny B
+        while s < pairs.count { try autoreleasepool {                       // batch buffers released right away (otherwise GBs per batch)
+            var P = [UInt32](), n = 0, part = 0, maxA = 0, maxB = 0, off = [(Int, Int)](), e0 = s   // results: A rows, then B columns
             while e0 < pairs.count {
                 let (oa, na) = at[pairs[e0].0]!, (ob, nb) = at[pairs[e0].1]!, np = (na + TILE - 1) / TILE * nb
                 if e0 > s && part + np > MAXPART { break }
@@ -368,7 +368,7 @@ enum Match {
                 maxA = max(maxA, na); maxB = max(maxB, nb); e0 += 1
             }
             let ps = pairs[s..<e0]
-            if maxA == 0 || maxB == 0 { s = e0; progress?(s); return }          // puste zdjęcia: brak dopasowań
+            if maxA == 0 || maxB == 0 { s = e0; progress?(s); return }          // empty images: no matches
             let PB = gpu.buf(P), OI = gpu.zeros(4 * n), OD = gpu.zeros(8 * n), PI = gpu.zeros(4 * part), PD = gpu.zeros(8 * part)
             let c = gpu.q.makeCommandBuffer()!, e = c.makeComputeCommandEncoder()!
             e.setComputePipelineState(pipe)
@@ -393,7 +393,7 @@ enum Match {
         return out
     }
 
-    /// Wzorzec na CPU (Accelerate, float: iloczyny liczb całkowitych < 2^24 dokładne) - sprawdzian kernela.
+    /// CPU reference (Accelerate, float: integer products < 2^24 are exact) - a check for the kernel.
     static func reference(_ data: [UInt8], _ a: (Int, Int), _ b: (Int, Int), ratio: Float = RATIO, check: Bool = true) -> [(UInt32, UInt32)] {
         if a.1 == 0 || b.1 == 0 { return [] }
         let fa = data[(a.0 * 128)..<((a.0 + a.1) * 128)].map(Float.init), fb = data[(b.0 * 128)..<((b.0 + b.1) * 128)].map(Float.init)
@@ -410,40 +410,40 @@ enum Match {
         return cross(ab[...], ba[...], ratio: ratio, check: check)
     }
 
-    /// Sprawdzian na bazie COLMAP-a (tylko odczyt): pary z jej tabeli matches; zgodność z wzorcem CPU na kilku parach,
-    /// porównanie z dopasowaniami COLMAP-a (przybliżone wyszukiwanie) i czas na wszystkich parach.
+    /// Check on a COLMAP database (read-only): pairs from its matches table; agreement with the CPU reference on a few pairs,
+    /// comparison with COLMAP's matches (approximate search) and timing on all pairs.
     static func check(db path: String, limit: Int = .max) throws {
         let d = try DB("file:\(path)?immutable=1")
         var t = Date()
         let (data, at) = try d.descriptors(), cm = Array(try d.matches().prefix(limit))
-        print(String(format: "zdjęć %d, cech %d (średnio %.0f), par %d; odczyt %.1f s", at.count, data.count / 128, Double(data.count / 128) / Double(at.count), cm.count, Date().timeIntervalSince(t)))
+        print(String(format: "images %d, features %d (avg %.0f), pairs %d; read %.1f s", at.count, data.count / 128, Double(data.count / 128) / Double(at.count), cm.count, Date().timeIntervalSince(t)))
         let pairs = cm.map { ($0.0, $0.1) }
         t = Date()
         let ours = try run(data, at, pairs) { k in if k % 4096 == 0 { print("  \(k)/\(pairs.count)") } }
         let tg = Date().timeIntervalSince(t)
-        print(String(format: "GPU: %.1f s (kernel %.1f s), %.2f ms na parę", tg, GPU.shared.kernelTime["top2"] ?? 0, tg * 1000 / Double(pairs.count)))
-        // wzorzec CPU: 8 par rozłożonych po liście
+        print(String(format: "GPU: %.1f s (kernel %.1f s), %.2f ms per pair", tg, GPU.shared.kernelTime["top2"] ?? 0, tg * 1000 / Double(pairs.count)))
+        // CPU reference: 8 pairs spread across the list
         var same = 0
         for j in stride(from: 0, to: pairs.count, by: max(1, pairs.count / 8)).prefix(8) {
             let r = reference(data, at[pairs[j].0]!, at[pairs[j].1]!), o = ours[j]
             let eq = r.count == o.count && zip(r, o).allSatisfy { $0.0 == $1.0 && $0.1 == $1.1 }
             if eq { same += 1 }
-            print("  para \(pairs[j].0)-\(pairs[j].1): wzorzec \(r.count), GPU \(o.count)\(eq ? " (identyczne)" : " RÓŻNE")")
+            print("  pair \(pairs[j].0)-\(pairs[j].1): reference \(r.count), GPU \(o.count)\(eq ? " (identical)" : " DIFFERENT")")
         }
-        print("zgodność z wzorcem CPU: \(same)/8 par identycznych")
-        // porównanie z COLMAP-em
+        print("agreement with CPU reference: \(same)/8 pairs identical")
+        // comparison with COLMAP
         var nc = 0, no = 0, both = 0
         for (j, c) in cm.enumerated() {
             let s = Set(c.2.map { UInt64($0.0) << 32 | UInt64($0.1) })
             nc += c.2.count; no += ours[j].count; both += ours[j].reduce(0) { $0 + (s.contains(UInt64($1.0) << 32 | UInt64($1.1)) ? 1 : 0) }
         }
-        print(String(format: "dopasowań: COLMAP %d, GPU %d (%.1f %% więcej), wspólnych %d (%.1f %% COLMAP-owych)",
+        print(String(format: "matches: COLMAP %d, GPU %d (%.1f %% more), shared %d (%.1f %% of COLMAP's)",
                      nc, no, 100 * (Double(no) / Double(max(nc, 1)) - 1), both, 100 * Double(both) / Double(max(nc, 1))))
     }
 
-    // MARK: sprawdziany (przeniesione z COLMAP feature/sift_test.cc: SiftCPUFeatureMatcher.Nominal, SiftCPUFeatureMatcherFaissVsBruteForce)
+    // MARK: checks (ported from COLMAP feature/sift_test.cc: SiftCPUFeatureMatcher.Nominal, SiftCPUFeatureMatcherFaissVsBruteForce)
 
-    /// Losowe deskryptory jak CreateRandomFeatureDescriptors: 10 losowych wymiarów = 1, normalizacja, uint8 jak FeatureDescriptorsToUnsignedByte.
+    /// Random descriptors like CreateRandomFeatureDescriptors: 10 random dimensions = 1, normalization, uint8 like FeatureDescriptorsToUnsignedByte.
     static func randomDesc(_ n: Int, _ g: inout SplitMix) -> [[UInt8]] {
         (0..<n).map { _ in
             var v = [Float](repeating: 0, count: 128), d = Array(0..<128)
@@ -456,7 +456,7 @@ enum Match {
         return v.map { UInt8(max(0, min(255, (512 * $0 / n).rounded()))) }
     }
 
-    /// Pary obrazów (listy deskryptorów) na GPU i we wzorcu CPU; zwraca dopasowania GPU, przerywa przy niezgodności.
+    /// Image pairs (descriptor lists) on the GPU and in the CPU reference; returns the GPU matches, aborts on mismatch.
     static func both(_ ims: [[[UInt8]]], _ pairs: [(Int, Int)], ratio: Float = RATIO, check: Bool = true) throws -> [[(UInt32, UInt32)]] {
         var data = [UInt8](), at = [UInt32: (Int, Int)]()
         for (k, im) in ims.enumerated() { at[UInt32(k)] = (data.count / 128, im.count); for d in im { data += d } }
@@ -464,13 +464,13 @@ enum Match {
         for (j, (a, b)) in pairs.enumerated() {
             let r = reference(data, at[UInt32(a)]!, at[UInt32(b)]!, ratio: ratio, check: check)
             guard r.count == g[j].count && zip(r, g[j]).allSatisfy({ $0.0 == $1.0 && $0.1 == $1.1 }) else {
-                throw Fail("para \(a)-\(b): wzorzec \(r.count), GPU \(g[j].count) dopasowań - różne")
+                throw Fail("pair \(a)-\(b): reference \(r.count), GPU \(g[j].count) matches - different")
             }
         }
         return g
     }
 
-    /// Krok dopasowania na bazie z cechami: pary, dopasowania GPU -> tabela matches (dotychczasowe matches i two_view_geometries usunięte).
+    /// Matching step on a database with features: pairs, GPU matches -> matches table (existing matches and two_view_geometries are deleted).
     static func matchDB(_ path: String, progress: ((Double) -> Void)? = nil) throws {
         var t = Date()
         let ps = try pairs(db: path, seq: Colmap.SEQ, loop: 5)
@@ -481,38 +481,38 @@ enum Match {
         let tm = Date().timeIntervalSince(t); t = Date()
         try d.exec("DELETE FROM matches; DELETE FROM two_view_geometries;")
         try d.write(zip(ps, m).map { ($0.0.0, $0.0.1, $0.1) })
-        print(String(format: "GOTOWE: %d par, %d dopasowań; pary %.0f s, GPU %.0f s, zapis %.0f s", ps.count, m.reduce(0) { $0 + $1.count }, tp, tm, Date().timeIntervalSince(t)))
+        print(String(format: "DONE: %d pairs, %d matches; pairs %.0f s, GPU %.0f s, write %.0f s", ps.count, m.reduce(0) { $0 + $1.count }, tp, tm, Date().timeIntervalSince(t)))
     }
 
-    /// Sprawdzian par: nasze pary vs pary w tabeli matches bazy (zapisanej przez sequential_matcher z SEQ, pętle co 5).
+    /// Pair check: our pairs vs. the pairs in the database's matches table (written by sequential_matcher with SEQ, loops every 5).
     static func checkPairs(db path: String) throws {
         let ours = try pairs(db: path, seq: Colmap.SEQ, loop: 5)
         let theirs = try DB("file:\(path)?immutable=1").matches().map { UInt64($0.0) << 32 | UInt64($0.1) }
         let a = Set(ours.map { UInt64($0.0) << 32 | UInt64($0.1) }), b = Set(theirs)
-        print("pary: nasze \(a.count), COLMAP \(b.count), wspólne \(a.intersection(b).count), tylko nasze \(a.subtracting(b).count), tylko COLMAP \(b.subtracting(a).count)")
+        print("pairs: ours \(a.count), COLMAP \(b.count), shared \(a.intersection(b).count), only ours \(a.subtracting(b).count), only COLMAP \(b.subtracting(a).count)")
     }
 
     static func test() throws {
         var g = SplitMix(0), ok = 0
-        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("NIE: \(what)") }; ok += 1; print("  ok: \(what)") }
-        // Nominal: dwa losowe deskryptory i te same w odwrotnej kolejności; puste zdjęcie
+        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("FAILED: \(what)") }; ok += 1; print("  ok: \(what)") }
+        // Nominal: two random descriptors and the same ones in reverse order; an empty image
         let d2 = randomDesc(2, &g)
         var m = try both([[], d2, Array(d2.reversed())], [(1, 2), (0, 2), (1, 0), (0, 0)])
-        try expect(m[0].count == 2 && m[0][0] == (0, 1) && m[0][1] == (1, 0), "odwrócone deskryptory: (0,1), (1,0)")
-        try expect(m[1].isEmpty && m[2].isEmpty && m[3].isEmpty, "puste zdjęcie: brak dopasowań")
-        // FaissVsBruteForce: losowe 50 z 50, odwrócone (50), test ilorazu (48 i 49), sprawdzenie krzyżowe (50 i 48)
+        try expect(m[0].count == 2 && m[0][0] == (0, 1) && m[0][1] == (1, 0), "reversed descriptors: (0,1), (1,0)")
+        try expect(m[1].isEmpty && m[2].isEmpty && m[3].isEmpty, "empty image: no matches")
+        // FaissVsBruteForce: random 50 vs. 50, reversed (50), ratio test (48 and 49), cross-check (50 and 48)
         let a = randomDesc(50, &g), b = randomDesc(50, &g)
         _ = try both([a, b], [(0, 1)])
-        m = try both([a, Array(a.reversed())], [(0, 1)]); try expect(m[0].count == 50, "odwrócone 50: 50 dopasowań")
-        m = try both([a, a], [(0, 1)]); try expect(m[0].count == 50, "identyczne 50: 50 dopasowań")
+        m = try both([a, Array(a.reversed())], [(0, 1)]); try expect(m[0].count == 50, "reversed 50: 50 matches")
+        m = try both([a, a], [(0, 1)]); try expect(m[0].count == 50, "identical 50: 50 matches")
         var c = a; c[49] = c[0]
         c[0][0] = c[0][0] &+ 50; c[0] = u8(c[0].map(Float.init)); c[49][0] = c[49][0] &+ 100; c[49] = u8(c[49].map(Float.init))
-        m = try both([Array(a.prefix(49)), c], [(0, 1)], ratio: 0.4); try expect(m[0].count == 48, "iloraz 0.4, 49 z 50 zmienionych: 48 (jest \(m[0].count))")
-        m = try both([a, c], [(0, 1)], ratio: 0.6); try expect(m[0].count == 49, "iloraz 0.6, 50 z 50 zmienionych: 49 (jest \(m[0].count))")
+        m = try both([Array(a.prefix(49)), c], [(0, 1)], ratio: 0.4); try expect(m[0].count == 48, "ratio 0.4, 49 of 50 changed: 48 (got \(m[0].count))")
+        m = try both([a, c], [(0, 1)], ratio: 0.6); try expect(m[0].count == 49, "ratio 0.6, 50 of 50 changed: 49 (got \(m[0].count))")
         var e = a; e[0] = e[1]
-        m = try both([e, a], [(0, 1)], check: false); try expect(m[0].count == 50, "bez sprawdzenia krzyżowego: 50 (jest \(m[0].count))")
-        m = try both([e, a], [(0, 1)]); try expect(m[0].count == 48, "ze sprawdzeniem krzyżowym: 48 (jest \(m[0].count))")
-        // Duże: wspólny „świat” deskryptorów z szumem, różne liczby cech (nie wielokrotności 32), remisy z duplikatów
+        m = try both([e, a], [(0, 1)], check: false); try expect(m[0].count == 50, "without cross-check: 50 (got \(m[0].count))")
+        m = try both([e, a], [(0, 1)]); try expect(m[0].count == 48, "with cross-check: 48 (got \(m[0].count))")
+        // Large: a shared “world” of descriptors with noise, varying feature counts (not multiples of 32), ties from duplicates
         let world = (0..<20000).map { _ in (0..<128).map { _ in Float(g.next() % 1000) / 1000 * (g.next() % 4 == 0 ? 1 : 0.1) } }
         var ims = [[[UInt8]]]()
         for k in 0..<6 {
@@ -521,10 +521,10 @@ enum Match {
                 let w = world[Int(g.next() % 20000)]; return u8(w.map { $0 + Float(g.next() % 100) / 2500 })
             })
         }
-        ims[4][100] = ims[4][7]                                              // dokładny duplikat (remis)
+        ims[4][100] = ims[4][7]                                              // exact duplicate (tie)
         let ps = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 2), (3, 3)]
         m = try both(ims, ps)
-        try expect(true, "duże losowe (do 9999 cech, \(ps.count) par): GPU = wzorzec CPU, dopasowań \(m.map { $0.count })")
-        print("sprawdziany dopasowania: \(ok) ok")
+        try expect(true, "large random (up to 9999 features, \(ps.count) pairs): GPU = CPU reference, matches \(m.map { $0.count })")
+        print("matching checks: \(ok) ok")
     }
 }

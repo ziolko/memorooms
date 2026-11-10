@@ -1,20 +1,20 @@
-// Tryb chodzenia w podglądzie (7.11): siatka zajętości z gaussianów splata (komórki VOX m; komórka zajęta, gdy suma krycia gaussianów
-// o środku w niej >= OCC - pojedyncze „floatery” nie liczą się jako przeszkoda), kamera na wysokości oczu nad podłożem, chodzenie po
-// przeszkodach (stopień do STEP w górę, zejście do FALL), blokuje tylko przeszkoda na wysokości oczu (9.11: meble poniżej się przechodzi):
-// walec głowy o promieniu R od HEAD do czubka głowy (HEIGHT) musi mieć mniej niż BLOCK zajętych komórek; zablokowany krok próbuje ślizgu
-// wzdłuż jednej osi. Stopień STEP niski (schody tak, krzesła i kanapy nie), żeby przejście przez meble nie podnosiło kamery. Świat sesji: y w górę,
-// metry - ale skala metryczna z heurystyki bywa 0,4-1,5× za duża/mała, więc wymiary ciała są w jednostkach wysokości nagrania
-// (calibrate: mediana wysokości kamery nad podłogą = oczy na EYE), nie w sztywnych metrach.
+// Walk mode in the preview (2026-11-07): occupancy grid from the splat's gaussians (VOX m cells; a cell is occupied when the summed opacity of gaussians
+// centered in it is >= OCC - single “floaters” don't count as obstacles), camera at eye height above the ground, walking over
+// obstacles (step up to STEP, step down to FALL), only an obstacle at eye height blocks (2026-11-09: furniture below is walked through):
+// the head cylinder of radius R from HEAD to the top of the head (HEIGHT) must have fewer than BLOCK occupied cells; a blocked step tries sliding
+// along one axis. STEP is low (stairs yes, chairs and sofas no), so walking through furniture doesn't lift the camera. Session world: y up,
+// meters - but the metric scale from the heuristic is often 0.4-1.5× too large/small, so body dimensions are in units of the recording's height
+// (calibrate: median camera height above the floor = eyes at EYE), not fixed meters.
 import Foundation
 
 final class Walker {
-    static let VOX = 0.05, OCC: Float = 1.0, MAXS = 0.5                        // komórka, próg zajętości, największy brany gaussian (m)
-    static let EYE = 1.6, HEIGHT = 1.75, HEAD = 1.3, KNEE = 0.35, STEP = 0.25, FALL = 3.0, R = 0.3, FOOT = 0.15, BLOCK = 6   // wymiary przy oczach na 1,6 m
+    static let VOX = 0.05, OCC: Float = 1.0, MAXS = 0.5                        // cell, occupancy threshold, largest gaussian counted (m)
+    static let EYE = 1.6, HEIGHT = 1.75, HEAD = 1.3, KNEE = 0.35, STEP = 0.25, FALL = 3.0, R = 0.3, FOOT = 0.15, BLOCK = 6   // dimensions with eyes at 1.6 m
     let vox: Double, o: [Double], nx: Int, ny: Int, nz: Int
     let occ: [Bool]
-    let floor: Double                                                            // globalna podłoga: 5. percentyl y zajętych komórek
+    let floor: Double                                                            // global floor: 5th percentile of y of occupied cells
     let cells: Int
-    var unit = 1.0                                                               // jednostki świata na metr rzeczywisty (calibrate)
+    var unit = 1.0                                                               // world units per real meter (calibrate)
     var eye: Double { Walker.EYE * unit }
     var height: Double { Walker.HEIGHT * unit }
     var knee: Double { Walker.KNEE * unit }
@@ -27,10 +27,10 @@ final class Walker {
     init(means: [Float], opac: [Float], ls: [Float]) {
         let n = opac.count
         var keep = [Int](); keep.reserveCapacity(n)
-        var a = [Float](repeating: 0, count: n)                                  // krycie (w modelu logit)
+        var a = [Float](repeating: 0, count: n)                                  // opacity (logit in the model)
         for i in 0..<n { a[i] = 1 / (1 + exp(-opac[i])) }
         for i in 0..<n where a[i] >= 0.3 && Double(exp(max(ls[2 * i], ls[2 * i + 1]))) <= Walker.MAXS { keep.append(i) }
-        // zasięg siatki: 1.-99. percentyl położeń (bez odległych gaussianów tła) + 1 m marginesu; komórka rośnie, gdy siatka za duża
+        // grid extent: 1st-99th percentile of positions (without distant background gaussians) + 1 m margin; the cell grows when the grid is too large
         var lo = [0.0, 0.0, 0.0], hi = [0.0, 0.0, 0.0]
         for a in 0..<3 {
             var v = stride(from: 0, to: keep.count, by: max(1, keep.count / 200_000)).map { Double(means[3 * keep[$0] + a]) }
@@ -52,8 +52,8 @@ final class Walker {
         floor = ys.isEmpty ? lo[1] : lo[1] + (Double(ys[ys.count / 20]) + 0.5) * vox
     }
 
-    /// Skala ciała z nagrania: mediana wysokości kamery nad podłożem pod nią (najwyższa zajęta komórka poniżej kamery; mediana po klatkach
-    /// pomija stoły i piętra) = oczy (EYE); zwraca wysokość oczu w jednostkach świata.
+    /// Body scale from the recording: median camera height above the ground below it (highest occupied cell below the camera; the median over frames
+    /// ignores tables and floors) = eyes (EYE); returns eye height in world units.
     @discardableResult func calibrate(poses: [[Double]]) -> Double {
         unit = 1
         let h = poses.map { p in p[7] - (support(x: p[3], z: p[11], yLo: p[7] - 5, yHi: p[7] - 0.1) ?? floor) }.filter { $0 > 0 }.sorted()
@@ -66,7 +66,7 @@ final class Walker {
     }
     func ix(_ v: Double, _ a: Int) -> Int { Int(((v - o[a]) / vox).rounded(.down)) }
 
-    /// Najwyższa zajęta komórka w stopie o promieniu FOOT z y w [yLo, yHi] (górna krawędź komórki); nil = brak.
+    /// Highest occupied cell in a foot of radius FOOT with y in [yLo, yHi] (top edge of the cell); nil = none.
     func support(x: Double, z: Double, yLo: Double, yHi: Double) -> Double? {
         let cx = ix(x, 0), cz = ix(z, 2), rf = Int((foot / vox).rounded(.up))
         let yTop = min(ix(yHi, 1), ny - 1), yBot = max(0, ix(yLo, 1))
@@ -76,24 +76,24 @@ final class Walker {
         }
         return nil
     }
-    /// Podłoże pod (x, z) przy stopach feet w chodzeniu: w zasięgu stopnia w górę (STEP) i w dół (FALL), pełna powierzchnia pod stopą
-    /// i wolne miejsce nad nią (do kolan) - wnętrze ściany czy szafy i rozproszone gaussiany nie są podłożem, więc przejście przez nie
-    /// nie wspina kamery w górę (9.11).
+    /// Ground under (x, z) with feet at feet while walking: within step range up (STEP) and down (FALL), a full surface under the foot
+    /// and free space above it (up to the knees) - the inside of a wall or wardrobe and scattered gaussians are not ground, so walking through them
+    /// doesn't climb the camera up (2026-11-09).
     func ground(x: Double, z: Double, feet: Double) -> Double? {
         let cx = ix(x, 0), cz = ix(z, 2), rf = Int((foot / vox).rounded(.up)), clear = max(1, Int((knee / vox).rounded()))
-        let yTop = min(ix(feet + step, 1), ny - 1), yBot = max(0, ix(feet - fall, 1))   // w dół do FALL: po zejściu z łóżka z powrotem na podłogę
+        let yTop = min(ix(feet + step, 1), ny - 1), yBot = max(0, ix(feet - fall, 1))   // down to FALL: after stepping off a bed back onto the floor
         guard yTop >= yBot else { return nil }
         var disk = [(Int, Int)]()
         for dz in -rf...rf { for dx in -rf...rf where dx * dx + dz * dz <= rf * rf { disk.append((dx, dz)) } }
-        for y in stride(from: yTop, through: yBot, by: -1) {                      // pełna powierzchnia (połowa stopy w warstwie y lub tuż pod),
-            let n = disk.filter { at(cx + $0.0, y, cz + $0.1) || at(cx + $0.0, y - 1, cz + $0.1) }.count   // nie pojedyncze „floatery”
+        for y in stride(from: yTop, through: yBot, by: -1) {                      // full surface (half the foot in layer y or just below),
+            let n = disk.filter { at(cx + $0.0, y, cz + $0.1) || at(cx + $0.0, y - 1, cz + $0.1) }.count   // not single “floaters”
             guard 2 * n >= disk.count else { continue }
             if (1...clear).filter({ at(cx, y + $0, cz) }).count <= 1 { return o[1] + (Double(y) + 1) * vox }
         }
         return nil
     }
 
-    /// Zajęte komórki w walcu głowy (promień R, od feet + HEAD do feet + HEIGHT); liczenie kończy się przy BLOCK.
+    /// Occupied cells in the head cylinder (radius R, from feet + HEAD to feet + HEIGHT); counting stops at BLOCK.
     func body(x: Double, z: Double, feet: Double) -> Int {
         let cx = ix(x, 0), cz = ix(z, 2), rb = Int((r / vox).rounded(.up))
         let y0 = max(0, ix(feet + head, 1)), y1 = min(ny - 1, ix(feet + height, 1))
@@ -103,25 +103,25 @@ final class Walker {
         return n
     }
 
-    /// Krok do (x, z) ze stopami na feet: nowe stopy (podłoże, albo bez zmiany nad dziurą), nil gdy głowa wchodzi w przeszkodę.
+    /// Step to (x, z) with feet at feet: new feet (the ground, or unchanged over a hole), nil when the head runs into an obstacle.
     func tryStep(x: Double, z: Double, feet: Double) -> Double? {
         let f = ground(x: x, z: z, feet: feet) ?? feet
         return body(x: x, z: z, feet: f) < Walker.BLOCK ? f : nil
     }
 
-    /// Stopy pod kamerą na starcie trybu (z pozy nagrania): najwyższe podłoże poniżej kamery albo globalna podłoga.
+    /// Feet under the camera when the mode starts (from the recording pose): the highest ground below the camera or the global floor.
     func feet(under C: [Double]) -> Double { support(x: C[0], z: C[2], yLo: C[1] - fall, yHi: C[1] - 0.5 * knee) ?? floor }
 
-    /// Diagnostyka: rozmiar siatki, skala ciała, podłoga, podłoże i ciało w punkcie, odległość do ściany na wprost.
+    /// Diagnostics: grid size, body scale, floor, ground and body at a point, distance to the wall straight ahead.
     func stats(at C: [Double], yaw: Double) -> String {
         let f = feet(under: C)
         var d = 0.0, x = C[0], z = C[2], ft = f
         while d < 20 { x += 0.05 * sin(yaw); z += 0.05 * cos(yaw); guard let nf = tryStep(x: x, z: z, feet: ft) else { break }; ft = nf; d += 0.05 }
-        return String(format: "siatka %d×%d×%d po %.3f m, zajętych %d; jednostka %.2f (oczy %.2f, ciało do %.2f); podłoga %.2f; stopy pod kamerą %.2f (kamera y %.2f), ciało %d komórek; ściana na wprost za %.2f",
-                      nx, ny, nz, vox, cells, unit, eye, height, floor, f, C[1], body(x: C[0], z: C[2], feet: f), d) + "\n  zajęte komórki wg y (co 0,2 m): " + yHistogram()
+        return String(format: "grid %d×%d×%d of %.3f m, occupied %d; unit %.2f (eyes %.2f, body up to %.2f); floor %.2f; feet under camera %.2f (camera y %.2f), body %d cells; wall straight ahead at %.2f",
+                      nx, ny, nz, vox, cells, unit, eye, height, floor, f, C[1], body(x: C[0], z: C[2], feet: f), d) + "\n  occupied cells by y (every 0.2 m): " + yHistogram()
     }
 
-    /// Udział zajętych komórek w warstwach 0,2 m (piki = podłoga, blaty, sufit) - sprawdzian skali.
+    /// Share of occupied cells in 0.2 m layers (peaks = floor, countertops, ceiling) - a scale check.
     func yHistogram() -> String {
         var h = [Int](repeating: 0, count: Int(Double(ny) * vox / 0.2) + 1)
         for y in 0..<ny { let c = occ[(y * nz * nx)..<((y + 1) * nz * nx)].reduce(0) { $0 + ($1 ? 1 : 0) }; h[Int(Double(y) * vox / 0.2)] += c }

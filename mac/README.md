@@ -1,40 +1,40 @@
-# Memorooms na Maca (Swift)
+# Memorooms for Mac (Swift)
 
-Pipeline stage3 (`../../livesplat/stage3`) przepisany krok po kroku na Swift - jeden program do pobrania i uruchomienia. Zgodność z wersją Python
-(tabela niżej) sprawdzana przy przepisywaniu; od 9.11 bez skryptów porównujących (`check/`), modele (splat startowy i wynik) w `.ply`.
+The stage3 pipeline (`../../livesplat/stage3`) rewritten step by step in Swift - one program to download and run. Parity with the Python version
+(table below) was checked during the rewrite; since 2026-11-09 there are no comparison scripts (`check/`), models (initial splat and result) are in `.ply`.
 
 ```
 swift build -c release
-.build/release/livesplat run <film.MOV> <D>      # cały pipeline (kroki ze znacznikiem <D>/.done_<krok> pomijane)
-.build/release/livesplat <krok> <D>              # pojedynczy krok: frames, masks, colmap, scale, session, depth, split, depth-cons, init, train
+.build/release/livesplat run <video.MOV> <D>     # whole pipeline (steps with a <D>/.done_<step> marker are skipped)
+.build/release/livesplat <step> <D>              # single step: frames, masks, colmap, scale, session, depth, split, depth-cons, init, train
 ```
 
-Modele przy pierwszym przebiegu (krok `models`, `ModelStore.swift`): skompilowane `.mlmodelc` pobierane do `~/Library/Application Support/Memorooms/Models`
-(chyba że istnieje `mac/models` w drzewie źródeł albo jest `LIVESPLAT_MODELS`). Pobieranie w częściach po 100 MB (każda z sumą SHA-256), przerwane wznawia się od pierwszej brakującej. Nowe modele do wysłania:
-`./package_models.sh <adres>` -> `dist/models/*.partNN` + `Sources/livesplat/ModelManifest.swift` (adres, rozmiary, sumy); wszystkie części wgrać
-pod `<adres>/` (Cloudflare R2, panel przyjmuje do 300 MB), potem `./make_app.sh`. `LIVESPLAT_MODELS_URL` zmienia adres bez przebudowy.
+Models on the first run (`models` step, `ModelStore.swift`): compiled `.mlmodelc` downloaded to `~/Library/Application Support/Memorooms/Models`
+(unless `mac/models` exists in the source tree or `LIVESPLAT_MODELS` is set). Downloaded in 100 MB parts (each with a SHA-256 checksum); an interrupted download resumes from the first missing part. New models to ship:
+`./package_models.sh <url>` -> `dist/models/*.partNN` + `Sources/livesplat/ModelManifest.swift` (URL, sizes, checksums); upload all parts
+to `<url>/` (Cloudflare R2, the dashboard accepts up to 300 MB), then `./make_app.sh`. `LIVESPLAT_MODELS_URL` changes the URL without rebuilding.
 
-Okno: `./make_app.sh` -> `Memorooms.app` (dwuklik: wybór filmu, postęp kroków, podgląd splata); `livesplat gui [<D>]` z terminala.
+Window: `./make_app.sh` -> `Memorooms.app` (double-click: video selection, step progress, splat preview); `livesplat gui [<D>]` from the terminal.
 
-Kernele Metal z `Kernels/` (wspólne z Pythonem `../../livesplat/stage3`) wbudowane w plik wykonywalny przy budowaniu (wtyczka `Plugins/EmbedKernels`);
-`LIVESPLAT_KERNELS=<katalog>` - z plików zamiast wbudowanych. Poza programem potrzebne są tylko modele CoreML w `models/`
-(konwersja: `convert/README.md`); bez Homebrew i bibliotek zewnętrznych (COLMAP zastąpiony własnym kodem, JPEG przez ImageIO).
+Metal kernels from `Kernels/` (shared with the Python `../../livesplat/stage3`) are embedded in the executable at build time (`Plugins/EmbedKernels` plugin);
+`LIVESPLAT_KERNELS=<directory>` - from files instead of the embedded ones. Outside the program only the CoreML models in `models/` are needed
+(conversion: `convert/README.md`); no Homebrew or external libraries (COLMAP replaced with our own code, JPEG via ImageIO).
 
-## Kroki
+## Steps
 
-| krok | plik | zgodność z Pythonem (IMG_0912) | czas Swift / Python |
+| step | file | parity with Python (IMG_0912) | time Swift / Python |
 |---|---|---|---|
-| 1 klatki | `Frames.swift` (AVFoundation) | piksele ±1 (inny dekoder wideo), klatki kluczowe ±1 klatka w 1 % | 14 / 34 s |
-| 2 maski | `Masks.swift` (CoreML Mask2Former) | klatki identyczne, maski 99,9999 % | 95 / 97 s |
-| 3 COLMAP | `Colmap.swift` (program colmap, własny czytnik modelu) | jak dwa przebiegi COLMAP (0,01 % sceny) | ~20 min |
-| 4 skala | `Scale.swift` + `ScaleSources.swift` (LiDAR / IMU z iPhone'a, inaczej założona odległość filmowania) | - | < 1 s |
-| 5 sesja | `Session.swift` | identyczne (pozy, tex bit w bit) | 57 s |
-| 7 głębia | `Depth.swift` (CoreML Depth Anything 3, FP16) | mediana 0, p99 0,17 % | 305 / 553 s |
-| 8 podział | `Split.swift` | identyczny | kilka s |
-| 9 spójna głębia | `DepthCons.swift` (Metal) | mediana 0,04 % | 20 / 148 s |
-| 10 init | `Init.swift` (Metal, siatka kubełków zamiast cKDTree) | 99,4 % punktów < 5 mm | 377 / 305 s |
-| 11 trening | `Train.swift` (Metal: render, straty z ręcznymi gradientami, Adam; dogęszczanie CPU) | gradienty 1. kroku = autograd torch | 0,10 / 0,16 s/krok |
+| 1 frames | `Frames.swift` (AVFoundation) | pixels ±1 (different video decoder), keyframes ±1 frame in 1 % | 14 / 34 s |
+| 2 masks | `Masks.swift` (CoreML Mask2Former) | identical frames, masks 99.9999 % | 95 / 97 s |
+| 3 COLMAP | `Colmap.swift` (colmap program, own model reader) | like two COLMAP runs (0.01 % of the scene) | ~20 min |
+| 4 scale | `Scale.swift` + `ScaleSources.swift` (LiDAR / IMU from the iPhone, otherwise an assumed filming distance) | - | < 1 s |
+| 5 session | `Session.swift` | identical (poses, tex bit for bit) | 57 s |
+| 7 depth | `Depth.swift` (CoreML Depth Anything 3, FP16) | median 0, p99 0.17 % | 305 / 553 s |
+| 8 split | `Split.swift` | identical | a few s |
+| 9 consistent depth | `DepthCons.swift` (Metal) | median 0.04 % | 20 / 148 s |
+| 10 init | `Init.swift` (Metal, bucket grid instead of cKDTree) | 99.4 % of points < 5 mm | 377 / 305 s |
+| 11 training | `Train.swift` (Metal: render, losses with hand-written gradients, Adam; densification on CPU) | 1st-step gradients = torch autograd | 0.10 / 0.16 s/step |
 
-Wspólne: `Image.swift` (JPEG i PNG przez ImageIO; do 8.11 JPEG przez libjpeg-turbo bit w bit jak OpenCV/Pillow), `Resample.swift` (zmiana rozmiaru jak Pillow), `Rng.swift`
-(SplitMix64 jak `../../livesplat/stage3/lib/rng.py`), `GPU.swift`, `Render.swift` (renderer, model w .ply), `Sort.swift` (kafelki i
-sortowanie pozycyjne na GPU), `Grid.swift` (sąsiedzi), `Linalg.swift`.
+Shared: `Image.swift` (JPEG and PNG via ImageIO; until 2026-11-08 JPEG via libjpeg-turbo bit for bit like OpenCV/Pillow), `Resample.swift` (resizing like Pillow), `Rng.swift`
+(SplitMix64 like `../../livesplat/stage3/lib/rng.py`), `GPU.swift`, `Render.swift` (renderer, model in .ply), `Sort.swift` (tiles and
+radix sort on the GPU), `Grid.swift` (neighbors), `Linalg.swift`.

@@ -1,10 +1,10 @@
-// Bundle adjustment (6.11, zamiast iteracyjnego BA w colmap global_mapper, który na Macu liczy jeden rdzeń CPU: Ceres SPARSE_SCHUR).
-// Levenberg-Marquardt jak Ceres SPARSE_SCHUR: punkty eliminowane blokami 3×3, układ kamer (poza 6 na zdjęcie: obrót z lewej, przesunięcie;
-// wspólny obiektyw OPENCV: fx, fy, k1, k2, p1, p2; punkt główny stały) składany jawnie i rozwiązywany rzadkim Choleskym (Accelerate,
-// bloki 6×6). GPU w float: residua, wagi Hubera (skala 1 px, IRLS), jakobiany, koszty; CPU w double: dopełnienie Schura, rozkład,
-// podstawienie wstecz, parametry. Etapy jak GlobalMapper::IterativeBundleAdjustment: najpierw obroty stałe, potem wszystko; po każdym
-// przebiegu normalizacja i odrzucenie obserwacji o dużym błędzie znormalizowanym. Tłumienie i promień zaufania jak Ceres
-// (D = diag JᵀJ w [1e-6, 1e32], μ = 1 / promień). Model: pliki binarne COLMAP-a (cameras, images, points3D, frames; rigs kopiowane).
+// Bundle adjustment (2026-11-06, replacing the iterative BA in colmap global_mapper, which on a Mac runs on a single CPU core: Ceres SPARSE_SCHUR).
+// Levenberg-Marquardt like Ceres SPARSE_SCHUR: points eliminated in 3×3 blocks, the camera system (pose 6 per image: left-multiplied rotation, translation;
+// shared OPENCV lens: fx, fy, k1, k2, p1, p2; principal point fixed) assembled explicitly and solved with sparse Cholesky (Accelerate,
+// 6×6 blocks). GPU in float: residuals, Huber weights (scale 1 px, IRLS), Jacobians, costs; CPU in double: Schur complement, factorization,
+// back substitution, parameters. Stages like GlobalMapper::IterativeBundleAdjustment: first with fixed rotations, then everything; after each
+// pass normalization and rejection of observations with large normalized error. Damping and trust region like Ceres
+// (D = diag JᵀJ in [1e-6, 1e32], μ = 1 / radius). Model: COLMAP binary files (cameras, images, points3D, frames; rigs copied).
 import Accelerate
 import Foundation
 import Metal
@@ -14,10 +14,10 @@ enum BA {
     #include <metal_stdlib>
     using namespace metal;
     struct Par { uint nObs, nPt, nCam; float delta, mu; uint rotFixed, huber, jac; };
-    constant uint JS = 30;                                                    // na obserwację: Jc 2×6 | Jp 2×3 | Ji 2×6
-    inline uint ut(uint m, uint n) { return m * 6 - m * (m - 1) / 2 + (n - m); }   // górny trójkąt 6×6 (m <= n) -> 0..20
+    constant uint JS = 30;                                                    // per observation: Jc 2×6 | Jp 2×3 | Ji 2×6
+    inline uint ut(uint m, uint n) { return m * 6 - m * (m - 1) / 2 + (n - m); }   // upper triangle 6×6 (m <= n) -> 0..20
 
-    // Obserwacja: residuum, waga Hubera, koszt, jakobiany (rzut OPENCV jak w COLMAP: x, y = X/Z, zniekształcenia, f, punkt główny).
+    // Observation: residual, Huber weight, cost, Jacobians (OPENCV projection as in COLMAP: x, y = X/Z, distortion, f, principal point).
     kernel void lin(device const float* cam [[buffer(0)]], device const float* X [[buffer(1)]], constant float* K [[buffer(2)]],
                     device const uint* oc [[buffer(3)]], device const uint* op [[buffer(4)]], device const float2* ox [[buffer(5)]],
                     device float2* R [[buffer(6)]], device float* W [[buffer(7)]], device float* J [[buffer(8)]],
@@ -43,17 +43,17 @@ enum BA {
         const float A[6] = {a11 * iz, a12 * iz, -(a11 * x + a12 * y) * iz, a21 * iz, a22 * iz, -(a21 * x + a22 * y) * iz};   // d(u, v)/d(Xc)
         for (uint k = 0; k < 2; k++) {
             const float b0 = A[3 * k], b1 = A[3 * k + 1], b2 = A[3 * k + 2];
-            j[6 * k + 0] = P.rotFixed ? 0 : (-b1 * q.z + b2 * q.y);          // obrót z lewej: dXc/dω = -[q]×
+            j[6 * k + 0] = P.rotFixed ? 0 : (-b1 * q.z + b2 * q.y);          // left-multiplied rotation: dXc/dω = -[q]×
             j[6 * k + 1] = P.rotFixed ? 0 : (b0 * q.z - b2 * q.x);
             j[6 * k + 2] = P.rotFixed ? 0 : (-b0 * q.y + b1 * q.x);
             j[6 * k + 3] = b0; j[6 * k + 4] = b1; j[6 * k + 5] = b2;
-            for (uint m = 0; m < 3; m++) j[12 + 3 * k + m] = b0 * c[m] + b1 * c[3 + m] + b2 * c[6 + m];   // punkt: A R
+            for (uint m = 0; m < 3; m++) j[12 + 3 * k + m] = b0 * c[m] + b1 * c[3 + m] + b2 * c[6 + m];   // point: A R
         }
         j[18] = xd; j[19] = 0; j[20] = fx * x * r2; j[21] = fx * x * r2 * r2; j[22] = fx * 2 * x * y; j[23] = fx * (r2 + 2 * x * x);
         j[24] = 0; j[25] = yd; j[26] = fy * y * r2; j[27] = fy * y * r2 * r2; j[28] = fy * (r2 + 2 * y * y); j[29] = fy * 2 * x * y;
     }
 
-    // Przewidywany spadek kosztu (model IRLS): ½ w (|r|² - |r + JΔ|²) na obserwację.
+    // Predicted cost decrease (IRLS model): ½ w (|r|² - |r + JΔ|²) per observation.
     kernel void mdl(device const float2* R [[buffer(0)]], device const float* W [[buffer(1)]], device const float* J [[buffer(2)]],
                     device const uint* oc [[buffer(3)]], device const uint* op [[buffer(4)]], device const float* x [[buffer(5)]],
                     device const float* dp [[buffer(6)]], device float* out [[buffer(7)]], constant Par& P [[buffer(8)]],
@@ -72,23 +72,23 @@ enum BA {
     }
     """
 
-    // MARK: model COLMAP-a (pliki binarne, obserwacje surowe - bez prostowania)
+    // MARK: COLMAP model (binary files, raw observations - not undistorted)
 
     struct Img { var q: [Double]; var t: [Double]; let cam: UInt32; let name: String; var xy: [(Double, Double)]; var pid: [Int64] }
     struct Pt { var X: [Double]; let rgb: [UInt8]; var err: Double; var track: [(UInt32, UInt32)] }
     struct Model {
         var camId: UInt32 = 0, camModel: Int32 = 0, w: UInt64 = 0, h: UInt64 = 0, K = [Double]()
         var images = [UInt32: Img](), points = [Int64: Pt]()
-        var frames = Data()                                                   // frames.bin (pozy przepisywane przy zapisie)
+        var frames = Data()                                                   // frames.bin (poses rewritten on save)
     }
 
     static func load(_ dir: String) throws -> Model {
         var m = Model()
         var r = try Colmap.Reader("\(dir)/cameras.bin")
         let nc = r.get(UInt64.self)
-        guard nc == 1 else { throw Fail("BA: oczekiwana jedna kamera, jest \(nc)") }
+        guard nc == 1 else { throw Fail("BA: expected one camera, got \(nc)") }
         m.camId = r.get(UInt32.self); m.camModel = r.get(Int32.self); m.w = r.get(UInt64.self); m.h = r.get(UInt64.self)
-        guard m.camModel == 4 else { throw Fail("BA: oczekiwana kamera OPENCV (4), jest \(m.camModel)") }
+        guard m.camModel == 4 else { throw Fail("BA: expected an OPENCV camera (4), got \(m.camModel)") }
         m.K = (0..<8).map { _ in r.get(Double.self) }
         r = try Colmap.Reader("\(dir)/images.bin")
         for _ in 0..<r.get(UInt64.self) {
@@ -108,7 +108,7 @@ enum BA {
         return m
     }
 
-    /// frames.bin modelu tworzonego od zera: rama na zdjęcie (id ramy = id zdjęcia, rig 1, czujnik = kamera 1).
+    /// frames.bin for a model built from scratch: one frame per image (frame id = image id, rig 1, sensor = camera 1).
     static func framesData(_ m: Model) -> Data {
         var d = Data(); func put<T>(_ v: T) { withUnsafeBytes(of: v) { d.append(contentsOf: $0) } }
         let ids = m.images.keys.sorted(); put(UInt64(ids.count))
@@ -117,7 +117,7 @@ enum BA {
             put(UInt32(1)); put(Int32(0)); put(UInt32(im.cam)); put(UInt64(id)) }
         return d
     }
-    /// Zapis modelu; rigs: ścieżka rigs.bin do skopiowania albo nil (minimalny: jeden rig z kamerą 1 jako czujnikiem odniesienia).
+    /// Saves the model; rigs: path of a rigs.bin to copy, or nil (minimal: one rig with camera 1 as the reference sensor).
     static func save(_ m: Model, _ dir: String, rigs: String?) throws {
         let fm = FileManager.default
         try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -141,7 +141,7 @@ enum BA {
             for (a, b) in p.track { put(a); put(b) }
         }
         try d.write(to: URL(fileURLWithPath: "\(dir)/points3D.bin")); d = Data()
-        // frames.bin: poza ramy = poza zdjęcia (jedna kamera na ramę, czujnik = ramę)
+        // frames.bin: frame pose = image pose (one camera per frame, sensor = frame)
         var r = m.frames, o = 0
         func get<T>(_: T.Type) -> T { let v = r.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: o, as: T.self) }; o += MemoryLayout<T>.size; return v }
         let nf = get(UInt64.self)
@@ -164,7 +164,7 @@ enum BA {
         }
     }
 
-    // MARK: obroty
+    // MARK: rotations
 
     static func rot(_ q: [Double]) -> [Double] {
         let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).squareRoot(), w = q[0] / n, x = q[1] / n, y = q[2] / n, z = q[3] / n
@@ -181,7 +181,7 @@ enum BA {
         if q[0] < 0 { q = q.map { -$0 } }
         return q
     }
-    /// exp(ω) R (obrót z lewej, Rodrigues).
+    /// exp(ω) R (left-multiplied rotation, Rodrigues).
     static func leftRot(_ w: [Double], _ R: [Double]) -> [Double] {
         let th = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).squareRoot()
         var E = [1.0, 0, 0, 0, 1, 0, 0, 0, 1]
@@ -197,11 +197,11 @@ enum BA {
         return out
     }
 
-    // MARK: rozwiązywanie
+    // MARK: solving
 
     struct Opts { var huber = true; var delta: Float = 1; var maxIter = 200; var ftol = 1e-5; var refineK = true }
 
-    /// Jedno zadanie LM na bieżącym modelu (punkty o śladzie >= minTrack; obroty stałe gdy rotFixed). Zmienia model w miejscu.
+    /// One LM problem on the current model (points with track >= minTrack; rotations fixed when rotFixed). Modifies the model in place.
     final class Problem {
         let gpu = GPU.shared
         var imgIds = [UInt32](), ptIds = [Int64]()
@@ -210,8 +210,8 @@ enum BA {
         var bufOC: MTLBuffer!, bufOP: MTLBuffer!, bufOX: MTLBuffer!, bufPOff: MTLBuffer!, bufPObs: MTLBuffer!, bufCOff: MTLBuffer!
         var bufR: MTLBuffer!, bufW: MTLBuffer!, bufJ: MTLBuffer!, bufCost: MTLBuffer!, bufCam: MTLBuffer!, bufX: MTLBuffer!
         var bufXv: MTLBuffer!, bufDP: MTLBuffer!, bufR0: MTLBuffer!, bufW0: MTLBuffer!
-        var ocH = [UInt32](), pOffH = [UInt32](), pObsH = [UInt32]()                // kopie CPU: zdjęcie obserwacji, obserwacje punktów
-        var Bobs = [Double]()                                                        // Σ w Jcᵀ Jp obserwacji (6×3), liczone raz na krok
+        var ocH = [UInt32](), pOffH = [UInt32](), pObsH = [UInt32]()                // CPU copies: observation image, point observations
+        var Bobs = [Double]()                                                        // Σ w Jcᵀ Jp of observations (6×3), computed once per step
         var colStart = [Int](), rowIdx = [Int32]()
 
         init(_ m: Model, minTrack: Int) throws {
@@ -220,7 +220,7 @@ enum BA {
             let ci = Dictionary(uniqueKeysWithValues: imgIds.enumerated().map { ($1, $0) })
             for id in imgIds { let im = m.images[id]!; Rd += BA.rot(im.q); td += im.t }
             Kd = m.K
-            // obserwacje w kolejności punktów (id rosnąco - powtarzalnie), potem stabilne sortowanie kubełkowe po zdjęciu (w zdjęciu punkty rosnąco)
+            // observations in point order (ids ascending - reproducible), then a stable bucket sort by image (points ascending within an image)
             var oc0 = [UInt32](), op0 = [UInt32](), xy0 = [Float]()
             for pid in m.points.keys.sorted() {
                 let p = m.points[pid]!; if p.track.count < minTrack { continue }
@@ -244,8 +244,8 @@ enum BA {
             bufCam = gpu.zeros(4 * 12 * nCam); bufX = gpu.zeros(4 * 3 * nPt)
             bufXv = gpu.zeros(4 * (6 * nCam + 6)); bufDP = gpu.zeros(4 * 3 * nPt)
             bufR0 = gpu.zeros(8 * nObs); bufW0 = gpu.zeros(4 * nObs)
-            // struktura S (bloki 6×6, dolny trójkąt, kolumny blokowe): kolumna a - wiersze a, zdjęcia cf > a ze wspólnym punktem, obiektyw;
-            // równolegle po kolumnach (ślad może zawierać to samo zdjęcie dwa razy - wtedy blok przekątnej, bez osobnej pary)
+            // structure of S (6×6 blocks, lower triangle, block columns): column a - rows a, images cf > a sharing a point, lens;
+            // parallel over columns (a track may contain the same image twice - then it is the diagonal block, no separate pair)
             var col = [[Int32]](repeating: [], count: nCam)
             let T = 16, chunkC = (nCam + T - 1) / T, cOffL = cOff
             col.withUnsafeMutableBufferPointer { cp in ocS.withUnsafeBufferPointer { oc in opS.withUnsafeBufferPointer { op in
@@ -282,7 +282,7 @@ enum BA {
 
         func sum(_ b: MTLBuffer, _ n: Int) -> Double { let p = b.contents().assumingMemoryBound(to: Float.self); var s = 0.0; for i in 0..<n { s += Double(p[i]) }; return s }
 
-        /// Przewidywany spadek (model IRLS w punkcie linearyzacji) dla kroku w bufXv (kamery, obiektyw) i dp (punkty).
+        /// Predicted decrease (IRLS model at the linearization point) for the step in bufXv (cameras, lens) and dp (points).
         func predicted(dp: UnsafeMutablePointer<Float>) -> Double {
             gpu.run("mdl", nObs, [bufR0!, bufW0!, bufJ!, bufOC!, bufOP!, bufXv!, bufDP!, bufCost!, par(mu: 0, rotFixed: false, jac: false, o: Opts())])
             return sum(bufCost, nObs)
@@ -293,16 +293,16 @@ enum BA {
             return sum(bufCost, nObs)
         }
 
-        /// Krok Gaussa-Newtona z tłumieniem jak Ceres SPARSE_SCHUR: S = Hcc - Hcp Hpp⁻¹ Hpc i prawa strona w double na CPU (jakobiany
-        /// z GPU), rzadki Cholesky (Accelerate, bloki 6×6), punkty przez podstawienie wstecz. Faza 1 równolegle po punktach (Hpp⁻¹, Hpp⁻¹ g,
-        /// Q Hpp⁻¹), faza 2 równolegle po kolumnach zdjęć (każdy blok kolumny składa jeden wątek; ślad z tym samym zdjęciem dwa razy daje
-        /// oba człony krzyżowe sam z siebie). Wymiary stałe (mask = false) jako wiersze jednostkowe. nil, gdy rozkład się nie udał.
+        /// Damped Gauss-Newton step like Ceres SPARSE_SCHUR: S = Hcc - Hcp Hpp⁻¹ Hpc and the right-hand side in double on the CPU (Jacobians
+        /// from the GPU), sparse Cholesky (Accelerate, 6×6 blocks), points via back substitution. Phase 1 parallel over points (Hpp⁻¹, Hpp⁻¹ g,
+        /// Q Hpp⁻¹), phase 2 parallel over image columns (each column block is assembled by one thread; a track with the same image twice yields
+        /// both cross terms on its own). Fixed dimensions (mask = false) as identity rows. nil if the factorization failed.
         func directStep(mu: Double, mask: [Bool]) -> (x: [Double], dp: [Double])? {
             let J = bufJ.contents().assumingMemoryBound(to: Float.self), Rb = bufR.contents().assumingMemoryBound(to: Float.self)
             let Wb = bufW.contents().assumingMemoryBound(to: Float.self)
             let nb = rowIdx.count, nv = 6 * nCam + 6, T = 16, tA0 = Date()
             let dampP = { (d: Double) in mu * min(max(d, 1e-6), 1e32) }
-            // faza 1: punkty
+            // phase 1: points
             var Hi = [Double](repeating: 0, count: 9 * nPt), Hg = [Double](repeating: 0, count: 3 * nPt), QH = [Double](repeating: 0, count: 18 * nPt)
             var okP = [Bool](repeating: false, count: nPt), lensS = [Double](repeating: 0, count: 36 * T), lensB = [Double](repeating: 0, count: 6 * T)
             let chunkP = (nPt + T - 1) / T
@@ -344,7 +344,7 @@ enum BA {
                     }
                 }
             } } } } } } } } }
-            // faza 2: kolumny zdjęć
+            // phase 2: image columns
             var V = [Double](repeating: 0, count: 36 * nb), b = [Double](repeating: 0, count: nv), D = [Double](repeating: 0, count: nv)
             var lensD = [Double](repeating: 0, count: 6 * T), lensB2 = [Double](repeating: 0, count: 6 * T), lensS2 = [Double](repeating: 0, count: 36 * T)
             let chunkC = (nCam + T - 1) / T
@@ -381,7 +381,7 @@ enum BA {
                                 bp[6 * a + m] += Bo[3 * m] * hg[0] + Bo[3 * m + 1] * hg[1] + Bo[3 * m + 2] * hg[2]
                                 for n in 0..<6 { vp[36 * kpos + 6 * n + m] -= qh[3 * m] * Bo[3 * n] + qh[3 * m + 1] * Bo[3 * n + 1] + qh[3 * m + 2] * Bo[3 * n + 2] }
                             }
-                            // bloki (cf, a) dla obserwacji f śladu ze zdjęciem cf >= a (cf == a: blok przekątnej, także f == o)
+                            // blocks (cf, a) for track observations f with image cf >= a (cf == a: diagonal block, also f == o)
                             for e in Int(pOff[p])..<Int(pOff[p + 1]) {
                                 let f = Int(pObs[e]), cf = Int(oc[f]); if cf < a { continue }
                                 if Wb[f] == 0 { continue }
@@ -392,7 +392,7 @@ enum BA {
                                     while lo < hi { let mid = (lo + hi) / 2; if rix[mid] < Int32(cf) { lo = mid + 1 } else { hi = mid } }
                                     pos = lo
                                 }
-                                for m in 0..<6 { for n in 0..<6 {                  // wiersz m ze zdjęcia cf, kolumna n ze zdjęcia a: -(Bf Hi Boᵀ)
+                                for m in 0..<6 { for n in 0..<6 {                  // row m from image cf, column n from image a: -(Bf Hi Boᵀ)
                                     vp[36 * pos + 6 * n + m] -= Bf[3 * m] * BH[3 * n] + Bf[3 * m + 1] * BH[3 * n + 1] + Bf[3 * m + 2] * BH[3 * n + 2] } }
                             }
                         }
@@ -401,7 +401,7 @@ enum BA {
             } } } } } } } } } } } } } } } }
             for t in 0..<T { for m in 0..<6 { b[nv - 6 + m] += lensB2[6 * t + m] + lensB[6 * t + m]; D[nv - 6 + m] += lensD[6 * t + m]
                 for n in 0..<6 { V[36 * (nb - 1) + 6 * n + m] += lensS2[36 * t + 6 * n + m] + lensS[36 * t + 6 * n + m] } } }
-            // tłumienie, wymiary stałe
+            // damping, fixed dimensions
             for a in 0...nCam {
                 let dpos = colStart[a]
                 for m in 0..<6 { V[36 * dpos + 7 * m] += dampP(D[6 * a + m]) }
@@ -412,15 +412,15 @@ enum BA {
                 }
             }
             for i in 0..<nv where !mask[i] { b[i] = 0 }
-            // skalowanie Jacobiego (jak Ceres jacobi_scaling): S' = D S D, D = 1 / √diag S - inaczej ogniskowa, zniekształcenia
-            // i obroty różnią się o rzędy wielkości i Cholesky w double traci określoność
+            // Jacobi scaling (like Ceres jacobi_scaling): S' = D S D, D = 1 / √diag S - otherwise focal length, distortion
+            // and rotations differ by orders of magnitude and Cholesky in double loses definiteness
             var sc = [Double](repeating: 1, count: nv)
             for a in 0...nCam { let dpos = colStart[a]; for m in 0..<6 { let d = V[36 * dpos + 7 * m]; sc[6 * a + m] = d > 0 ? 1 / d.squareRoot() : 1 } }
             for a in 0...nCam { for pos in colStart[a]..<colStart[a + 1] { let r = Int(rowIdx[pos])
                 for m in 0..<6 { for n in 0..<6 { V[36 * pos + 6 * n + m] *= sc[6 * r + m] * sc[6 * a + n] } } } }
             for i in 0..<nv { b[i] *= sc[i] }
             let tF0 = Date()
-            // rzadki Cholesky
+            // sparse Cholesky
             var x = [Double](repeating: 0, count: nv)
             let ok: Bool = colStart.withUnsafeMutableBufferPointer { cs in rowIdx.withUnsafeMutableBufferPointer { ri in V.withUnsafeMutableBufferPointer { vp in
                 var attr = SparseAttributes_t(); attr.kind = SparseSymmetric; attr.triangle = SparseLowerTriangle
@@ -435,10 +435,10 @@ enum BA {
                     SparseSolve(f, DenseVector_Double(count: Int32(nv), data: bp.baseAddress!), DenseVector_Double(count: Int32(nv), data: xp.baseAddress!)) } }
                 return true
             } } }
-            if BA.debug { print(String(format: "      składanie %.2f s, rozkład+rozwiązanie %.2f s", tF0.timeIntervalSince(tA0), Date().timeIntervalSince(tF0))) }
+            if BA.debug { print(String(format: "      assembly %.2f s, factorization+solve %.2f s", tF0.timeIntervalSince(tA0), Date().timeIntervalSince(tF0))) }
             if !ok || x.contains(where: { !$0.isFinite }) { return nil }
             for i in 0..<nv { x[i] *= sc[i] }
-            // punkty: δp = -Hpp⁻¹ g - Hpp⁻¹ Σ w Jpᵀ (Jc δc + Ji δK)
+            // points: δp = -Hpp⁻¹ g - Hpp⁻¹ Σ w Jpᵀ (Jc δc + Ji δK)
             var dp = [Double](repeating: 0, count: 3 * nPt)
             dp.withUnsafeMutableBufferPointer { dpp in Hi.withUnsafeBufferPointer { hip in Hg.withUnsafeBufferPointer { hgp in okP.withUnsafeBufferPointer { okp in
             pOffH.withUnsafeBufferPointer { pOff in pObsH.withUnsafeBufferPointer { pObs in ocH.withUnsafeBufferPointer { oc in x.withUnsafeBufferPointer { xp in
@@ -461,13 +461,13 @@ enum BA {
             return (x, dp)
         }
 
-        /// LM do zbieżności; zwraca (koszt początkowy, końcowy, iteracje, iteracje CG razem).
+        /// LM until convergence; returns (initial cost, final cost, iterations, total CG iterations).
         func solve(rotFixed: Bool, fixed: Int, o: Opts) -> (Double, Double, Int, Int) {
             var R = Rd, t = td, X = Xd, K = Kd
             let nv = 6 * nCam + 6
             var mask = [Bool](repeating: true, count: nv)
-            // cechowanie jak FixGaugeWithTwoCamsFromWorld: zdjęcie o najmniejszym id stałe, w następnym z bazą > 1e-9 stała
-            // współrzędna przesunięcia o największej składowej bazy (przesunięcie T1 · T2⁻¹)
+            // gauge fixing like FixGaugeWithTwoCamsFromWorld: the image with the smallest id fixed; in the next one with baseline > 1e-9 the
+            // translation coordinate with the largest baseline component is fixed (translation of T1 · T2⁻¹)
             for k in 0..<6 { mask[6 * fixed + k] = false }
             for j in 0..<nCam where j != fixed {
                 var base = [Double](repeating: 0, count: 3)
@@ -498,7 +498,7 @@ enum BA {
                 tCG += Date().timeIntervalSince(tc0)
                 let xv = bufXv.contents().assumingMemoryBound(to: Float.self); for i in 0..<nv { xv[i] = Float(x[i]) }
                 let dp = bufDP.contents().assumingMemoryBound(to: Float.self); for i in 0..<(3 * nPt) { dp[i] = Float(dpD[i]) }
-                // kandydat
+                // candidate
                 var R1 = R, t1 = t, X1 = X, K1 = K
                 for i in 0..<nCam {
                     if !rotFixed { R1.replaceSubrange((9 * i)..<(9 * i + 9), with: BA.leftRot([x[6 * i], x[6 * i + 1], x[6 * i + 2]], Array(R[(9 * i)..<(9 * i + 9)]))) }
@@ -508,10 +508,10 @@ enum BA {
                 let ki = [0, 1, 4, 5, 6, 7]; for k in 0..<6 { K1[ki[k]] += x[nv - 6 + k] }
                 upload(R1, t1, X1)
                 let cost1 = evalCost(K1, par(mu: mu, rotFixed: rotFixed, jac: false, o: o))
-                // przewidywany spadek w punkcie linearyzacji (R0, W0; J nietknięte przez ocenę kandydata)
+                // predicted decrease at the linearization point (R0, W0; J untouched by evaluating the candidate)
                 let pred = predicted(dp: dp)
                 let rho = pred > 0 ? (cost0 - cost1) / pred : -1
-                if BA.debug { print(String(format: "      przewidywany spadek %.4g, rzeczywisty %.4g, ρ %.3f", pred, cost0 - cost1, rho)) }
+                if BA.debug { print(String(format: "      predicted decrease %.4g, actual %.4g, ρ %.3f", pred, cost0 - cost1, rho)) }
                 if rho > 1e-3 {
                     let dec = cost0 - cost1
                     R = R1; t = t1; X = X1; K = K1; needLin = true
@@ -520,12 +520,12 @@ enum BA {
                     cost0 = cost1
                 } else {
                     radius /= vfac; vfac *= 2
-                    upload(R, t, X); _ = evalCost(K, par(mu: mu, rotFixed: rotFixed, jac: true, o: o))   // linearyzacja z powrotem
+                    upload(R, t, X); _ = evalCost(K, par(mu: mu, rotFixed: rotFixed, jac: true, o: o))   // restore the linearization
                     if radius < 1e-32 { break }
                 }
             }
             Rd = R; td = t; Xd = X; Kd = K
-            if BA.debug { print(String(format: "    LM: linearyzacja %.2f s, układ %.2f s", tPre, tCG)) }
+            if BA.debug { print(String(format: "    LM: linearization %.2f s, system %.2f s", tPre, tCG)) }
             return (first, cost0, it, cgTotal)
         }
 
@@ -536,9 +536,9 @@ enum BA {
         }
     }
 
-    // MARK: odrzucanie obserwacji (jak ObservationManager)
+    // MARK: observation rejection (like ObservationManager)
 
-    /// Błąd rzutu obserwacji w pikselach.
+    /// Reprojection error of an observation in pixels.
     static func reproj(_ m: Model, _ img: UInt32, _ X: [Double], _ xy: (Double, Double)) -> Double {
         let im = m.images[img]!, R = rot(im.q)
         let Xc = (0..<3).map { R[3 * $0] * X[0] + R[3 * $0 + 1] * X[1] + R[3 * $0 + 2] * X[2] + im.t[$0] }
@@ -548,8 +548,8 @@ enum BA {
         return ((u - xy.0) * (u - xy.0) + (v - xy.1) * (v - xy.1)).squareRoot()
     }
 
-    /// Prostowanie jak IterativeUndistortion (COLMAP sensor/models.h): Newton na x + d(x) = x0, 100 iteracji, krok ograniczony
-    /// do max(0.1 |x|, 0.1), koniec przy |krok|² < 1e-10; nil gdy się nie zbiegło (COLMAP: CamFromImg bez wyniku).
+    /// Undistortion like IterativeUndistortion (COLMAP sensor/models.h): Newton on x + d(x) = x0, 100 iterations, step limited
+    /// to max(0.1 |x|, 0.1), stop when |step|² < 1e-10; nil if it did not converge (COLMAP: CamFromImg with no result).
     static func undistort(_ K: [Double], _ px: (Double, Double)) -> (Double, Double)? {
         let k1 = K[4], k2 = K[5], p1 = K[6], p2 = K[7], x0 = (px.0 - K[2]) / K[0], y0 = (px.1 - K[3]) / K[1]
         var u = x0, v = y0
@@ -568,8 +568,8 @@ enum BA {
         return nil
     }
 
-    /// Jak ObservationManager::FilterPoints3DWithLargeReprojectionError (NORMALIZED): błąd = |x/z punktu - wyprostowana obserwacja|
-    /// (nieskończony za kamerą albo bez zbieżności prostowania); punkt usuwany, gdy zostałoby mniej niż 2 obserwacje.
+    /// Like ObservationManager::FilterPoints3DWithLargeReprojectionError (NORMALIZED): error = |x/z of the point - undistorted observation|
+    /// (infinite behind the camera or when undistortion does not converge); a point is removed when fewer than 2 observations would remain.
     static func filterReproj(_ m: inout Model, _ maxN: Double) -> Int {
         var removed = 0, R = [UInt32: [Double]](), und = [UInt32: [(Double, Double)?]]()
         for (id, im) in m.images { R[id] = rot(im.q); und[id] = im.xy.map { undistort(m.K, $0) } }
@@ -593,7 +593,7 @@ enum BA {
         return removed
     }
 
-    /// Jak Reconstruction::Normalize (rozpiętość 10, percentyle 0.1-0.9 środków kamer): X' = s (X - c), t' = s t + s R c.
+    /// Like Reconstruction::Normalize (extent 10, percentiles 0.1-0.9 of camera centers): X' = s (X - c), t' = s t + s R c.
     static func normalize(_ m: inout Model) {
         let ids = m.images.keys.sorted(); if ids.count < 2 { return }
         var co = [[Double]](repeating: [], count: 3)
@@ -609,7 +609,7 @@ enum BA {
         for pid in Array(m.points.keys) { m.points[pid]!.X = (0..<3).map { s * (m.points[pid]!.X[$0] - c[$0]) } }
     }
 
-    /// Usuwa punkty, których największy kąt między promieniami jest mniejszy niż minDeg.
+    /// Removes points whose largest angle between rays is smaller than minDeg.
     static func filterAngle(_ m: inout Model, _ minDeg: Double) -> Int {
         var C = [UInt32: [Double]]()
         for (id, im) in m.images { let R = rot(im.q); C[id] = (0..<3).map { k in -(R[k] * im.t[0] + R[3 + k] * im.t[1] + R[6 + k] * im.t[2]) } }
@@ -618,7 +618,7 @@ enum BA {
             let p = m.points[pid]!
             let rays = p.track.map { (img, _) -> [Double] in let c = C[img]!, d = (0..<3).map { p.X[$0] - c[$0] }, n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).squareRoot(); return d.map { $0 / n } }
             var ok = false
-            // jak CalculateTriangulationAngle: min(kąt, π - kąt) - za mały także dla promieni prawie przeciwnych
+            // like CalculateTriangulationAngle: min(angle, π - angle) - too small also for nearly opposite rays
             outer: for a in 0..<rays.count { for b in (a + 1)..<rays.count {
                 let c = rays[a][0] * rays[b][0] + rays[a][1] * rays[b][1] + rays[a][2] * rays[b][2]
                 if abs(c) < cmin { ok = true; break outer }
@@ -628,7 +628,7 @@ enum BA {
         return removed
     }
 
-    // MARK: przebieg jak GlobalMapper::IterativeBundleAdjustment
+    // MARK: pipeline like GlobalMapper::IterativeBundleAdjustment
 
     static let debug = ProcessInfo.processInfo.environment["LIVESPLAT_BA_DEBUG"] != nil
         static let MAX_NORM_ERR = 1e-2, MIN_TRI_DEG = 1.0, NUM_ITER = 3, MIN_TRACK = 3
@@ -639,13 +639,13 @@ enum BA {
             let fixed = 0
             let (c0, c1, it, cg) = pr.solve(rotFixed: rotFixed, fixed: fixed, o: o)
             pr.write(into: &m)
-            print(String(format: "  %@: %d zdjęć, %d punktów, %d obserwacji; koszt %.4g -> %.4g, LM %d, CG %d; %.1f s",
+            print(String(format: "  %@: %d images, %d points, %d observations; cost %.4g -> %.4g, LM %d, CG %d; %.1f s",
                          tag, pr.nCam, pr.nPt, pr.nObs, c0, c1, it, cg, Date().timeIntervalSince(t)))
         }
         var ite = 0
         while ite < NUM_ITER {
-            try lm(true, "BA \(ite + 1)/\(NUM_ITER) obroty stałe")
-            try lm(false, "BA \(ite + 1)/\(NUM_ITER) wszystko")
+            try lm(true, "BA \(ite + 1)/\(NUM_ITER) fixed rotations")
+            try lm(false, "BA \(ite + 1)/\(NUM_ITER) everything")
             normalize(&m)
             var status = true, filtered = 0
             while status && ite < NUM_ITER {
@@ -653,40 +653,40 @@ enum BA {
                 filtered += filterReproj(&m, scaling * MAX_NORM_ERR)
                 if Double(filtered) > 1e-3 * Double(m.points.count) { status = false } else { ite += 1 }
             }
-            print("  odrzucone obserwacje: \(filtered)")
-            if status { print("  mniej niż 0.1 % odrzuconych - koniec"); break }
+            print("  rejected observations: \(filtered)")
+            if status { print("  less than 0.1 % rejected - done"); break }
             ite += 1
         }
         let a = filterReproj(&m, MAX_NORM_ERR), b = filterAngle(&m, MIN_TRI_DEG)
-        print("  końcowe odrzucanie: obserwacji \(a), punktów o małym kącie \(b); zostało \(m.points.count) punktów")
+        print("  final rejection: observations \(a), points with small angle \(b); \(m.points.count) points remain")
     }
 
-    /// livesplat ba-once <we> <wy>: jeden LM bez odrzucania (strata kwadratowa, wszystkie punkty, 100 iteracji) - porównanie samego
-    /// solvera z colmap bundle_adjuster (te same ustawienia domyślne).
+    /// livesplat ba-once <in> <out>: a single LM without rejection (squared loss, all points, 100 iterations) - compares the solver alone
+    /// with colmap bundle_adjuster (same default settings).
     static func once(input: String, output: String) throws {
         let t = Date()
         var m = try load(input)
         var o = Opts(); o.huber = false; o.maxIter = 100; o.ftol = 0
         let pr = try Problem(m, minTrack: 2)
         let (c0, c1, it, cg) = pr.solve(rotFixed: false, fixed: 0, o: o); pr.write(into: &m)
-        print(String(format: "BA raz: %d zdjęć, %d punktów, %d obserwacji; koszt %.6g -> %.6g, LM %d, CG %d; RMS %.4f px; obiektyw %@; %.1f s",
+        print(String(format: "BA once: %d images, %d points, %d observations; cost %.6g -> %.6g, LM %d, CG %d; RMS %.4f px; lens %@; %.1f s",
                      pr.nCam, pr.nPt, pr.nObs, c0, c1, it, cg, rms(m), m.K.map { String(format: "%.5g", $0) }.joined(separator: " "), Date().timeIntervalSince(t)))
         try save(m, output, rigs: "\(input)/rigs.bin")
     }
 
-    /// livesplat ba <model wejściowy> <model wyjściowy>
+    /// livesplat ba <input model> <output model>
     static func run(input: String, output: String) throws {
         let t = Date()
         var m = try load(input)
-        print("model: \(m.images.count) zdjęć, \(m.points.count) punktów, obiektyw \(m.K.map { String(format: "%.4g", $0) }.joined(separator: " "))")
+        print("model: \(m.images.count) images, \(m.points.count) points, lens \(m.K.map { String(format: "%.4g", $0) }.joined(separator: " "))")
         try iterative(&m)
         try save(m, output, rigs: "\(input)/rigs.bin")
-        print(String(format: "GOTOWE: obiektyw %@; %.0f s", m.K.map { String(format: "%.4g", $0) }.joined(separator: " "), Date().timeIntervalSince(t)))
+        print(String(format: "DONE: lens %@; %.0f s", m.K.map { String(format: "%.4g", $0) }.joined(separator: " "), Date().timeIntervalSince(t)))
     }
 
-    // MARK: sprawdzian syntetyczny (wzorem estimators/bundle_adjustment_test.cc: znana scena, zaburzenie, odzyskanie)
+    // MARK: synthetic check (modeled on estimators/bundle_adjustment_test.cc: known scene, perturbation, recovery)
 
-    /// Scena: nc kamer na okręgu patrzących do środka, np punktów w sześcianie, obiektyw OPENCV; obserwacje dokładne + szum (px).
+    /// Scene: nc cameras on a circle looking at the center, np points in a cube, OPENCV lens; exact observations + noise (px).
     static func synthetic(nc: Int, np: Int, noise: Double, drop: Double = 0.3, _ g: inout SplitMix) -> Model {
         var m = Model(); m.camId = 1; m.camModel = 4; m.w = 1280; m.h = 960
         m.K = [800, 805, 640, 480, -0.05, 0.01, 0.001, -0.0005]
@@ -721,13 +721,13 @@ enum BA {
         return m
     }
 
-    /// Środki kamer modelu (posortowane id).
+    /// Camera centers of the model (sorted by id).
     static func centers(_ m: Model) -> [[Double]] {
         m.images.keys.sorted().map { id in let im = m.images[id]!, R = rot(im.q); return (0..<3).map { k in -(R[k] * im.t[0] + R[3 + k] * im.t[1] + R[6 + k] * im.t[2]) } }
     }
 
-    /// Błąd póz wobec prawdy po dopasowaniu podobieństwem bez obrotu (skala i przesunięcie najmniejszych kwadratów; obroty porównane
-    /// wprost): (największy kąt obrotu w stopniach, największy błąd środka).
+    /// Pose error vs. ground truth after a similarity alignment without rotation (least-squares scale and translation; rotations compared
+    /// directly): (largest rotation angle in degrees, largest center error).
     static func poseError(_ m: Model, _ truth: Model) -> (Double, Double) {
         let ce = centers(m), ct = centers(truth), n = Double(ce.count)
         let me = (0..<3).map { k in ce.reduce(0) { $0 + $1[k] } / n }, mt = (0..<3).map { k in ct.reduce(0) { $0 + $1[k] } / n }
@@ -738,7 +738,7 @@ enum BA {
         for (i, id) in m.images.keys.sorted().enumerated() {
             maxC = max(maxC, (0..<3).map { k in sc * (ce[i][k] - me[k]) + mt[k] - ct[i][k] }.map { $0 * $0 }.reduce(0, +).squareRoot())
             let A = rot(m.images[id]!.q), B = rot(truth.images[id]!.q)
-            var tr = 0.0; for r in 0..<3 { for k in 0..<3 { tr += A[3 * r + k] * B[3 * r + k] } }   // ślad A Bᵀ
+            var tr = 0.0; for r in 0..<3 { for k in 0..<3 { tr += A[3 * r + k] * B[3 * r + k] } }   // trace of A Bᵀ
             maxR = max(maxR, acos(min(1, max(-1, (tr - 1) / 2))) * 180 / .pi)
         }
         return (maxR, maxC)
@@ -752,10 +752,10 @@ enum BA {
 
     static func test() throws {
         var g = SplitMix(7), ok = 0
-        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("NIE: \(what)") }; ok += 1; print("  ok: \(what)") }
+        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("FAILED: \(what)") }; ok += 1; print("  ok: \(what)") }
         for (noise, huber) in [(0.0, false), (0.5, false), (0.5, true)] {
             let truth = synthetic(nc: 30, np: 3000, noise: noise, &g); var m = truth
-            for id in m.images.keys where id != 1 {                          // zdjęcie 1 = cechowanie (stałe)
+            for id in m.images.keys where id != 1 {                          // image 1 = gauge (fixed)
                 let w = (0..<3).map { _ in (Double(g.next() % 1000) / 1000 - 0.5) * 0.02 }
                 m.images[id]!.q = quat(leftRot(w, rot(m.images[id]!.q))); m.images[id]!.t = m.images[id]!.t.map { $0 + (Double(g.next() % 1000) / 1000 - 0.5) * 0.05 }
             }
@@ -765,14 +765,14 @@ enum BA {
             var o = Opts(); o.huber = huber; o.ftol = 1e-10
             let t = Date(); let (c0, c1, it, cg) = pr.solve(rotFixed: false, fixed: 0, o: o); pr.write(into: &m)
             let r1 = rms(m), df = abs(m.K[0] / truth.K[0] - 1)
-            print(String(format: "  szum %.1f px%@: RMS %.2f -> %.4f px, koszt %.3g -> %.3g, LM %d, CG %d, %.2f s; fx %.2f (prawda %.0f), k1 %.4f (%.4f)",
+            print(String(format: "  noise %.1f px%@: RMS %.2f -> %.4f px, cost %.3g -> %.3g, LM %d, CG %d, %.2f s; fx %.2f (truth %.0f), k1 %.4f (%.4f)",
                          noise, huber ? " Huber" : "", r0, r1, c0, c1, it, cg, Date().timeIntervalSince(t), m.K[0], truth.K[0], m.K[4], truth.K[4]))
-            if noise == 0 { try expect(r1 < 0.02 && df < 1e-3, "bez szumu: RMS < 0.02 px, fx w 0.1 %") }
-            else {                                                            // szum na współrzędną -> błąd 2D √2 · szum (minus stopnie swobody)
+            if noise == 0 { try expect(r1 < 0.02 && df < 1e-3, "no noise: RMS < 0.02 px, fx within 0.1 %") }
+            else {                                                            // noise per coordinate -> 2D error √2 · noise (minus degrees of freedom)
                 let e = noise * 2.0.squareRoot()
-                try expect(r1 < e * 1.01 && r1 > e * 0.9 && df < 5e-3, "szum \(noise) px\(huber ? " Huber" : ""): RMS ≈ √2 · szum (\(String(format: "%.3f", r1)) z \(String(format: "%.3f", e))), fx w 0.5 %")
+                try expect(r1 < e * 1.01 && r1 > e * 0.9 && df < 5e-3, "noise \(noise) px\(huber ? " Huber" : ""): RMS ≈ √2 · noise (\(String(format: "%.3f", r1)) vs. \(String(format: "%.3f", e))), fx within 0.5 %")
             }
         }
-        print("sprawdziany BA: \(ok) ok")
+        print("BA checks: \(ok) ok")
     }
 }

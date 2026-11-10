@@ -3,49 +3,49 @@ import CoreMotion
 import ImageIO
 import UIKit
 
-/// Opis nagrania (recording.json, wysyłany razem z filmem).
+/// Recording description (recording.json, sent together with the video).
 struct RecordingInfo: Codable {
     struct Frame: Codable {
         let i: Int; let t: Double; let fx: Float?, fy: Float?, cx: Float?, cy: Float?
-        var exposure: Double? = nil         // faktyczny czas naświetlania klatki [s] (kontrola blokady)
+        var exposure: Double? = nil         // actual frame exposure time [s] (lock check)
     }
-    let camera: String                      // "ultrawide" (0,5×) albo "wide" (1×, gdy brak 0,5×)
-    let width: Int, height: Int             // klatki w orientacji sensora
-    let rotation: Int                       // obrót wyświetlania (°, jak w pliku) z grawitacji na starcie
-    let gravity: [Double]                   // grawitacja w układzie telefonu na starcie (CoreMotion)
-    let exposure: Double, iso: Float, whiteBalance: [Float]   // zablokowane ustawienia
-    let lidar: String                       // "recorded" albo powód braku
-    let lidarToCamera: [Float]?             // macierz 4×3 (kolumnami) LiDAR -> kamera nagrania, jeśli iOS ją podaje
-    var lidarToCameraFrom: String? = nil    // skąd: "lidar" (wprost) albo "wide" (kamera 1×, do której iOS dopasowuje głębię LiDAR-u)
-    var intrinsics: String? = nil           // intrinsics klatek: "delivered" albo powód braku (diagnostyka)
+    let camera: String                      // "ultrawide" (0.5×) or "wide" (1×, when there is no 0.5×)
+    let width: Int, height: Int             // frames in sensor orientation
+    let rotation: Int                       // display rotation (°, as in the file) from gravity at start
+    let gravity: [Double]                   // gravity in the phone's frame at start (CoreMotion)
+    let exposure: Double, iso: Float, whiteBalance: [Float]   // locked settings
+    let lidar: String                       // "recorded" or the reason it is missing
+    let lidarToCamera: [Float]?             // 4×3 matrix (column-major) LiDAR -> recording camera, if iOS provides it
+    var lidarToCameraFrom: String? = nil    // source: "lidar" (direct) or "wide" (the 1× camera that iOS aligns LiDAR depth to)
+    var intrinsics: String? = nil           // frame intrinsics: "delivered" or the reason they are missing (diagnostics)
     let depthFrames: Int
-    let frames: [Frame]                     // t: czas klatki w zegarze hosta (ten sam co w depth.bin)
+    let frames: [Frame]                     // t: frame time in the host clock (same as in depth.bin)
 }
 
-/// Jedyny tryb aplikacji: film pokoju kamerą 0,5× (gdy jej brak - 1× z ostrzeżeniem) z zablokowaną ekspozycją, balansem bieli
-/// i ostrością, do tego głębia LiDAR (gdy telefon ją ma i pozwala łączyć ją z 0,5×), potem wysyłka do Memorooms na Macu (Peer.swift):
-/// recording.json, depth.bin, video.mov, done. Bez ARKit (ARKit używa tylko kamery 1×); pion z grawitacji CoreMotion -> obrót w pliku.
-/// Telefon bez 0,5×: kamera 1× (ta sama ścieżka AVFoundation). ARKit usunięty 8.11 (skala: LiDAR albo IMU w Memorooms).
-/// motion.json: zawsze, IMU 100 Hz w zegarze hosta (ten sam co klatki): t, przyspieszenie użytkownika [g], grawitacja [g], obrót [rad/s]
-/// w układzie telefonu (CoreMotion: x w prawo, y w górę ekranu, z do patrzącego).
-/// depth.bin: "LIDR", wersja UInt32 = 1, potem klatki: t Float64, w, h Int32, intrinsics 3×3 Float32 (kolumnami), wymiary
-/// odniesienia intrinsics 2×Float32, głębia w×h Float16 [m] wierszami.
-/// Dawne tryby (zdjęcia, sześcian, dwie kamery, dokładka, serwer Python, ARKit) są w ios/legacy-2026-11-08.tar.gz.
+/// The app's only mode: a video of the room with the 0.5× camera (if missing, 1× with a warning) with locked exposure, white balance
+/// and focus, plus LiDAR depth (when the phone has it and allows combining it with 0.5×), then sent to Memorooms on the Mac (Peer.swift):
+/// recording.json, depth.bin, video.mov, done. No ARKit (ARKit only uses the 1× camera); vertical from CoreMotion gravity -> rotation in the file.
+/// Phone without 0.5×: 1× camera (same AVFoundation path). ARKit removed 2026-11-08 (scale: LiDAR or IMU in Memorooms).
+/// motion.json: always, 100 Hz IMU in the host clock (same as the frames): t, user acceleration [g], gravity [g], rotation rate [rad/s]
+/// in the phone's frame (CoreMotion: x to the right, y up the screen, z toward the viewer).
+/// depth.bin: "LIDR", version UInt32 = 1, then frames: t Float64, w, h Int32, intrinsics 3×3 Float32 (column-major), intrinsics
+/// reference dimensions 2×Float32, depth w×h Float16 [m] row-major.
+/// Former modes (photos, cube, two cameras, top-up capture, Python server, ARKit) are in ios/legacy-2026-11-08.tar.gz.
 final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate,
                           @unchecked Sendable {
     enum Phase: Equatable { case idle, preparing, recording, waitingForMac, sending, sent, failed }
 
-    static let exposure = CMTime(value: 1, timescale: 500)        // krótko: telefon stale w ruchu
-    static let darkExposure = CMTime(value: 1, timescale: 250)    // gdy na 1/500 brakuje ISO
-    static let maxBlur = 1.5                                      // przewidywane rozmycie klatki [px], powyżej „wolniej”
+    static let exposure = CMTime(value: 1, timescale: 500)        // short: the phone is constantly moving
+    static let darkExposure = CMTime(value: 1, timescale: 250)    // when ISO is insufficient at 1/500
+    static let maxBlur = 1.5                                      // predicted frame blur [px]; above this, “slower”
     static let minSeconds = 10.0
     static let maxWidth: Int32 = 1920
     static let bitRate = 25_000_000
 
-    // sprzęt (stałe dla telefonu)
+    // hardware (constant for the phone)
     static let ultraWide = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
     static let lidarDevice = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
-    /// Czy telefon pozwala nagrywać naraz 0,5× i LiDAR (zestaw urządzeń sesji wielu kamer).
+    /// Whether the phone can record 0.5× and LiDAR at once (multi-camera session device set).
     static var lidarWithUltraWide: Bool {
         guard AVCaptureMultiCamSession.isMultiCamSupported, ultraWide != nil, lidarDevice != nil else { return false }
         let ds = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInUltraWideCamera, .builtInLiDARDepthCamera], mediaType: .video, position: .back)
@@ -53,7 +53,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             s.contains { $0.deviceType == .builtInUltraWideCamera } && s.contains { $0.deviceType == .builtInLiDARDepthCamera }
         }
     }
-    /// Ostrzeżenie (brak 0,5×) i uwaga o LiDAR-ze na ekran startowy.
+    /// Warning (no 0.5×) and LiDAR note for the start screen.
     static var cameraWarning: String? {
         ultraWide == nil ? "This iPhone has no 0.5× (ultra wide) camera, so the 1× camera is used. It sees less of the room at once: keep a bit further from the walls and film more slowly." : nil
     }
@@ -69,8 +69,8 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     @Published var progress = 0.0
     @Published var message = ""
     @Published var macName = ""
-    @Published var badge = ""                                     // „0.5× · LiDAR” itp. na ekranie nagrywania
-    @Published var startError: String? = nil                      // aparat nie ruszył (komunikat na ekranie startowym)
+    @Published var badge = ""                                     // “0.5× · LiDAR” etc. on the recording screen
+    @Published var startError: String? = nil                      // camera failed to start (message on the start screen)
 
     weak var finder: MacFinder?
     var preferredMac = ""
@@ -85,18 +85,18 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private let sessionQ = DispatchQueue(label: "session")
     private let motion = CMMotionManager()
     private let lock = NSLock()
-    // pod blokadą (kolejki wideo i głębi)
+    // under the lock (video and depth queues)
     private var recording = false
     private var writer: AVAssetWriter?, input: AVAssetWriterInput?
     private var frames: [RecordingInfo.Frame] = []
     private var t0: Double?
     private var depthFile: FileHandle?, depthCount = 0
     private var rotationDeg = 0, gravity: [Double] = [0, -1, 0]
-    private var peakRate = 0.0                                    // największa |prędkość obrotu| od ostatniego sprawdzenia (szarpnięcia)
-    private let haptic = UINotificationFeedbackGenerator()       // wibracja przy rozmyciu (napisu łatwo nie zauważyć)
+    private var peakRate = 0.0                                    // largest |rotation rate| since the last check (jerks)
+    private let haptic = UINotificationFeedbackGenerator()       // vibration on blur (the text is easy to miss)
     private var lastBuzz = 0.0
     private var lastUI = 0.0
-    // wynik
+    // result
     private var dir: URL?
     private var info: RecordingInfo?
     private var settings: (exposure: Double, iso: Float, wb: [Float]) = (0, 0, [])
@@ -104,7 +104,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private var width = 0, height = 0
     private var intrinsicsNote = ""
 
-    // MARK: przebieg
+    // MARK: flow
 
     func start() {
         let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmm"
@@ -161,8 +161,8 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 }
             }
             let lid = self.lidar != nil
-            // LiDAR -> kamera nagrania: wprost (dla urządzenia LiDAR iOS zwykle zwraca nil) albo z kamery 1×, do której iOS
-            // dopasowuje mapy głębi (pole widzenia głębi = 1×)
+            // LiDAR -> recording camera: direct (iOS usually returns nil for the LiDAR device) or via the 1× camera, to which iOS
+            // aligns the depth maps (depth field of view = 1×)
             var ext: [Float]? = nil, extFrom: String? = nil
             if lid, let l = self.lidar, let c = self.camera {
                 let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
@@ -182,20 +182,20 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
     }
 
-    /// Wysyłka (także ponowna po błędzie): czeka na Maca z Memorooms, potem opis, głębia, film, koniec. Pliki znikają po sukcesie.
+    /// Sending (also a retry after an error): waits for a Mac with Memorooms, then description, depth, video, done. Files are deleted on success.
     func send() async {
         guard let dir, let info else { return }
-        await MainActor.run { self.finder?.start() }                         // „Not now” na powitaniu: szukanie (i prośba o sieć) dopiero teraz
+        await MainActor.run { self.finder?.start() }                         // “Not now” on the welcome screen: search (and the network prompt) only now
         var mac: MacFinder.Mac? = nil
         while mac == nil {
             mac = await MainActor.run { () -> MacFinder.Mac? in
                 let l = self.finder?.macs ?? []
-                return self.preferredMac.isEmpty ? l.first : l.first { $0.name == self.preferredMac }   // wybrany: tylko on
+                return self.preferredMac.isEmpty ? l.first : l.first { $0.name == self.preferredMac }   // chosen one: only that one
             }
             if mac == nil {
                 await MainActor.run { if self.phase != .waitingForMac { self.phase = .waitingForMac } }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if await MainActor.run(body: { self.phase }) != .waitingForMac { return }   // porzucone
+                if await MainActor.run(body: { self.phase }) != .waitingForMac { return }   // abandoned
             }
         }
         guard let mac else { return }
@@ -227,7 +227,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         dir = nil; info = nil; phase = .idle
     }
 
-    // MARK: kamery
+    // MARK: cameras
 
     private func stopCapture() {
         motion.stopDeviceMotionUpdates()
@@ -235,15 +235,15 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         sessionQ.async { s?.stopRunning() }
     }
 
-    /// Sesja: kamera 0,5× (albo 1×) -> wideo i podgląd; LiDAR -> głębia (sesja wielu kamer), gdy telefon na to pozwala.
+    /// Session: 0.5× camera (or 1×) -> video and preview; LiDAR -> depth (multi-camera session), when the phone allows it.
     private func configure() throws {
         guard let cam = Self.ultraWide ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
             throw NSError(domain: "Memorooms", code: 1, userInfo: [NSLocalizedDescriptionKey: "no back camera"])
         }
         if let old = session {
-            // wyjścia (videoOut, depthOut) są wspólne dla kolejnych nagrań: przypięte do starej sesji nie dają się dodać do nowej
-            // (canAddOutput false) - drugie nagranie bez klatek, zegar stał na 0:00 (9.11). Stara sesja rozbierana do końca - na kolejce
-            // sesji, po wcześniejszym startRunning/stopRunning (10.11: wcześniej na wątku głównym równolegle z nimi; awaria z TestFlight)
+            // the outputs (videoOut, depthOut) are shared across recordings: while attached to the old session they can't be added to a new one
+            // (canAddOutput false) - second recording had no frames, the timer stuck at 0:00 (2026-11-09). The old session is fully torn down - on the
+            // session queue, after any earlier startRunning/stopRunning (2026-11-10: previously on the main thread concurrently with them; TestFlight crash)
             sessionQ.sync {
                 if old.isRunning { old.stopRunning() }
                 old.beginConfiguration()
@@ -256,9 +256,9 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
         let useLidar = Self.lidarWithUltraWide
         let s: AVCaptureSession = useLidar ? AVCaptureMultiCamSession() : AVCaptureSession()
-        s.automaticallyConfiguresCaptureDeviceForWideColor = false                       // przestrzeń barw ustawiamy sami (niżej)
+        s.automaticallyConfiguresCaptureDeviceForWideColor = false                       // we set the color space ourselves (below)
         s.beginConfiguration(); defer { s.commitConfiguration() }
-        // format 4:3 o szerokości <= 1920 (największy), 30 kl./s; w sesji wielu kamer tylko formaty, które ją wspierają
+        // 4:3 format with width <= 1920 (the largest), 30 fps; in a multi-camera session only formats that support it
         let fmts = cam.formats.filter { f in
             let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
             return d.width <= Self.maxWidth && d.width * 3 == d.height * 4 && (!useLidar || f.isMultiCamSupported)
@@ -269,21 +269,21 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             cam.activeFormat = f
         }
         cam.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30); cam.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
-        // ostrość: ciągły autofokus na środek kadru do chwili blokady (lockCamera czeka, aż przestanie się przestawiać)
+        // focus: continuous autofocus on the frame center until locking (lockCamera waits until it stops adjusting)
         if cam.isFocusPointOfInterestSupported { cam.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
         if cam.isFocusModeSupported(.continuousAutoFocus) { cam.focusMode = .continuousAutoFocus }
         if cam.isSmoothAutoFocusSupported { cam.isSmoothAutoFocusEnabled = false }
-        // bez wideo HDR (tonowanie zmienne w czasie i w kadrze = plamy na ścianach) i stała przestrzeń barw sRGB
+        // no video HDR (tone mapping varying over time and across the frame = blotches on walls) and a fixed sRGB color space
         if cam.activeFormat.isVideoHDRSupported { cam.automaticallyAdjustsVideoHDREnabled = false; cam.isVideoHDREnabled = false }
         if cam.activeFormat.supportedColorSpaces.contains(.sRGB) { cam.activeColorSpace = .sRGB }
-        if cam.isLowLightBoostSupported { cam.automaticallyEnablesLowLightBoostWhenAvailable = false }   // bez sprawdzenia: wyjątek na 16e (8.11)
-        if cam.isGeometricDistortionCorrectionSupported { cam.isGeometricDistortionCorrectionEnabled = true }   // 0,5×: obraz bliski modelowi otworkowemu
+        if cam.isLowLightBoostSupported { cam.automaticallyEnablesLowLightBoostWhenAvailable = false }   // without the check: exception on the 16e (2026-11-08)
+        if cam.isGeometricDistortionCorrectionSupported { cam.isGeometricDistortionCorrectionEnabled = true }   // 0.5×: image close to the pinhole model
         cam.unlockForConfiguration()
         let dims = CMVideoFormatDescriptionGetDimensions(cam.activeFormat.formatDescription); width = Int(dims.width); height = Int(dims.height)
         let ci = try AVCaptureDeviceInput(device: cam)
         guard s.canAddInput(ci) else { throw NSError(domain: "Memorooms", code: 2, userInfo: [NSLocalizedDescriptionKey: "camera busy"]) }
         s.addInputWithNoConnections(ci)
-        videoOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]   // pełny zakres 0-255
+        videoOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]   // full range 0-255
         videoOut.alwaysDiscardsLateVideoFrames = false
         videoOut.setSampleBufferDelegate(self, queue: videoQ)
         guard s.canAddOutput(videoOut) else { throw NSError(domain: "Memorooms", code: 4, userInfo: [NSLocalizedDescriptionKey: "video output busy"]) }
@@ -292,18 +292,18 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let vc = AVCaptureConnection(inputPorts: [vp], output: videoOut)
         guard s.canAddConnection(vc) else { throw NSError(domain: "Memorooms", code: 5, userInfo: [NSLocalizedDescriptionKey: "video connection refused"]) }
         s.addConnection(vc)
-        // dopiero po dodaniu do sesji: wcześniej połączenie zgłasza brak obsługi i intrinsics nie przychodziły wcale (do 10.11)
-        if vc.isVideoStabilizationSupported { vc.preferredVideoStabilizationMode = .off }    // stabilizacja przesuwa kadr: złe intrinsics
+        // only after adding to the session: before that the connection reports it as unsupported and intrinsics never arrived (until 2026-11-10)
+        if vc.isVideoStabilizationSupported { vc.preferredVideoStabilizationMode = .off }    // stabilization shifts the frame: wrong intrinsics
         if vc.isCameraIntrinsicMatrixDeliverySupported { vc.isCameraIntrinsicMatrixDeliveryEnabled = true }
         intrinsicsNote = vc.isCameraIntrinsicMatrixDeliveryEnabled ? "enabled" : "unsupported by the connection"
         preview.setSessionWithNoConnection(s); preview.videoGravity = .resizeAspectFill
         let pc = AVCaptureConnection(inputPort: vp, videoPreviewLayer: preview)
-        if pc.isVideoRotationAngleSupported(90) { pc.videoRotationAngle = 90 }               // podgląd pionowo (aplikacja tylko pionowo)
+        if pc.isVideoRotationAngleSupported(90) { pc.videoRotationAngle = 90 }               // portrait preview (the app is portrait only)
         if s.canAddConnection(pc) { s.addConnection(pc) }
         lidar = nil
         if useLidar, let l = Self.lidarDevice {
             try l.lockForConfiguration()
-            // format: sesja wielu kamer, 30 kl./s, największa mapa głębi Float16/Float32 (najmniejszy obraz przy remisie - mniej pracy)
+            // format: multi-camera session, 30 fps, largest Float16/Float32 depth map (smallest image on a tie - less work)
             func depthW(_ f: AVCaptureDevice.Format) -> Int32 { CMVideoFormatDescriptionGetDimensions(f.formatDescription).width }
             func depthOK(_ f: AVCaptureDevice.Format) -> Bool {
                 let t = CMFormatDescriptionGetMediaSubType(f.formatDescription); return t == kCVPixelFormatType_DepthFloat16 || t == kCVPixelFormatType_DepthFloat32
@@ -321,7 +321,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             let li = try AVCaptureDeviceInput(device: l)
             if s.canAddInput(li) {
                 s.addInputWithNoConnections(li)
-                depthOut.isFilteringEnabled = false                                           // surowa głębia (bez wygładzania)
+                depthOut.isFilteringEnabled = false                                           // raw depth (no smoothing)
                 depthOut.setDelegate(self, callbackQueue: depthQ)
                 if s.canAddOutput(depthOut) { s.addOutputWithNoConnections(depthOut) }
                 if let dp = li.ports(for: .depthData, sourceDeviceType: l.deviceType, sourceDevicePosition: .back).first {
@@ -334,13 +334,13 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         badge = (Self.ultraWide != nil ? "0.5×" : "1×") + (lidar != nil ? " · LiDAR" : "")
     }
 
-    /// Stała ostrość i balans bieli, krótki czas naświetlania, ISO tak, żeby jasność została ta sama; nagrywanie rusza, gdy aparat
-    /// potwierdzi nowe ustawienia (completionHandler).
+    /// Fixed focus and white balance, short exposure time, ISO set so brightness stays the same; recording starts when the camera
+    /// confirms the new settings (completionHandler).
     private var focusWait = Date()
 
     private func lockCamera() {
         guard phase == .preparing, let d = camera else { return }
-        // autofokus jeszcze szuka: blokada teraz utrwaliłaby nieostrość na całe nagranie - czekamy (najwyżej 6 s od startu)
+        // autofocus is still searching: locking now would freeze the blur for the whole recording - we wait (at most 6 s from start)
         if d.isAdjustingFocus && Date().timeIntervalSince(focusWait) < 6 {
             if hint != "Focusing…" { hint = "Focusing…" }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.lockCamera() }
@@ -360,7 +360,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             settings = (target.seconds, iso, [wb.redGain, wb.greenGain, wb.blueGain])
             locked = (target, iso, wb, d.lensPosition)
             lockDark = wanted > fmt.maxISO
-            // start nagrywania, gdy aparat potwierdzi ustawienia; bez potwierdzenia po 1,5 s ponowna blokada, po 3 próbach start
+            // start recording once the camera confirms the settings; without confirmation, lock again after 1.5 s, start after 3 attempts
             d.setExposureModeCustom(duration: target, iso: iso) { [weak self] _ in
                 guard let self else { return }
                 DispatchQueue.main.async { self.beginRecording(dark: self.lockDark) }
@@ -379,14 +379,14 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
     }
 
-    // MARK: pilnowanie blokady ekspozycji
+    // MARK: exposure lock monitoring
 
     private var locked: (duration: CMTime, iso: Float, wb: AVCaptureDevice.WhiteBalanceGains, lens: Float)?
     private var offFrames = 0, lastRelock = 0.0, relocks = 0
     private var lockTries = 0, lockDark = false, confirmFrames = 0
 
-    /// Klatka z czasem naświetlania innym niż zablokowany o > 10 %: po 5 takich z rzędu blokujemy ponownie te same ustawienia
-    /// (najwyżej raz na sekundę). Wołane z kolejki klatek.
+    /// A frame whose exposure time differs from the locked one by > 10 %: after 5 such frames in a row we re-lock the same settings
+    /// (at most once per second). Called from the frame queue.
     private func checkLock(_ exposure: Double, _ t: Double) {
         guard let L = locked, exposure > 0 else { return }
         offFrames = abs(exposure - L.duration.seconds) / L.duration.seconds > 0.1 ? offFrames + 1 : 0
@@ -407,7 +407,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     private func beginRecording(dark: Bool) {
         guard phase == .preparing, let dir else { return }
-        // obrót wyświetlania z grawitacji (układ telefonu: x w prawo, y w górę ekranu): pionowo 90° jak zwykłe wideo iPhone'a
+        // display rotation from gravity (phone frame: x to the right, y up the screen): portrait is 90° like regular iPhone video
         let g = lock.withLock { gravity }
         let rot = abs(g[1]) >= abs(g[0]) ? (g[1] <= 0 ? 90 : -90) : (g[0] < 0 ? 0 : 180)
         if lidar != nil { FileManager.default.createFile(atPath: dir.appendingPathComponent("depth.bin").path, contents: Data("LIDR".utf8) + Data([1, 0, 0, 0])) }
@@ -421,7 +421,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         hint = dark ? "The room is dark: switch on the lights for a sharper result." : "Walk slowly along the walls."
     }
 
-    /// Plik wideo zaczyna się od pierwszej klatki nagrania (czas = jej znacznik w zegarze hosta).
+    /// The video file starts at the first recorded frame (time = its timestamp in the host clock).
     private func makeWriter(_ dir: URL, _ pts: CMTime) -> Bool {
         guard let w = try? AVAssetWriter(outputURL: dir.appendingPathComponent("video.mov"), fileType: .mov) else { return false }
         let i = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -431,7 +431,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         i.expectsMediaDataInRealTime = true
         i.transform = CGAffineTransform(rotationAngle: CGFloat(lock.withLock { rotationDeg }) * .pi / 180)
         w.add(i)
-        let date = AVMutableMetadataItem()                                     // data nagrania w pliku (Mac: data wspomnienia na kafelku)
+        let date = AVMutableMetadataItem()                                     // recording date in the file (Mac: memory date on the tile)
         date.identifier = .commonIdentifierCreationDate; date.value = ISO8601DateFormatter().string(from: Date()) as NSString
         w.metadata = [date]
         guard w.startWriting() else { return false }
@@ -440,7 +440,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         return true
     }
 
-    // MARK: klatki
+    // MARK: frames
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard lock.withLock({ recording }), let dir else { return }
@@ -449,7 +449,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         guard let input, input.isReadyForMoreMediaData, input.append(sb) else { return }
         var K: [Float]? = nil
         if let a = CMGetAttachment(sb, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data, a.count >= 48 {
-            K = a.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }                     // matrix_float3x3 kolumnami (z wypełnieniem do 4)
+            K = a.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }                     // matrix_float3x3 column-major (padded to 4)
         }
         let exif = CMGetAttachment(sb, key: kCGImagePropertyExifDictionary, attachmentModeOut: nil) as? [String: Any]
         let exp = exif?[kCGImagePropertyExifExposureTime as String] as? Double
@@ -457,7 +457,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         if let exp { checkLock(exp, pts.seconds) }
     }
 
-    /// Wspólne po zapisaniu klatki: lista klatek, zegar, podpowiedź i wibracja przy rozmyciu.
+    /// Common steps after writing a frame: frame list, timer, hint and vibration on blur.
     private func written(_ f0: RecordingInfo.Frame) {
         let t = f0.t
         let (n, start, rate) = lock.withLock { () -> (Int, Double, Double) in
@@ -471,7 +471,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         lastUI = t
         lock.withLock { peakRate = 0 }
         let s = Int(t - start), fx = Double(K?[0] ?? Float(width) * 0.45)
-        let blur = rate * settings.exposure * fx                                               // obrót · czas naświetlania · ogniskowa [px]
+        let blur = rate * settings.exposure * fx                                               // rotation · exposure time · focal length [px]
         let buzz = blur > Self.maxBlur && t - lastBuzz > 1.0
         if buzz { lastBuzz = t }
         DispatchQueue.main.async {

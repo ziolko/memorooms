@@ -17,7 +17,7 @@ kernel void fwd4(constant float* m2 [[buffer(0)]], constant float* con [[buffer(
   float rx = (px - cam[2]) / cam[0], ry = (py - cam[3]) / cam[1];
   int s = starts[tile], e = s + counts[tile];
   float T = 1.0f; float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0}; float az = 0, az2 = 0, af = 0, aw2 = 0;
-  float wmax = 0, zmax = 0; int gmax = -1; float znear = 1e9f, zfar = -1e9f; int gn = -1, gf = -1;                       // dominujący gaussian piksela (największa waga) i jego głębia
+  float wmax = 0, zmax = 0; int gmax = -1; float znear = 1e9f, zfar = -1e9f; int gn = -1, gf = -1;                       // the pixel's dominant gaussian (largest weight) and its depth
   float zct = zcut[gid];
   int last = s;
   for (int i = s; i < e; i++) {
@@ -70,7 +70,7 @@ kernel void bwd4(constant float* m2 [[buffer(0)]], constant float* con [[buffer(
   float T = Tf[gid];
   float g[8]; for (int f = 0; f < F; f++) g[f] = gi[gid * F + f];
   float gz0 = gz[8 * gid], gz1 = gz[8 * gid + 1], gz2 = gz[8 * gid + 2], gz3 = gz[8 * gid + 3], gz5 = gz[8 * gid + 5], gz6 = gz[8 * gid + 6], gz7 = gz[8 * gid + 7];
-  int gmax = imax[3 * gid], gn = imax[3 * gid + 1], gf = imax[3 * gid + 2];                                            // gradient kanału z_dom idzie tylko do dominującego gaussiana (bez gradientu przez wybór)
+  int gmax = imax[3 * gid], gn = imax[3 * gid + 1], gf = imax[3 * gid + 2];                                            // the z_dom channel gradient goes only to the dominant gaussian (no gradient through the selection)
   float zct = zcut[gid];
   float B = T * gT[gid];
   for (int i = e - 1; i >= s; i--) {
@@ -96,7 +96,7 @@ kernel void bwd4(constant float* m2 [[buffer(0)]], constant float* con [[buffer(
         float zr = num / den;
         bool zin = zr > 0.5f * zc && zr < 2.0f * zc;
         float zi = clamp(zr, 0.5f * zc, 2.0f * zc);
-        // Σw²: „cecha” gaussiana = w, więc d/dα_i ma postać kanału cech z fg = 2·w·g (T_i·fg − B/(1−α), B += w·fg = 2w²g)
+        // Σw²: the gaussian's “feature” = w, so d/dα_i has the form of a feature channel with fg = 2·w·g (T_i·fg − B/(1−α), B += w·fg = 2w²g)
         fg += zi * gz0 + zi * zi * gz1 + ((zct > 0 && zi < zct) ? gz2 : 0.0f) + 2.0f * w * gz3;
         float dzi = w * (gz0 + 2 * zi * gz1) + ((gg == gmax) ? gz5 : 0.0f) + ((gg == gn) ? gz6 : 0.0f) + ((gg == gf) ? gz7 : 0.0f);
         if (zin) { float ka = dzi / den, kp = -dzi * zr / den;
@@ -119,7 +119,7 @@ kernel void bwd4(constant float* m2 [[buffer(0)]], constant float* con [[buffer(
         }
       }
     }
-    float amx = simd_sum(fabs(dmx)), amy = simd_sum(fabs(dmy));       // 4.11 AbsGS: Σ|wkład piksela| (bez znoszenia się) do dogęszczania
+    float amx = simd_sum(fabs(dmx)), amy = simd_sum(fabs(dmy));       // 2026-11-04 AbsGS: Σ|pixel contribution| (without cancellation) for densification
     dmx = simd_sum(dmx); dmy = simd_sum(dmy); dca = simd_sum(dca); dcb = simd_sum(dcb); dcc = simd_sum(dcc); dO = simd_sum(dO);
     for (int j = 0; j < 9; j++) dq[j] = simd_sum(dq[j]);
     dsm = simd_sum(dsm);

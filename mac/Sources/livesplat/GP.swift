@@ -1,11 +1,11 @@
-// Pozycje globalne (6.11, zamiast GlobalPositioner w colmap global_mapper - Ceres na jednym rdzeniu CPU).
-// Jak GLOMAP / COLMAP: obroty stałe (z uśredniania obrotów), dla każdej obserwacji residuum BATA r = v - s (X - c): v = kierunek
-// promienia w świecie (Rᵀ · wyprostowana obserwacja, jednostkowy), c = środek kamery, X = punkt, s = skala obserwacji (>= 1e-5).
-// Strata Huber 0.1 (kamera ze znaną ogniskową), start losowy 100 · U(-1, 1), skale 1, jedna skala stała; LM do 100 iteracji,
-// spadek < 1e-5 kończy. Krok jak Ceres SPARSE_NORMAL_CHOLESKY: skale eliminowane analitycznie (1×1 na obserwację, na GPU),
-// punkty blokami 3×3, układ środków kamer (3 na zdjęcie) składany w double na CPU i rozwiązywany rzadkim Choleskym (Accelerate),
-// tłumienie i promień zaufania jak w BA.swift. Po rozwiązaniu filtry jak GlobalMapper::GlobalPositioning: kąt > 2°, kąt > 1°
-// (znana ogniskowa), kąt triangulacji < 1°, błąd znormalizowany > 0.1, normalizacja.
+// Global positioning (2026-11-06, replacing GlobalPositioner in colmap global_mapper - Ceres on a single CPU core).
+// Like GLOMAP / COLMAP: fixed rotations (from rotation averaging), for each observation the BATA residual r = v - s (X - c): v = ray
+// direction in the world (Rᵀ · undistorted observation, unit), c = camera center, X = point, s = observation scale (>= 1e-5).
+// Huber loss 0.1 (camera with known focal length), random start 100 · U(-1, 1), scales 1, one scale fixed; LM up to 100 iterations,
+// a decrease < 1e-5 terminates. Step like Ceres SPARSE_NORMAL_CHOLESKY: scales eliminated analytically (1×1 per observation, on the GPU),
+// points in 3×3 blocks, the camera-center system (3 per image) assembled in double on the CPU and solved with sparse Cholesky (Accelerate),
+// damping and trust radius as in BA.swift. After solving, filters like GlobalMapper::GlobalPositioning: angle > 2°, angle > 1°
+// (known focal length), triangulation angle < 1°, normalized error > 0.1, normalization.
 import Accelerate
 import Foundation
 import Metal
@@ -15,10 +15,10 @@ enum GP {
     #include <metal_stdlib>
     using namespace metal;
     struct Par { uint nObs, nPt, nCam, fixedObs; float delta, mu; uint jac; };
-    constant uint JS = 12;                                                    // na obserwację: B 6 | e 3 | a | ws² | w
+    constant uint JS = 12;                                                    // per observation: B 6 | e 3 | a | ws² | w
 
-    // Obserwacja: d = X - c, r = v - s d, waga Hubera; z jac: po eliminacji skali B = w s² (I - w d dᵀ / a), e = w s (r - w d (dᵀr) / a),
-    // a = w |d|² (+ tłumienie); skala stała: B = w s² I, e = w s r.
+    // Observation: d = X - c, r = v - s d, Huber weight; with jac: after scale elimination B = w s² (I - w d dᵀ / a), e = w s (r - w d (dᵀr) / a),
+    // a = w |d|² (+ damping); fixed scale: B = w s² I, e = w s r.
     kernel void glin(device const float* C [[buffer(0)]], device const float* X [[buffer(1)]], device const float* S [[buffer(2)]],
                      device const uint* oc [[buffer(3)]], device const uint* op [[buffer(4)]], device const float* V [[buffer(5)]],
                      device float* J [[buffer(6)]], device float* cost [[buffer(7)]], constant Par& P [[buffer(8)]], uint i [[thread_position_in_grid]]) {
@@ -45,7 +45,7 @@ enum GP {
         j[10] = ws2; j[11] = w;
     }
 
-    // Krok skali δs = w (dᵀr + s dᵀ(δc - δX)) / a i przewidywany spadek ½ w (|r|² - |r + s (δc - δX) - d δs|²).
+    // Scale step δs = w (dᵀr + s dᵀ(δc - δX)) / a and predicted decrease ½ w (|r|² - |r + s (δc - δX) - d δs|²).
     kernel void gds(device const float* C [[buffer(0)]], device const float* X [[buffer(1)]], device const float* S [[buffer(2)]],
                     device const uint* oc [[buffer(3)]], device const uint* op [[buffer(4)]], device const float* V [[buffer(5)]],
                     device const float* J [[buffer(6)]], device const float* dc [[buffer(7)]], device const float* dX [[buffer(8)]],
@@ -65,7 +65,7 @@ enum GP {
 
     static let DELTA: Float = 0.1, MAX_ITER = 100, FTOL = 1e-5, MIN_VIEWS = 3
 
-    /// Pozycje globalne dla modelu z obrotami i śladami (pozycje i punkty dowolne); zmienia model w miejscu.
+    /// Global positioning for a model with rotations and tracks (positions and points arbitrary); modifies the model in place.
     static func solve(_ m: inout BA.Model, seed: UInt64 = 0) throws {
         let gpu = GPU.shared; try gpu.load(src)
         let t0 = Date()
@@ -77,15 +77,15 @@ enum GP {
             let p = m.points[pid]!; if p.track.count < MIN_VIEWS { continue }
             let k = UInt32(ptIds.count); var any = false
             for (img, idx) in p.track {
-                guard let u = und[img]![Int(idx)] else { continue }            // jak COLMAP: cecha bez prostowania pominięta
+                guard let u = und[img]![Int(idx)] else { continue }            // like COLMAP: feature without undistortion skipped
                 let n = (u.0 * u.0 + u.1 * u.1 + 1).squareRoot(), ray = [u.0 / n, u.1 / n, 1 / n], R = Rs[ci[img]!]
-                for a in 0..<3 { V.append(Float(R[a] * ray[0] + R[3 + a] * ray[1] + R[6 + a] * ray[2])) }   // Rᵀ · promień
+                for a in 0..<3 { V.append(Float(R[a] * ray[0] + R[3 + a] * ray[1] + R[6 + a] * ray[2])) }   // Rᵀ · ray
                 oc.append(UInt32(ci[img]!)); op.append(k); any = true
             }
             if any { ptIds.append(pid) }
         }
         let nPt = ptIds.count, nObs = oc.count
-        // kolejność obserwacji wg zdjęcia (zakresy dla gcam/gsx2), listy obserwacji punktów
+        // observation order by image (ranges for gcam/gsx2), point observation lists
         let order = (0..<nObs).sorted { oc[$0] < oc[$1] || (oc[$0] == oc[$1] && op[$0] < op[$1]) }
         let ocs = order.map { oc[$0] }, ops = order.map { op[$0] }, Vs = order.flatMap { [V[3 * $0], V[3 * $0 + 1], V[3 * $0 + 2]] }
         var cOff = [UInt32](repeating: 0, count: nCam + 1), pOff = [UInt32](repeating: 0, count: nPt + 1)
@@ -94,8 +94,8 @@ enum GP {
         for i in 0..<nPt { pOff[i + 1] += pOff[i] }
         var fill = Array(pOff.prefix(nPt)), pObs = [UInt32](repeating: 0, count: nObs)
         for i in 0..<nObs { pObs[Int(fill[Int(ops[i])])] = UInt32(i); fill[Int(ops[i])] += 1 }
-        let fixedObs = Int(pObs[Int(pOff[0])])                                // pierwsza skala pierwszego punktu stała (jak COLMAP)
-        // start: środki i punkty 100 · U(-1, 1), skale 1
+        let fixedObs = Int(pObs[Int(pOff[0])])                                // first scale of the first point fixed (like COLMAP)
+        // start: centers and points 100 · U(-1, 1), scales 1
         var g = SplitMix(seed)
         func u() -> Double { 2 * Double(g.next() >> 11) / Double(1 << 53) - 1 }
         var Cd = (0..<(3 * nCam)).map { _ in 100 * u() }, Xd = (0..<(3 * nPt)).map { _ in 100 * u() }, Sd = [Double](repeating: 1, count: nObs)
@@ -116,7 +116,7 @@ enum GP {
         func cost(_ mu: Double, _ jac: Bool) -> Double {
             gpu.run("glin", nObs, [bC, bX, bS, bOC, bOP, bV, bJ, bCost, par(mu, jac)]); return sum(bCost, nObs)
         }
-        // struktura S (bloki 3×3 środków kamer, dolny trójkąt, kolumny blokowe): kolumna a - wiersz a i zdjęcia cf > a ze wspólnym punktem
+        // structure of S (3×3 camera-center blocks, lower triangle, block columns): column a - row a and images cf > a sharing a point
         var colStart = [Int](), rowIdx = [Int32]()
         let T = 16, chunkC = (nCam + T - 1) / T, chunkP = (nPt + T - 1) / T, cOffL = cOff
         do {
@@ -138,9 +138,9 @@ enum GP {
             colStart = [0]
             for a in 0..<nCam { rowIdx.append(Int32(a)); rowIdx += col[a]; colStart.append(rowIdx.count) }
         }
-        /// Krok LM: z GPU bloki obserwacji (B 3×3 symetryczny, e, ws²), na CPU w double: odwrotności bloków punktów A = Σ B + μ D,
-        /// h = A⁻¹ g, dopełnienie Schura S = Hcc - Σ B A⁻¹ B (równolegle po kolumnach), skalowanie Jacobiego, rzadki Cholesky, punkty
-        /// δX = -h + A⁻¹ Σ B δc. nil, gdy rozkład się nie udał (macierz prawie osobliwa przy bardzo małym tłumieniu - jak w Ceres).
+        /// LM step: observation blocks from the GPU (B 3×3 symmetric, e, ws²), on the CPU in double: inverses of point blocks A = Σ B + μ D,
+        /// h = A⁻¹ g, Schur complement S = Hcc - Σ B A⁻¹ B (parallel over columns), Jacobi scaling, sparse Cholesky, points
+        /// δX = -h + A⁻¹ Σ B δc. nil when the factorization failed (matrix nearly singular at very small damping - as in Ceres).
         func directStep(_ mu: Double) -> (x: [Double], dX: [Double])? {
             let J = bJ.contents().assumingMemoryBound(to: Float.self), nv = 3 * nCam, nb = rowIdx.count
             let damp = { (d: Double) in mu * min(max(d, 1e-6), 1e32) }
@@ -185,7 +185,7 @@ enum GP {
                             let A = aip.baseAddress! + 9 * p, hh = hp.baseAddress! + 3 * p
                             for k in 0..<3 { bp[3 * a + k] -= B[3 * k] * hh[0] + B[3 * k + 1] * hh[1] + B[3 * k + 2] * hh[2] }
                             for r in 0..<3 { for n in 0..<3 { M[3 * r + n] = A[3 * r] * B[n] + A[3 * r + 1] * B[3 + n] + A[3 * r + 2] * B[6 + n] } }   // A⁻¹ B
-                            for ee in Int(po[p])..<Int(po[p + 1]) {                 // bloki (cf, a), cf >= a (cf == a: przekątna, także f == o)
+                            for ee in Int(po[p])..<Int(po[p + 1]) {                 // blocks (cf, a), cf >= a (cf == a: diagonal, also f == o)
                                 let f = Int(pO[ee]), cf = Int(oc[f]); if cf < a { continue }
                                 let jf = J + 12 * f
                                 Bf[0] = Double(jf[0]); Bf[1] = Double(jf[1]); Bf[2] = Double(jf[2]); Bf[3] = Bf[1]; Bf[4] = Double(jf[3]); Bf[5] = Double(jf[4]); Bf[6] = Bf[2]; Bf[7] = Bf[5]; Bf[8] = Double(jf[5])
@@ -201,7 +201,7 @@ enum GP {
                     }
                 }
             } } } } } } } } } } } }
-            // tłumienie, skalowanie Jacobiego, rzadki Cholesky
+            // damping, Jacobi scaling, sparse Cholesky
             for a in 0..<nCam { for k in 0..<3 { V[9 * colStart[a] + 4 * k] += damp(Dc[3 * a + k]) } }
             var sc = [Double](repeating: 1, count: nv)
             for a in 0..<nCam { for k in 0..<3 { let d = V[9 * colStart[a] + 4 * k]; sc[3 * a + k] = d > 0 ? 1 / d.squareRoot() : 1 } }
@@ -245,7 +245,7 @@ enum GP {
             it += 1
             let mu = 1 / radius
             if needLin { upload(Cd, Xd, Sd); cost0 = cost(mu, true); if first < 0 { first = cost0 }; needLin = false }
-            else { _ = cost(mu, true) }                                       // tłumienie zmienia a (eliminacja skal)
+            else { _ = cost(mu, true) }                                       // damping changes a (scale elimination)
             guard let (x, dXd) = directStep(mu) else { radius /= vfac; vfac *= 2; if radius < 1e-32 { break }; continue }
             let xv = bXv.contents().assumingMemoryBound(to: Float.self); for i in 0..<(3 * nCam) { xv[i] = Float(x[i]) }
             let dX = bDX.contents().assumingMemoryBound(to: Float.self); for i in 0..<(3 * nPt) { dX[i] = Float(dXd[i]) }
@@ -258,7 +258,7 @@ enum GP {
             upload(C1, X1, S1)
             let cost1 = cost(mu, false)
             let rho = pred > 0 ? (cost0 - cost1) / pred : -1
-            if BA.debug { print(String(format: "    GP LM %d: μ %.3g, koszt %.6g -> %.6g, ρ %.3f", it, mu, cost0, cost1, rho)) }
+            if BA.debug { print(String(format: "    GP LM %d: μ %.3g, cost %.6g -> %.6g, ρ %.3f", it, mu, cost0, cost1, rho)) }
             if rho > 1e-3 {
                 let dec = cost0 - cost1
                 Cd = C1; Xd = X1; Sd = S1; needLin = true
@@ -270,13 +270,13 @@ enum GP {
                 if radius < 1e-32 { break }
             }
         }
-        // z powrotem do modelu: t = -R c, punkty
+        // back into the model: t = -R c, points
         for (i, id) in imgIds.enumerated() {
             let R = Rs[i], c = Array(Cd[(3 * i)..<(3 * i + 3)])
             m.images[id]!.t = (0..<3).map { -(R[3 * $0] * c[0] + R[3 * $0 + 1] * c[1] + R[3 * $0 + 2] * c[2]) }
         }
         for (k, pid) in ptIds.enumerated() { m.points[pid]!.X = Array(Xd[(3 * k)..<(3 * k + 3)]) }
-        print(String(format: "  pozycje globalne: %d zdjęć, %d punktów, %d obserwacji; koszt %.4g -> %.4g, LM %d; %.1f s",
+        print(String(format: "  global positioning: %d images, %d points, %d observations; cost %.4g -> %.4g, LM %d; %.1f s",
                      nCam, nPt, nObs, first, cost0, it, Date().timeIntervalSince(t0)))
     }
 
@@ -289,9 +289,9 @@ enum GP {
                 (d * h - e * g) * i, (b * g - a * h) * i, (a * e - b * d) * i]
     }
 
-    // MARK: filtry po pozycjach (jak GlobalMapper::GlobalPositioning)
+    // MARK: post-positioning filters (like GlobalMapper::GlobalPositioning)
 
-    /// Błąd kątowy obserwacji (rad) jak CalculateAngularReprojectionError: kąt między promieniem a kierunkiem punktu (π gdy brak prostowania).
+    /// Angular error of an observation (rad) like CalculateAngularReprojectionError: angle between the ray and the point direction (π when there is no undistortion).
     static func filterAngular(_ m: inout BA.Model, _ maxDeg: Double, deletePoints: Bool) -> Int {
         var removed = 0, R = [UInt32: [Double]](), und = [UInt32: [(Double, Double)?]]()
         for (id, im) in m.images { R[id] = BA.rot(im.q); und[id] = im.xy.map { BA.undistort(m.K, $0) } }
@@ -309,7 +309,7 @@ enum GP {
                 if e > maxR { del.append((img, idx)) } else { keep.append((img, idx)) }
             }
             if del.isEmpty { continue }
-            // jako FilterPoints3DWithLargeReprojectionError: punkt usuwany, gdy zostałoby < 2; jako DeleteObservation po kolei: to samo
+            // as FilterPoints3DWithLargeReprojectionError: point removed when < 2 would remain; as DeleteObservation one by one: the same
             if keep.count < 2 || (deletePoints && del.count >= p.track.count - 1) {
                 removed += p.track.count; for (img, idx) in p.track { m.images[img]!.pid[Int(idx)] = -1 }; m.points[pid] = nil
             } else {
@@ -321,36 +321,36 @@ enum GP {
 
     static func postFilter(_ m: inout BA.Model) {
         let a = filterAngular(&m, 2 * 1.0, deletePoints: true)
-        let b = filterAngular(&m, 1.0, deletePoints: false)                  // kamera ze znaną ogniskową
+        let b = filterAngular(&m, 1.0, deletePoints: false)                  // camera with known focal length
         let c = BA.filterAngle(&m, BA.MIN_TRI_DEG)
         let d = BA.filterReproj(&m, 10 * BA.MAX_NORM_ERR)
         BA.normalize(&m)
-        print("  filtry po pozycjach: kąt > 2° \(a), > 1° \(b), mały kąt triangulacji \(c) punktów, błąd znormalizowany \(d); zostało \(m.points.count) punktów")
+        print("  post-positioning filters: angle > 2° \(a), > 1° \(b), small triangulation angle \(c) points, normalized error \(d); \(m.points.count) points remain")
     }
 
-    /// livesplat gp <model z obrotami i śladami> <wyjście>
+    /// livesplat gp <model with rotations and tracks> <output>
     static func run(input: String, output: String, seed: UInt64 = 0) throws {
         let t = Date()
         var m = try BA.load(input)
-        print("model: \(m.images.count) zdjęć, \(m.points.count) śladów")
+        print("model: \(m.images.count) images, \(m.points.count) tracks")
         try solve(&m, seed: seed)
         postFilter(&m)
         try BA.save(m, output, rigs: "\(input)/rigs.bin")
-        print(String(format: "GOTOWE: %.0f s", Date().timeIntervalSince(t)))
+        print(String(format: "DONE: %.0f s", Date().timeIntervalSince(t)))
     }
 
-    // MARK: sprawdzian (wzorem estimators/global_positioning_test.cc: prawdziwe obroty, pozycje odtworzone z losowego startu)
+    // MARK: check (modeled on estimators/global_positioning_test.cc: true rotations, positions recovered from a random start)
 
     static func test() throws {
         var g = SplitMix(5), ok = 0
-        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("NIE: \(what)") }; ok += 1; print("  ok: \(what)") }
+        func expect(_ c: Bool, _ what: String) throws { guard c else { throw Fail("FAILED: \(what)") }; ok += 1; print("  ok: \(what)") }
         for (noise, tol) in [(0.0, 1e-4), (0.5, 0.02)] {
             let truth = BA.synthetic(nc: 30, np: 2000, noise: noise, &g); var m = truth
-            for id in m.images.keys { m.images[id]!.t = [0, 0, 0] }           // jak w teście COLMAP-a: tylko obroty zostają
+            for id in m.images.keys { m.images[id]!.t = [0, 0, 0] }           // as in the COLMAP test: only rotations are kept
             let t = Date(); try solve(&m, seed: 42)
             let (rot, cen) = BA.poseError(m, truth)
-            try expect(rot < 1e-5 && cen < tol, String(format: "szum %.1f px: środki kamer max %.2e (próg %.0e, scena ~8), %.1f s", noise, cen, tol, Date().timeIntervalSince(t)))
+            try expect(rot < 1e-5 && cen < tol, String(format: "noise %.1f px: camera centers max %.2e (threshold %.0e, scene ~8), %.1f s", noise, cen, tol, Date().timeIntervalSince(t)))
         }
-        print("sprawdziany pozycji globalnych: \(ok) ok")
+        print("global positioning checks: \(ok) ok")
     }
 }

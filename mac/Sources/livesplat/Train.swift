@@ -1,57 +1,57 @@
-// Krok 11 (stage3/steps/s11_train.py): trening splata (przepis rsP3) na GPU. Start ze splatu startowego <D>/splat/init.ply (krok init; usuwany przed zapisem wyniku), STEPS kroków w 1280×960,
-// jedna klatka na krok (permutacje SplitMix64 jak w Pythonie). Strata: zdjęcie 0.8·L1 + 0.2·(1 - SSIM) poza maską, kotwica XYZ do głębi
-// prior, zakres głębi piksela, wolna przestrzeń (FREE), igły - z gradientami policzonymi ręcznie w kernelach (te same co autograd torch). Przejście wsteczne:
-// raster bwd4 -> krycie (sigmoida), cechy (kolor do projekcji, położenie wprost do średnich), projekcja pbwd. Adam (eps 1e-15), lr położeń
-// malejące wykładniczo, normowanie kwaternionów, grubość w [1e-4, najdłuższa oś]. Dogęszczanie na CPU (pamięć współdzielona):
-// klony małych / podział dużych o średnim gradiencie > GRAD_THR, usuwanie przezroczystych i za dużych; szum SplitMix64 jak w Pythonie.
-// Zapis <D>/splat/<nazwa miejsca>.ply (kroki z liczby klatek) albo splat_<krok>.ply (kroki podane). Winietowanie obiektywu G(r) = 1 + a r² + b r⁴ (2 parametry wspólne dla nagrania, Adam na
-// CPU) i mapa jasności klatki GX×GY (dopasowanie bez gradientu, jak w Pythonie) mnożą render przed stratą - model trzyma kolory bez winiety
-// i bez ekspozycji klatek; a, b w <out>/train.json, mapy w gainmap.f32. Płaskość (PLANE_*) wyrównuje gładkie powierzchnie, gdzie prior DA3 faluje.
+// Step 11 (stage3/steps/s11_train.py): splat training (recipe rsP3) on the GPU. Starts from the seed splat <D>/splat/init.ply (init step; deleted before the result is saved), STEPS steps at 1280×960,
+// one frame per step (SplitMix64 permutations as in Python). Loss: photo 0.8·L1 + 0.2·(1 - SSIM) outside the mask, XYZ anchor to the depth
+// prior, pixel depth range, free space (FREE), needles - with gradients computed by hand in the kernels (the same as torch autograd). Backward pass:
+// raster bwd4 -> opacity (sigmoid), features (color to the projection, position directly to the means), projection pbwd. Adam (eps 1e-15), position lr
+// decaying exponentially, quaternion normalization, thickness in [1e-4, longest axis]. Densification on the CPU (shared memory):
+// clone small / split large ones with mean gradient > GRAD_THR, prune transparent and oversized ones; SplitMix64 noise as in Python.
+// Saves <D>/splat/<place name>.ply (steps from the frame count) or splat_<step>.ply (steps given). Lens vignetting G(r) = 1 + a r² + b r⁴ (2 parameters shared by the recording, Adam on the
+// CPU) and the per-frame GX×GY gain map (gradient-free fit, as in Python) multiply the render before the loss - the model keeps colors without vignetting
+// and without per-frame exposure; a, b in <out>/train.json, maps in gainmap.f32. Flatness (PLANE_*) evens out smooth surfaces where the DA3 prior undulates.
 import Foundation
 import ImageIO
 import Metal
 
 final class Trainer {
-    static var W = 1280, H = 960                                                // rozmiar treningu: 1280×960, mniejszy przy mniejszych klatkach (bez powiększania)
+    static var W = 1280, H = 960                                                // training size: 1280×960, smaller for smaller frames (no upscaling)
     static let SH_DEG = 3
     static let LR_MEAN: Float = 5e-5, LR_SCALE: Float = 1e-2, LR_ROT: Float = 1e-3, LR_OPAC: Float = 0.1, LR_DC: Float = 2.5e-3, LR_FINAL: Float = 0.01
     static let XYZC_TOL: Float = 0.01, XYZC_ABS: Float = 0.005, XYZ_RES = 320
     static let RANGE_TOL: Float = 0.015, RANGE_SMOOTH: Float = 0.02, RANGE_WIN = 31, DEXT_RATIO: Float = 1.2
-    /// Wolna przestrzeń (6.11): najbliższy gaussian piksela nie bliżej niż FREE × głębia da3c - floatery tam, gdzie kotwica XYZ ma wagę 0
-    /// (np. tło przez drzwi, ultrawide 8y: brązowa plama 1,5 m przed kamerą na tle podłogi 6 m dalej).
+    /// Free space (2026-11-06): the pixel's nearest gaussian no closer than FREE × da3c depth - floaters where the XYZ anchor has weight 0
+    /// (e.g. background through a door, ultrawide 8y: a brown blob 1.5 m in front of the camera against a floor 6 m further away).
     static let FREE: Float = 0.5
-    /// Liczba kroków (bez podanej): 12 przejść przez każdą klatkę treningową, 4000..20000 (66 klatek -> 4000, 727 -> 8724, 1700 -> 20000).
+    /// Step count (when not given): 12 passes over each training frame, 4000..20000 (66 frames -> 4000, 727 -> 8724, 1700 -> 20000).
     static let PASSES = 12, MIN_STEPS = 4000, MAX_STEPS = 20000
     static func steps(frames n: Int) -> Int { min(MAX_STEPS, max(MIN_STEPS, PASSES * n)) }
     static let DENSIFY_FROM = 500, DENSIFY_EVERY = 200, DENSIFY_MAX_FRAC = 0.03
-    static let DENSIFY_UNTIL_FRAC = 0.6                                         // dogęszczanie do 60 % kroków (9.11; wcześniej do 20000 = do końca), reszta: dopracowanie
+    static let DENSIFY_UNTIL_FRAC = 0.6                                         // densify until 60 % of steps (2026-11-09; previously until 20000 = to the end), the rest: refinement
     static let GRAD_THR: Float = 2e-4, PRUNE_OPAC: Float = 0.005, MAX_SIZE: Float = 0.1, MAX_GAUSS = 6_000_000
     static let LOG_THIN: Float = log(1e-4)
-    /// Płaskość (6.11): drugie różnice położeń P = F/A wzdłuż x i y w skalach PLANE_S px (przy 1280), kara PLANE_W·wsm·max(|e|/D - TOL, 0),
-    /// pominięte |e|/D >= CAP (krawędzie głębi). Kotwica XYZ na obszarach gładkich (wsm ~ 1: brak tekstury / głębia tylko z DA3) ma
-    /// tolerancję XYZC_TOL·(1 + XYZC_SMOOTH·wsm) - tam prior DA3 faluje (ściana IMG_0935: ±4 cm), a płaskość ma to wyrównać.
-    /// Szablon płaskości liczy się tylko tam, gdzie między jego punktami nie ma krawędzi (zasłonięcie, np. rolka ręcznika na stole, to nie
-    /// fałda): zdjęcie gładkie wzdłuż całego odcinka (min wsm z próbek co s/8), żadna próbka odcinka nie leży na krawędzi głębi prior
-    /// (ta sama maska krawędzi co w kotwicy XYZ: skok > EDGE_REL·z + EDGE_ABS w 3×3 z pasem 2 px -> pewność XC = 0), a druga różnica
-    /// renderu nie przekracza tej samej miary EDGE_REL·D + EDGE_ABS. Jedna definicja nieciągłości dla kotwicy i płaskości.
+    /// Flatness (2026-11-06): second differences of positions P = F/A along x and y at scales PLANE_S px (at 1280), penalty PLANE_W·wsm·max(|e|/D - TOL, 0),
+    /// skipped where |e|/D >= CAP (depth edges). The XYZ anchor on smooth areas (wsm ~ 1: no texture / depth only from DA3) has
+    /// tolerance XYZC_TOL·(1 + XYZC_SMOOTH·wsm) - the DA3 prior undulates there (wall in IMG_0935: ±4 cm), and flatness is meant to even it out.
+    /// A flatness stencil counts only where there is no edge between its points (an occlusion, e.g. a towel roll on a table, is not a
+    /// fold): the photo is smooth along the whole segment (min wsm of samples every s/8), no sample of the segment lies on a prior depth edge
+    /// (the same edge mask as in the XYZ anchor: jump > EDGE_REL·z + EDGE_ABS in 3×3 with a 2 px band -> confidence XC = 0), and the second difference
+    /// of the render does not exceed the same measure EDGE_REL·D + EDGE_ABS. One definition of discontinuity for the anchor and flatness.
     static let PLANE_W: Float = 1.0, PLANE_TOL: Float = 0.003, PLANE_S = [16, 48], XYZC_SMOOTH: Float = 4
-    static let EDGE_REL: Float = 0.03, EDGE_ABS: Float = 0.02                   // krawędź głębi: skok > 3 %·z + 0.02 jedn. (kotwica XYZ i płaskość)
-    /// Otwarty problem (6-7.11): ciemna półprzezroczysta warstwa 2-4 cm przed drzwiami szafy w IMG_0935 (jasność drzwi w zdjęciach zmienia się
-    /// 0,60 -> 0,53 w 10 klatkach przy przechodzeniu obok: cień filmującego / połysk). Próby: kara za Σ wag gaussianów przed cięciem głębi
-    /// piksela (cięcie od dominującego gaussiana - na drzwiach z drobnych dysków prawie nieaktywne; od mediany krycia - erodowało samą
-    /// powierzchnię: 1595 -> 438 gaussianów w płaszczyźnie drzwi). Obie usunięte 7.11 na polecenie użytkownika.
-    /// Floatery per gaussian od prioru (7.11 noc, 47331177 z LiDAR-em, usunięte): kara „środek przed priorem w pikselu środka” (per widok
-    /// i uśredniona po widokach) nie odróżnia warstw przed ścianą od ściany: prior z pewnością XC > 0 pokrywa medianowo 32 % kadru
-    /// (ściany i sufit prawie bez prioru, bo da3c nie zgadza się tam między klatkami), a gaussiany 3-50 cm od płaszczyzny ściany, które
-    /// prior widzi, w 77-86 % leżą „na” nim. Usunięcie ich nie wygładziło ściany. Nie wracać do tego bez lepszego pokrycia prioru.
-    /// Mapa jasności klatki GX×GY (6.11, jak --gain-map 4x3 w Pythonie, zatwierdzone 3.11): log mnożnika na węzłach, dopasowanie bez
-    /// gradientu od kroku GM_START (nowa = (1-BLEND)·stara + BLEND·SHRINK·pomiar, |log| <= GM_MAX); zjada automatyczną ekspozycję i
-    /// lokalne mapowanie tonów iPhone'a (ta sama szafa: 0,53 z jadalni, 0,60 z bliska), które inaczej wychodzi jako ciemne gaussiany.
-    /// 7.11: mapa per kanał RGB (GC = 3 mapy na klatkę) - auto-balans bieli zmienia B/R między klatkami o ±9 % (47331177), czego mapa
-    /// luminancyjna nie zdejmowała; wychodziło jako plamy koloru na jednolitych ścianach z widoków spoza trajektorii.
-    /// 7.11 wieczór, test 12×9 od kroku 0 (47331177): strata treningowa lepsza (L1 0,0272 -> 0,0228), ale model bez mapy odstaje od zdjęć
-    /// bardziej (globalnie -8 %, per klatka do 0,13) i plamy na ścianie z boku bez zmian - mapa zjada wygląd klatek; zostaje 4×3 od 2000.
-    /// Otwarte: cecha (średnia map po klatkach = 0), bo i przy 4×3 model renderuje ~8 % jaśniej niż zdjęcia.
+    static let EDGE_REL: Float = 0.03, EDGE_ABS: Float = 0.02                   // depth edge: jump > 3 %·z + 0.02 units (XYZ anchor and flatness)
+    /// Open problem (2026-11-06/07): a dark semi-transparent layer 2-4 cm in front of the wardrobe door in IMG_0935 (the door brightness in the photos changes
+    /// 0.60 -> 0.53 over 10 frames while walking past: the filmer's shadow / sheen). Attempts: a penalty on Σ of gaussian weights in front of the pixel depth
+    /// cut (cut from the dominant gaussian - almost inactive on a door made of small disks; from the opacity median - eroded the
+    /// surface itself: 1595 -> 438 gaussians in the door plane). Both removed 2026-11-07 at the user's request.
+    /// Per-gaussian floaters from the prior (2026-11-07 night, 47331177 with LiDAR, removed): a “center in front of the prior at the center pixel” penalty (per view
+    /// and averaged over views) does not tell layers in front of a wall from the wall: the prior with confidence XC > 0 covers a median 32 % of the frame
+    /// (walls and ceiling have almost no prior, because da3c disagrees there between frames), and 77-86 % of gaussians 3-50 cm from the wall plane that
+    /// the prior sees lie “on” it. Removing them did not smooth the wall. Do not return to this without better prior coverage.
+    /// Per-frame GX×GY gain map (2026-11-06, like --gain-map 4x3 in Python, approved 2026-11-03): log multiplier at the nodes, gradient-free
+    /// fit from step GM_START (new = (1-BLEND)·old + BLEND·SHRINK·measurement, |log| <= GM_MAX); absorbs auto exposure and
+    /// the iPhone's local tone mapping (the same wardrobe: 0.53 from the dining room, 0.60 up close), which otherwise shows up as dark gaussians.
+    /// 2026-11-07: per-RGB-channel map (GC = 3 maps per frame) - auto white balance shifts B/R between frames by ±9 % (47331177), which the luminance
+    /// map did not remove; it showed up as color blotches on uniform walls from off-trajectory views.
+    /// 2026-11-07 evening, 12×9 test from step 0 (47331177): training loss better (L1 0.0272 -> 0.0228), but the model without the map deviates from the photos
+    /// more (globally -8 %, per frame up to 0.13) and the blotches on the side wall unchanged - the map absorbs frame appearance; staying with 4×3 from 2000.
+    /// Open: gauge (mean of maps over frames = 0), because even with 4×3 the model renders ~8 % brighter than the photos.
     static let GX = 4, GY = 3, GC = 3, GM_START = 2000, GM_BLEND: Float = 0.5, GM_SHRINK: Float = 0.8, GM_MAX: Float = 0.25
 
     static let src = """
@@ -59,7 +59,7 @@ final class Trainer {
     using namespace metal;
     constant int TW_ = 80;
     constant int GX_ = \(Trainer.GX), GY_ = \(Trainer.GY), GN_ = \(Trainer.GX * Trainer.GY);
-    // mapa jasności klatki per kanał: dwuliniowo z węzłów na rogach kadru (align_corners), mnożniki exp(log); gm[3·węzeł + kanał]
+    // per-channel frame gain map: bilinear from nodes at the frame corners (align_corners), multipliers exp(log); gm[3·node + channel]
     inline float3 gmapAt(int x, int y, int W, int H, constant float* gm) {
         float u = (float)x * (GX_ - 1) / (float)(W - 1), v = (float)y * (GY_ - 1) / (float)(H - 1);
         int i0 = min((int)u, GX_ - 2), j0 = min((int)v, GY_ - 2); float fu = u - i0, fv = v - j0;
@@ -79,17 +79,17 @@ final class Trainer {
         op[i] = 1.0f / (1.0f + exp(-opac[g]));
         for (int k = 0; k < 3; k++) { ft[6 * i + k] = col[3 * i + k]; ft[6 * i + 3 + k] = means[3 * g + k]; }
     }
-    // piksel obrazu (x, y) -> indeks w układzie kafelków
+    // image pixel (x, y) -> index in the tile layout
     inline int tidx(int x, int y, int tw) { return ((y / 16) * tw + x / 16) * 256 + (y % 16) * 16 + x % 16; }
 
-    // winietowanie obiektywu (6.11): zdjęcie ≈ render · G, G = 1 + a·r² + b·r⁴, r² = 2((x-cx)/W)² + 2((y-cy)/H)² (róg kadru ≈ 1), a i b
-    // uczone razem z modelem (jedna para dla całego nagrania). Bez tego jednolita powierzchnia widziana raz w środku, raz w rogu kadru
-    // (ultrawide: ~7 % ciemniej w rogu) dostaje ciemne półprzezroczyste gaussiany przed sobą - szare plamy z nowych punktów widzenia.
+    // lens vignetting (2026-11-06): photo ≈ render · G, G = 1 + a·r² + b·r⁴, r² = 2((x-cx)/W)² + 2((y-cy)/H)² (frame corner ≈ 1), a and b
+    // learned together with the model (one pair for the whole recording). Without it a uniform surface seen once in the center, once in a frame corner
+    // (ultrawide: ~7 % darker in the corner) gets dark semi-transparent gaussians in front of it - gray blotches from new viewpoints.
     inline float vigr2(int x, int y, int W, int H, float cx, float cy) {
         float dx = ((float)x + 0.5f - cx) / (float)W, dy = ((float)y + 0.5f - cy) / (float)H; return 2 * (dx * dx + dy * dy); }
     inline float vig(float r2, float a, float b) { return 1 + a * r2 + b * r2 * r2; }
-    // dopasowanie mapy jasności klatki (bez gradientu): log(zdjęcie / render·G) per kanał w komórkach GX×GY (piksele poza maską
-    // i prawie czarne / białe wg luminancji pominięte) -> acc[16 + 3·komórka + kanał] suma, acc[16 + 3·GN_ + komórka] liczba
+    // frame gain map fit (gradient-free): log(photo / render·G) per channel in GX×GY cells (pixels outside the mask
+    // and nearly black / white by luminance skipped) -> acc[16 + 3·cell + channel] sum, acc[16 + 3·GN_ + cell] count
     kernel void gfit(device const float* out [[buffer(0)]], device const uchar* gt8 [[buffer(1)]], device const uchar* mbits [[buffer(2)]],
                      device atomic_float* acc [[buffer(3)]], constant int& W [[buffer(4)]], constant int& H [[buffer(5)]], constant int& tw [[buffer(6)]],
                      constant float* vg [[buffer(7)]], uint p [[thread_position_in_grid]]) {
@@ -107,8 +107,8 @@ final class Trainer {
         }
         atomic_fetch_add_explicit(&acc[16 + 3 * GN_ + cell], 1.0f, memory_order_relaxed);
     }
-    // przygotowanie: obraz x = G·rgb·M + gt·(1-M) (do SSIM), sumy: ΣM, Σ(A>0.5)·M, |G·rgb-gt|·M (do logu); vg = [a, b, cx, cy],
-    // gm = mapa jasności klatki (GX×GY log), G = winieta · mapa
+    // preparation: image x = G·rgb·M + gt·(1-M) (for SSIM), sums: ΣM, Σ(A>0.5)·M, |G·rgb-gt|·M (for the log); vg = [a, b, cx, cy],
+    // gm = frame gain map (GX×GY log), G = vignette · map
     kernel void prep(device const float* out [[buffer(0)]], device const float* T [[buffer(1)]], device const uchar* gt8 [[buffer(2)]],
                      device const uchar* mbits [[buffer(3)]], device float* X [[buffer(4)]], device float* Y [[buffer(5)]], device float* Mf [[buffer(6)]],
                      device atomic_float* acc [[buffer(7)]], constant int& W [[buffer(8)]], constant int& H [[buffer(9)]], constant int& tw [[buffer(10)]],
@@ -127,7 +127,7 @@ final class Trainer {
         atomic_fetch_add_explicit(&acc[1], (a > 0.5f ? 1.0f : 0.0f) * m, memory_order_relaxed);
         atomic_fetch_add_explicit(&acc[2], l1, memory_order_relaxed);
     }
-    // splot z oknem Gaussa (11, σ 1.5) bez dopełnienia: poziomo (in: nc map W×H -> W-10), pionowo (H -> H-10); transponowane (pełne)
+    // convolution with a Gaussian window (11, σ 1.5) without padding: horizontal (in: nc maps W×H -> W-10), vertical (H -> H-10); transposed (full)
     kernel void conv_h(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant float* g [[buffer(2)]], constant int& W [[buffer(3)]],
                        constant int& H [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
         int Wo = W - 10; if ((int)i >= Wo * H * nc) return;
@@ -156,13 +156,13 @@ final class Trainer {
         for (int k = 0; k < 11; k++) { int xx = x - k; if (xx >= 0 && xx < Wo) s += g[k] * in[c * Wo * H + y * Wo + xx]; }
         o[i] = s;
     }
-    // mapy do SSIM: [x, y, x², y², x·y] × 3 kanały
+    // maps for SSIM: [x, y, x², y², x·y] × 3 channels
     kernel void ssim_in(device const float* X [[buffer(0)]], device const float* Y [[buffer(1)]], device float* o [[buffer(2)]], constant int& n [[buffer(3)]],
                         uint i [[thread_position_in_grid]]) {
         if ((int)i >= 3 * n) return; float x = X[i], y = Y[i];
         o[i] = x; o[3 * n + i] = y; o[6 * n + i] = x * x; o[9 * n + i] = y * y; o[12 * n + i] = x * y;
     }
-    // SSIM w punkcie mapy i współczynniki gradientu względem μx, E[x²], E[x·y] (razem z dL/dS = -0.2 / liczba)
+    // SSIM at a map point and gradient coefficients w.r.t. μx, E[x²], E[x·y] (together with dL/dS = -0.2 / count)
     kernel void ssim_map(device const float* f [[buffer(0)]], device float* gc [[buffer(1)]], device atomic_float* acc [[buffer(2)]],
                          constant int& n [[buffer(3)]], constant float& dLdS [[buffer(4)]], uint i [[thread_position_in_grid]]) {
         if ((int)i >= 3 * n) return;
@@ -177,8 +177,8 @@ final class Trainer {
         gc[3 * n + i] = dLdS * dB2;
         gc[6 * n + i] = dLdS * 2 * dA2;
     }
-    // SSIM w jednym przejściu: okno 11×11 (iloczyn wag Gaussa, bez dopełnienia) na x = rgb·M + gt·(1-M) i y = gt; w punkcie mapy
-    // S i współczynniki gradientu względem μx, E[x²], E[x·y] (z dL/dS); bez map pośrednich
+    // SSIM in a single pass: 11×11 window (product of Gaussian weights, no padding) on x = rgb·M + gt·(1-M) and y = gt; at a map point
+    // S and gradient coefficients w.r.t. μx, E[x²], E[x·y] (with dL/dS); no intermediate maps
     kernel void ssim_fwd(device const float* X [[buffer(0)]], device const float* Y [[buffer(1)]], device float* gc [[buffer(2)]], device atomic_float* acc [[buffer(3)]],
                          constant float* g [[buffer(4)]], constant int& W [[buffer(5)]], constant int& H [[buffer(6)]], constant float& dLdS [[buffer(7)]],
                          uint i [[thread_position_in_grid]]) {
@@ -205,7 +205,7 @@ final class Trainer {
     kernel void inv_fill(device int* inv [[buffer(0)]], constant int& n [[buffer(1)]], uint i [[thread_position_in_grid]]) { if ((int)i < n) inv[i] = -1; }
     kernel void inv_set(device const int* sel [[buffer(0)]], device int* inv [[buffer(1)]], constant int& ns [[buffer(2)]], uint i [[thread_position_in_grid]]) {
         if ((int)i < ns) inv[sel[i]] = int(i); }
-    // Adam dla wszystkich n wierszy; gradient tylko dla widocznych (zwarty, wiersz j = inv[r]), pozostałe 0
+    // Adam for all n rows; gradient only for visible ones (compact, row j = inv[r]), the rest 0
     kernel void adam_s(device float* p [[buffer(0)]], device const float* gs [[buffer(1)]], device const int* inv [[buffer(2)]], device float* m [[buffer(3)]],
                        device float* v [[buffer(4)]], constant float& lr [[buffer(5)]], constant float& bc1 [[buffer(6)]], constant float& bc2s [[buffer(7)]],
                        constant int& n [[buffer(8)]], constant int& k [[buffer(9)]], uint i [[thread_position_in_grid]]) {
@@ -214,7 +214,7 @@ final class Trainer {
         m[i] = 0.9f * m[i] + 0.1f * gg; v[i] = 0.999f * v[i] + 0.001f * gg * gg;
         p[i] -= lr / bc1 * m[i] / (sqrt(v[i]) / bc2s + 1e-15f);
     }
-    // sumy pudełkowe (bez dopełnienia w mianowniku: count_include_pad = False) - poziomo / pionowo, k = połowa okna
+    // box sums (no padding in the denominator: count_include_pad = False) - horizontal / vertical, k = half window
     kernel void box_h(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant int& W [[buffer(2)]], constant int& H [[buffer(3)]],
                       constant int& k [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
         if ((int)i >= W * H * nc) return; int c = i / (W * H), r = i % (W * H), y = r / W, x = r % W; float s = 0;
@@ -227,7 +227,7 @@ final class Trainer {
         int a = max(0, y - k), b = min(H - 1, y + k); for (int j = a; j <= b; j++) s += in[c * W * H + j * W + x];
         o[i] = s / float(b - a + 1);
     }
-    // jasność zdjęcia i jej kwadrat (do gładkości 7×7) oraz piksele z głębią interpolowaną (640×480 -> W×H najbliższy)
+    // photo luminance and its square (for 7×7 smoothness) and pixels with interpolated depth (640×480 -> W×H nearest)
     kernel void smooth_in(device const float* Y [[buffer(0)]], device const uchar* interp [[buffer(1)]], device float* o [[buffer(2)]],
                           device float* oi [[buffer(3)]], constant int& W [[buffer(4)]], constant int& H [[buffer(5)]], constant int& hasI [[buffer(6)]],
                           uint p [[thread_position_in_grid]]) {
@@ -237,8 +237,8 @@ final class Trainer {
         int x = p % W, y = p / W; oi[p] = hasI ? float(interp[(y * 480 / H) * 640 + x * 640 / W]) : 0.0f;
     }
     struct LP { float tolr, rsm, xtol, xabs; float fx, fy, cx, cy; float R[9]; float t[3]; float campos[3]; int hasX; float l1w, nM, nCov, free; float ga, gb, xsm; };
-    // płaskość: drugie różnice położeń P = F/A wzdłuż x i y w dwóch skalach sc[0..1] px: e = P(p-s) + P(p+s) - 2P(p), r = |e|/D (D głębia p);
-    // kara w·(r - tol) dla tol < r < cap (cap: krawędź głębi), w = wsm·M; C = w·e/|e|/D (12 floatów na piksel) do zebrania gradientu w plane_g
+    // flatness: second differences of positions P = F/A along x and y at two scales sc[0..1] px: e = P(p-s) + P(p+s) - 2P(p), r = |e|/D (D depth of p);
+    // penalty w·(r - tol) for tol < r < cap (cap: depth edge), w = wsm·M; C = w·e/|e|/D (12 floats per pixel) for gathering the gradient in plane_g
     kernel void plane_c(device const float* out [[buffer(0)]], device const float* outz [[buffer(1)]], device const float* T [[buffer(2)]],
                         device const float* Mf [[buffer(3)]], device const float* wsmap [[buffer(4)]], device const half* XC [[buffer(5)]],
                         device float* C [[buffer(6)]], device atomic_float* acc [[buffer(7)]], constant int& W [[buffer(8)]], constant int& H [[buffer(9)]],
@@ -259,7 +259,7 @@ final class Trainer {
                 int p1 = y1 * W + x1, p2 = y2 * W + x2; if (Mf[p1] <= 0 || Mf[p2] <= 0) continue;
                 int s1 = tidx(x1, y1, tw), s2 = tidx(x2, y2, tw); float a1 = 1 - T[s1], a2 = 1 - T[s2];
                 if (a1 <= 0.5f || a2 <= 0.5f) continue;
-                // krawędź między punktami szablonu wyłącza: próbki odcinka co s/8 - min gładkości zdjęcia i maska krawędzi głębi prior (XC = 0)
+                // an edge between stencil points disables it: segment samples every s/8 - min of photo smoothness and the prior depth edge mask (XC = 0)
                 float w = w0; bool ok = true;
                 for (int k = 0; k <= 16 && ok; k++) {
                     int xs = x1 + (x2 - x1) * k / 16, ys = y1 + (y2 - y1) * k / 16; w = min(w, wsmap[ys * W + xs]);
@@ -276,7 +276,7 @@ final class Trainer {
         }
         if (lossv > 0) atomic_fetch_add_explicit(&acc[11], lossv, memory_order_relaxed);
     }
-    // gradient płaskości w pikselu q: -2·C(q) + C(q - s) + C(q + s) (szablony, w których q jest środkiem / sąsiadem) -> gi (cechy 3..5), gT
+    // flatness gradient at pixel q: -2·C(q) + C(q - s) + C(q + s) (stencils where q is the center / a neighbor) -> gi (features 3..5), gT
     kernel void plane_g(device const float* C [[buffer(0)]], device const float* out [[buffer(1)]], device const float* T [[buffer(2)]],
                         device float* gi [[buffer(3)]], device float* gT [[buffer(4)]], constant int& W [[buffer(5)]], constant int& H [[buffer(6)]],
                         constant int& tw [[buffer(7)]], constant int* sc [[buffer(8)]], constant float& wp [[buffer(9)]],
@@ -296,7 +296,7 @@ final class Trainer {
         for (int c = 0; c < 3; c++) { float gP = wp * g[c]; gi[6 * s0 + 3 + c] += gP / a; gt_ += gP * out[6 * s0 + 3 + c] / (a * a); }
         gT[s0] += gt_ * aw;
     }
-    // gradienty strat w pikselu -> układ kafelków: gi (6 cech), gz (8 kanałów, tylko 6, 7), gT
+    // loss gradients at a pixel -> tile layout: gi (6 features), gz (8 channels, only 6, 7), gT
     kernel void grads(device const float* out [[buffer(0)]], device const float* outz [[buffer(1)]], device const float* T [[buffer(2)]],
                       device const float* X [[buffer(3)]], device const float* Y [[buffer(4)]], device const float* Mf [[buffer(5)]],
                       device const float* dX [[buffer(6)]], device const float* wsmap [[buffer(7)]], device const float* FZ [[buffer(8)]],
@@ -308,7 +308,7 @@ final class Trainer {
         int n = W * H, x = p % W, y = p / W, s = tidx(x, y, tw);
         float m = Mf[p], T0 = T[s], a = max(1 - T0, 1e-4f), aw = (1 - T0 > 1e-4f) ? 1.0f : 0.0f;
         float covm = (a > 0.5f ? 1.0f : 0.0f) * m;
-        // zdjęcie: L1 + SSIM (przez x = G·M·rgb·M + gt·(1-M), G winieta, M mapa jasności klatki); dL/drgb = G·M·dL/dx,
+        // photo: L1 + SSIM (via x = G·M·rgb·M + gt·(1-M), G vignette, M frame gain map); dL/drgb = G·M·dL/dx,
         // dL/da = Σ dL/dx·rgb·M·r², dL/db = Σ dL/dx·rgb·M·r⁴ -> acc[9], acc[10]
         float r2 = vigr2(x, y, W, H, L.cx, L.cy), V = vig(r2, L.ga, L.gb), dga = 0, dgb = 0;
         float3 Mg = gmapAt(x, y, W, H, gm);
@@ -319,17 +319,17 @@ final class Trainer {
             gi[6 * s + c] = gq * G; dga += gq * r0 * Mg[c] * r2; dgb += gq * r0 * Mg[c] * r2 * r2;
         }
         if (m > 0) { atomic_fetch_add_explicit(&acc[9], dga, memory_order_relaxed); atomic_fetch_add_explicit(&acc[10], dgb, memory_order_relaxed); }
-        // zakres głębi
+        // depth range
         float D = outz[8 * s] / a, zn = outz[8 * s + 6], zf = outz[8 * s + 7];
         bool okr = zf > 0 && zn > 0;
-        float wsm = wsmap[p];                                                // gładkość zdjęcia / udział interpolowanych - policzone na CPU w tle
+        float wsm = wsmap[p];                                                // photo smoothness / share of interpolated - computed on the CPU in the background
         float Dc = max(D, 0.05f), rel = okr ? (zf - zn) / Dc : 0.0f;
         float wr = covm * (okr ? 1.0f : 0.0f) * wsm, gr = (rel - L.tolr >= 0 && okr) ? wr / Dc / max(L.nCov, 1.0f) : 0.0f;
         atomic_fetch_add_explicit(&acc[4], max(rel - L.tolr, 0.0f) * wr, memory_order_relaxed);
         for (int c = 0; c < 8; c++) gz[8 * s + c] = 0;
         gz[8 * s + 6] = -gr; gz[8 * s + 7] = gr;
-        // wolna przestrzeń: najbliższy gaussian piksela nie bliżej niż FREE × głębia da3c (także tam, gdzie głębia niepewna i kotwica XYZ
-        // nie działa); kara jednostronna, z szerokim marginesem - błędy DA3 jej nie ruszają
+        // free space: the pixel's nearest gaussian no closer than FREE × da3c depth (also where the depth is uncertain and the XYZ anchor
+        // does not act); one-sided penalty with a wide margin - DA3 errors do not trigger it
         {
             float zd = FZ[(y * 240 / H) * 320 + x * 320 / W];
             if (zd > 0 && zn > 0 && m > 0 && zn < L.free * zd) {
@@ -338,7 +338,7 @@ final class Trainer {
                 gz[8 * s + 6] -= gf;
             }
         }
-        // kotwica XYZ: P = F / A, cel = kamera + Rᵀ (promień · z)
+        // XYZ anchor: P = F / A, target = camera + Rᵀ (ray · z)
         float gt_ = 0; for (int c = 0; c < 3; c++) gi[6 * s + 3 + c] = 0;
         if (L.hasX) {
             int q = (y * 240 / H) * 320 + x * 320 / W; float zt = float(XZ[q]), cf = float(XC[q]) * m * (zt > 0 ? 1.0f : 0.0f) * (a > 0.5f ? 1.0f : 0.0f);
@@ -346,7 +346,7 @@ final class Trainer {
                 float rx = ((float)x + 0.5f - L.cx) / L.fx * zt, ry = ((float)y + 0.5f - L.cy) / L.fy * zt, rz = zt;
                 float Pt[3], P[3], dd[3], e2 = 0;
                 for (int c = 0; c < 3; c++) { Pt[c] = L.campos[c] + rx * L.R[c] + ry * L.R[3 + c] + rz * L.R[6 + c]; P[c] = out[6 * s + 3 + c] / a; dd[c] = P[c] - Pt[c]; e2 += dd[c] * dd[c]; }
-                float nrm = sqrt(e2), e = nrm - (L.xtol * (1 + L.xsm * wsm) * zt + L.xabs);   // luźniej na obszarach gładkich (prior DA3 faluje)
+                float nrm = sqrt(e2), e = nrm - (L.xtol * (1 + L.xsm * wsm) * zt + L.xabs);   // looser on smooth areas (the DA3 prior undulates)
                 atomic_fetch_add_explicit(&acc[5], max(e, 0.0f) * cf, memory_order_relaxed);
                 atomic_fetch_add_explicit(&acc[6], cf, memory_order_relaxed);
                 if (e >= 0 && nrm > 0) {
@@ -363,7 +363,7 @@ final class Trainer {
     kernel void tend(device const int* ncon [[buffer(0)]], device int* te [[buffer(1)]], constant int& nt [[buffer(2)]], uint t [[thread_position_in_grid]]) {
         if ((int)t >= nt) return; int m = 0; for (int l = 0; l < 256; l++) m = max(m, ncon[t * 256 + l]); te[t] = m;
     }
-    // skala gradientów XYZ (1 / Σcf znane dopiero po przejściu) dla kanałów 3..5 i T
+    // XYZ gradient scale (1 / Σcf known only after the pass) for channels 3..5 and T
     kernel void xyz_norm(device float* gi [[buffer(0)]], device float* gT [[buffer(1)]], device const float* acc [[buffer(2)]], constant int& nt [[buffer(3)]],
                          uint s [[thread_position_in_grid]]) {
         if ((int)s >= nt) return; float k = 1.0f / max(acc[6], 1.0f);
@@ -374,12 +374,12 @@ final class Trainer {
         if ((int)i >= n) return; float r = max(lrx[i] - lr0, 0.0f); g[i] = 2 * r / float(n);
         atomic_fetch_add_explicit(&acc[7], r * r, memory_order_relaxed);
     }
-    // po rasteryzacji wstecz: krycie (sigmoida), położenie z cech, kolor do projekcji; statystyki dogęszczania
+    // after the backward rasterization: opacity (sigmoid), position from features, color to the projection; densification statistics
     kernel void post(device const int* sel [[buffer(0)]], device const float* dop [[buffer(1)]], device const float* op [[buffer(2)]],
                      device const float* dft [[buffer(3)]], device float* gcol [[buffer(4)]], device float* dopac [[buffer(5)]],
                      constant int& n [[buffer(6)]], uint i [[thread_position_in_grid]]) {
         if ((int)i >= n) return;
-        dopac[i] = dop[i] * op[i] * (1 - op[i]);                              // gradienty zwarte: wiersz i = i-ty widoczny
+        dopac[i] = dop[i] * op[i] * (1 - op[i]);                              // compact gradients: row i = i-th visible
         for (int k = 0; k < 3; k++) gcol[3 * i + k] = dft[6 * i + k];
     }
     kernel void post2(device const int* sel [[buffer(0)]], device const float* dft [[buffer(1)]], device float* dmeans [[buffer(2)]],
@@ -389,7 +389,7 @@ final class Trainer {
         for (int k = 0; k < 3; k++) dmeans[3 * i + k] += dft[6 * i + 3 + k];
         gacc[g] += sqrt(dm2[2 * i] * dm2[2 * i] + dm2[2 * i + 1] * dm2[2 * i + 1]) * hw; gcnt[g] += 1;
     }
-    // Adam (jak torch: m, v, korekta obciążenia, eps 1e-15)
+    // Adam (as in torch: m, v, bias correction, eps 1e-15)
     kernel void adam(device float* p [[buffer(0)]], device const float* g [[buffer(1)]], device float* m [[buffer(2)]], device float* v [[buffer(3)]],
                      constant float& lr [[buffer(4)]], constant float& bc1 [[buffer(5)]], constant float& bc2s [[buffer(6)]], constant int& n [[buffer(7)]],
                      uint i [[thread_position_in_grid]]) {
@@ -402,14 +402,14 @@ final class Trainer {
     }
     """
 
-    struct LP {                                                                 // jak struct LP w kernelach
+    struct LP {                                                                 // like struct LP in the kernels
         var tolr, rsm, xtol, xabs, fx, fy, cx, cy: Float
         var R: (Float, Float, Float, Float, Float, Float, Float, Float, Float); var t: (Float, Float, Float); var campos: (Float, Float, Float)
         var hasX: Int32; var l1w, nM, nCov, free, ga, gb, xsm: Float
     }
     static let LR_VIG: Float = 1e-3
-    var vig: [Float] = [0, 0], vigM: [Float] = [0, 0], vigV: [Float] = [0, 0]   // winietowanie: a, b i stan Adama (CPU, 2 parametry)
-    var gmap = [Float]()                                                        // mapy jasności klatek: klatka × GY·GX (log mnożnika)
+    var vig: [Float] = [0, 0], vigM: [Float] = [0, 0], vigV: [Float] = [0, 0]   // vignetting: a, b and Adam state (CPU, 2 parameters)
+    var gmap = [Float]()                                                        // frame gain maps: frame × GY·GX (log multiplier)
 
     let gpu = GPU.shared
     var model: Gaussians
@@ -417,12 +417,12 @@ final class Trainer {
     var mBufs: [String: MTLBuffer] = [:], vBufs: [String: MTLBuffer] = [:]
     var gacc: MTLBuffer, gcnt: MTLBuffer
     var photoStream: PhotoStream? = nil
-    var cap = 0                                                                 // pojemność buforów modelu i Adama (wiersze)
+    var cap = 0                                                                 // capacity of the model and Adam buffers (rows)
     let gwin: MTLBuffer
     var pool: [String: MTLBuffer] = [:]
-    var hotVals = [Float]()                                                     // robocze dogęszczania GPU (pojemność rośnie raz)
+    var hotVals = [Float]()                                                     // GPU densification scratch (capacity grows once)
 
-    func buf(_ name: String, _ bytes: Int, zero: Bool = false) -> MTLBuffer {   // bufory robocze wielokrotnego użytku (rosną w razie potrzeby)
+    func buf(_ name: String, _ bytes: Int, zero: Bool = false) -> MTLBuffer {   // reusable scratch buffers (grow when needed)
         if let b = pool[name], b.length >= bytes { if zero { memset(b.contents(), 0, bytes) }; return b }
         let b = gpu.zeros(max(bytes, 4)); pool[name] = b; return b
     }
@@ -437,19 +437,19 @@ final class Trainer {
             Trainer.W = min(1280, w); Trainer.H = Trainer.W * 3 / 4
         }
         K = idx.K.map { Float($0 * Double(Trainer.W) / Double(idx.tex[0])) }
-        seedPath = "\(D)/splat/init.ply"; model = try Gaussians(ply: seedPath)   // splat startowy z kroku init
+        seedPath = "\(D)/splat/init.ply"; model = try Gaussians(ply: seedPath)   // seed splat from the init step
         try gpu.load(Trainer.src); try gpu.load(Trainer.densSrc); try Render.kernels()
-        // projekcja wstecz z gradientami zwartymi (wiersz i = i-ty widoczny zamiast g): łatka kernela pbwd z Kernels/project.metal
+        // backward projection with compact gradients (row i = i-th visible instead of g): a patch of the pbwd kernel from Kernels/project.metal
         var ps = try Paths.kernel("project")
         for (o, n) in [("kernel void pbwd(", "kernel void pbwd_c("), ("dquats[4 * g + k]", "dquats[4 * i + k]"), ("ddc[3 * g + ch]", "ddc[3 * i + ch]"),
                        ("drest[(g * KR + k) * 3 + ch]", "drest[(i * KR + k) * 3 + ch]"), ("dmeans[3 * g + k] = gp[k]; dls[3 * g + k] = gl[k];", "dmeans[3 * i + k] = gp[k]; dls[3 * i + k] = gl[k];")] {
-            guard ps.contains(o) else { throw Fail("łatka pbwd: brak \(o)") }
+            guard ps.contains(o) else { throw Fail("pbwd patch: missing \(o)") }
             ps = ps.replacingOccurrences(of: o, with: n)
         }
         try gpu.load(ps)
         let g = (0..<11).map { exp(-pow(Double($0) - 5, 2) / (2 * 1.5 * 1.5)) }, gs = g.reduce(0, +)
         gwin = gpu.buf(g.map { Float($0 / gs) })
-        gacc = gpu.zeros(4); gcnt = gpu.zeros(4)                                // właściwe (na pojemność) w run()
+        gacc = gpu.zeros(4); gcnt = gpu.zeros(4)                                // the real ones (sized to capacity) in run()
     }
 
     func ensureAdam() {
@@ -460,14 +460,14 @@ final class Trainer {
 
     func params() -> [(String, MTLBuffer)] { [("means", model.means), ("ls3", model.ls3), ("quats", model.quats), ("opac", model.opac), ("dc", model.dc), ("rest", model.rest)] }
 
-    /// Jeden krok: render, straty, gradienty, Adam. Zwraca (L1, SSIM, płaskość) do logu.
+    /// One step: render, losses, gradients, Adam. Returns (L1, SSIM, flatness) for the log.
     func step(_ k: Int, _ it: Int, _ steps: Int, _ ext: Float) throws -> (Float, Float, Float) {
         let W = Trainer.W, H = Trainer.H, n = model.n, c = cams[k]
         let R: [Float] = [c[0], c[4], c[8], c[1], c[5], c[9], c[2], c[6], c[10]].map { Float($0) }
         let t: [Float] = (0..<3).map { i in Float(-(c[i] * c[3] + c[4 + i] * c[7] + c[8 + i] * c[11])) }
         let campos = (0..<3).map { j in -(R[j] * t[0] + R[3 + j] * t[1] + R[6 + j] * t[2]) }
-        let cp: [Float] = R + t + K + [Float(W), Float(H)] + campos                // stałe kamery (setBytes, bez bufora)
-        // odrzucanie i wybór widocznych (skan na GPU)
+        let cp: [Float] = R + t + K + [Float(W), Float(H)] + campos                // camera constants (setBytes, no buffer)
+        // culling and selecting visible ones (scan on the GPU)
         let vis = buf("vis", n), visu = buf("visu", 4 * n), off = buf("off", 4 * n), tot = buf("tot", 4)
         gpu.batch { cb in
             gpu.run("cull", n, [model.means, model.ls3, cp, vis, Int32(n)], cmd: cb)
@@ -487,11 +487,11 @@ final class Trainer {
         let tw = (W + 15) / 16, th = (H + 15) / 16, nt = tw * th, F = 6
         let out = buf("out", nt * 256 * F * 4), outz = buf("outz", nt * 256 * 32), T = buf("T", nt * 256 * 4), ncon = buf("ncon", nt * 256 * 4)
         let imax = buf("imax", nt * 256 * 12), zc = buf("zc", nt * 256 * 4, zero: true), cam: [Float] = K + [0.1, 1.5]
-        // zdjęcie, maska, mapy klatki
-        let fr = photoStream!.take(it - 1); defer { photoStream!.release() }       // klatka przygotowana w tle (bufory Metal, bez kopii)
+        // photo, mask, frame maps
+        let fr = photoStream!.take(it - 1); defer { photoStream!.release() }       // frame prepared in the background (Metal buffers, no copy)
         let gt8 = fr.gt, mb = fr.mask, wsmB = fr.wsm, hasX = fr.hasX, XZ = fr.xz, XC = fr.xc
         let npx = W * H, Wo = W - 10, Ho = H - 10, nm = Wo * Ho
-        let X = buf("X", 12 * npx), Y = buf("Y", 12 * npx), Mf = buf("Mf", 4 * npx), acc = buf("acc", 4 * (16 + 4 * Trainer.GX * Trainer.GY), zero: true)   // sumy strat + mapa jasności
+        let X = buf("X", 12 * npx), Y = buf("Y", 12 * npx), Mf = buf("Mf", 4 * npx), acc = buf("acc", 4 * (16 + 4 * Trainer.GX * Trainer.GY), zero: true)   // loss sums + gain map
         let gcf = buf("gcf", 36 * nm)
         let dX = buf("dX", 12 * npx)
         let gi = buf("gi", nt * 256 * F * 4), gz = buf("gz", nt * 256 * 32), gT = buf("gT", nt * 256 * 4)
@@ -501,15 +501,15 @@ final class Trainer {
             if fitMap { gpu.run("gfit", npx, [out, gt8, mb, acc, Int32(W), Int32(H), Int32(tw), vg], cmd: cb) }
         }
         let NC = NG * Trainer.GC
-        if fitMap {                                                             // mapa jasności klatki per kanał: pomiar w komórkach -> mieszanie ze starą
+        if fitMap {                                                             // per-channel frame gain map: measurement in cells -> blend with the old one
             let s = acc.floats(16 + 4 * NG), cellPx = Float(npx) / Float(NG)
             for c in 0..<NG { for ch in 0..<Trainer.GC {
                 let cnt = s[16 + 3 * NG + c]
                 let fit: Float = cnt > 0.05 * cellPx ? s[16 + 3 * c + ch] / cnt : 0, i = k * NC + 3 * c + ch
                 gmap[i] = min(max((1 - Trainer.GM_BLEND) * gmap[i] + Trainer.GM_BLEND * Trainer.GM_SHRINK * fit, -Trainer.GM_MAX), Trainer.GM_MAX)
             } }
-            // cecha (7.11): średnia map po klatkach = 0 w każdym węźle i kanale - mapy niosą tylko różnice między klatkami, a średnią
-            // jasność i kolor nagrania trzyma model (bez tego model dryfował ~8 % jaśniej niż zdjęcia, a mapy to maskowały)
+            // gauge (2026-11-07): mean of maps over frames = 0 at every node and channel - the maps carry only differences between frames, and the mean
+            // brightness and color of the recording is held by the model (without this the model drifted ~8 % brighter than the photos, and the maps masked it)
             let nf = gmap.count / NC; var mean = [Float](repeating: 0, count: NC)
             for f in 0..<nf { for j in 0..<NC { mean[j] += gmap[f * NC + j] } }
             for j in 0..<NC { mean[j] /= Float(max(nf, 1)) }
@@ -536,12 +536,12 @@ final class Trainer {
             gpu.run("plane_g", npx, [pC, out, T, gi, gT, Int32(W), Int32(H), Int32(tw), psc, pw], cmd: cb)
             gpu.run("dext", ns, [lrx, glrx, acc, Int32(ns), Float(log(Trainer.DEXT_RATIO))], cmd: cb)
         }
-        // wstecz
+        // backward
         let dm = buf("dm", ns * 8, zero: true), dcn = buf("dcn", ns * 12, zero: true), dop = buf("dop", ns * 4, zero: true), dft = buf("dft", ns * 24, zero: true)
         let dpl = buf("dpl", ns * NPL * 4, zero: true), dmabs = buf("dmabs", ns * 8, zero: true), tend = buf("tend", nt * 4)
         let gcol = buf("gcol", ns * 12), zero3 = buf("zero3", ns * 12, zero: true), zero1 = buf("zero1", ns * 4, zero: true)
         var grads = [String: MTLBuffer]()
-        for (nm_, k_) in dims() { grads[nm_] = buf("g_" + nm_, 4 * k_ * ns) }   // gradienty zwarte: tylko widoczne (pbwd_c / post zapisują każdy wiersz)
+        for (nm_, k_) in dims() { grads[nm_] = buf("g_" + nm_, 4 * k_ * ns) }   // compact gradients: visible only (pbwd_c / post write every row)
         let inv = buf("inv", 4 * n)
         gpu.batch { cb in
             gpu.run("tend", nt, [ncon, tend, Int32(nt)], cmd: cb)
@@ -562,9 +562,9 @@ final class Trainer {
             gpu.run("qnorm", n, [model.quats, Int32(n)], cmd: cb)
             gpu.run("thick3", n, [model.ls3, Int32(n), Trainer.LOG_THIN], cmd: cb)
         }
-        if let dp = ProcessInfo.processInfo.environment["LSP_DUMP_GRADS"], it == 1 {    // diagnostyka: gradienty pierwszego kroku
+        if let dp = ProcessInfo.processInfo.environment["LSP_DUMP_GRADS"], it == 1 {    // diagnostics: first-step gradients
             let sp = sel.ptr(Int32.self)
-            for (nm_, k_) in dims() {                                            // zwarte -> pełne (n wierszy) do porównania z Pythonem
+            for (nm_, k_) in dims() {                                            // compact -> full (n rows) for comparison with Python
                 var full = [Float](repeating: 0, count: k_ * n); let gp = grads[nm_]!.ptr(Float.self)
                 for i in 0..<ns { for c in 0..<k_ { full[Int(sp[i]) * k_ + c] = gp[i * k_ + c] } }
                 try full.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(dp)_\(nm_).f32")) }
@@ -574,10 +574,10 @@ final class Trainer {
             try Data(bytes: gz.contents(), count: nt * 256 * 32).write(to: URL(fileURLWithPath: "\(dp)_gz.f32"))
             try Data(bytes: gT.contents(), count: nt * 256 * 4).write(to: URL(fileURLWithPath: "\(dp)_gT.f32"))
             try Data(bytes: sel.contents(), count: ns * 4).write(to: URL(fileURLWithPath: "\(dp)_sel.i32"))
-            print("gradienty kroku 1 (klatka \(k)) -> \(dp)_*"); exit(0)
+            print("step 1 gradients (frame \(k)) -> \(dp)_*"); exit(0)
         }
         let a = acc.floats(12)
-        do {                                                                    // Adam dla winietowania (a, b) na CPU
+        do {                                                                    // Adam for vignetting (a, b) on the CPU
             let tt = Float(it), bc1 = 1 - pow(Float(0.9), tt), bc2s = sqrt(1 - pow(Float(0.999), tt))
             for j in 0..<2 {
                 let g = a[9 + j]; vigM[j] = 0.9 * vigM[j] + 0.1 * g; vigV[j] = 0.999 * vigV[j] + 0.001 * g * g
@@ -587,16 +587,16 @@ final class Trainer {
         return (a[2] / max(nM, 1) / 3, a[3] / Float(3 * nm), a[11] * pw)
     }
 
-    /// Trening; wynik <out>/<name>.ply (name nil: splat_<kroki>).
+    /// Training; result <out>/<name>.ply (name nil: splat_<steps>).
     func run(steps: Int, out: String, name: String? = nil, comments: [String] = []) throws {
         let t0 = Date()
-        if model.deg < Trainer.SH_DEG {                                         // SH stopnia 3 (nowe współczynniki 0)
+        if model.deg < Trainer.SH_DEG {                                         // SH degree 3 (new coefficients 0)
             let kr = (Trainer.SH_DEG + 1) * (Trainer.SH_DEG + 1) - 1, old = model.restK, nb = gpu.zeros(4 * model.n * kr * 3)
             if old > 0 { let s = model.rest.ptr(Float.self), d = nb.ptr(Float.self); for i in 0..<model.n { for k in 0..<(old * 3) { d[i * kr * 3 + k] = s[i * old * 3 + k] } } }
             model.rest = nb; model.restK = kr; model.deg = Trainer.SH_DEG
         }
-        // pojemność: start × 1.25 (do MAX_GAUSS, ale nie mniej niż start - splat startowy bywa większy niż MAX_GAUSS, wtedy bez dogęszczania),
-        // rośnie ×1.5 w razie potrzeby (rzadko)
+        // capacity: start × 1.25 (up to MAX_GAUSS, but not less than start - the seed splat is sometimes larger than MAX_GAUSS, then no densification),
+        // grows ×1.5 when needed (rarely)
         cap = max(model.n, min(Trainer.MAX_GAUSS, Int(Double(model.n) * 1.25)))
         model.reserve(cap); gacc = gpu.zeros(4 * cap); gcnt = gpu.zeros(4 * cap)
         let mh = model.meansHost(), n0 = model.n
@@ -604,14 +604,14 @@ final class Trainer {
         var dist = [Double](repeating: 0, count: n0)
         for i in 0..<n0 { var s2 = 0.0; for c in 0..<3 { let d = Double(mh[3 * i + c]) - mu[c]; s2 += d * d }; dist[i] = s2.squareRoot() }
         let ext = Float(median(dist) * 2)
-        print("start: \(model.n) gaussianów (splat startowy)")
+        print("start: \(model.n) gaussians (seed splat)")
         ensureAdam()
         var densT = 0.0, densN = 0
-        var rng = SplitMix(0), srng = SplitMix(1), order = [Int](), schedule = [Int]()     // kolejność klatek z góry (strumień zdjęć czyta ją w tle)
+        var rng = SplitMix(0), srng = SplitMix(1), order = [Int](), schedule = [Int]()     // frame order up front (the photo stream reads it in the background)
         for _ in 0..<steps { if order.isEmpty { order = rng.permutation(train) }; schedule.append(order.removeLast()) }
         photoStream = PhotoStream(S: S, names: names, schedule: schedule, W: Trainer.W, H: Trainer.H, rsm: Trainer.RANGE_SMOOTH,
                                   win: max(3, Int(Double(Trainer.RANGE_WIN) * Double(Trainer.W) / 640) | 1))
-        print("klatek treningowych \(train.count); dane klatek przygotowywane w tle")
+        print("training frames \(train.count); frame data prepared in the background")
         gmap = [Float](repeating: 0, count: cams.count * Trainer.GX * Trainer.GY * Trainer.GC)
         var tp = Date(); var l1s: Float = 0, sss: Float = 0, pls: Float = 0
         for it in 1...steps {
@@ -619,16 +619,16 @@ final class Trainer {
             let (l1, ss, pl) = try autoreleasepool { try step(k, it, steps, ext) }; l1s += l1; sss += ss; pls += pl
             if Trainer.DENSIFY_FROM <= it && Double(it) <= Trainer.DENSIFY_UNTIL_FRAC * Double(steps) && it % Trainer.DENSIFY_EVERY == 0 {
                 let td = Date()
-                let (pr, cl, sp) = autoreleasepool { densifyGPU(ext, &srng) }             // stare bufory zwalniane od razu (inaczej wyciek GB co 200 kroków)
+                let (pr, cl, sp) = autoreleasepool { densifyGPU(ext, &srng) }             // old buffers freed immediately (otherwise a GB leak every 200 steps)
                 densT += Date().timeIntervalSince(td); densN += 1
-                if it % (Trainer.DENSIFY_EVERY * 10) == 0 { print("  dogęszczanie \(it): usunięte \(pr), klony \(cl), podziały \(sp) -> \(model.n)") }
+                if it % (Trainer.DENSIFY_EVERY * 10) == 0 { print("  densification \(it): pruned \(pr), clones \(cl), splits \(sp) -> \(model.n)") }
             }
             if it % 100 == 0 {
                 Progress.report(Double(it) / Double(steps))
                 var ti = mach_task_basic_info(); var cnt = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
                 _ = withUnsafeMutablePointer(to: &ti) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(cnt)) { task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &cnt) } }
                 let gabs = gmap.reduce(0) { $0 + abs($1) } / Float(max(gmap.count, 1))
-                print(String(format: "postęp: krok %d/%d, %.3f s/krok, gaussianów %d, L1 %.4f, SSIM %.4f, płaskość %.5f, winieta %.4f %.4f, mapa |log| %.3f; pamięć: proces %.2f GB, GPU %.2f GB",
+                print(String(format: "progress: step %d/%d, %.3f s/step, gaussians %d, L1 %.4f, SSIM %.4f, flatness %.5f, vignette %.4f %.4f, map |log| %.3f; memory: process %.2f GB, GPU %.2f GB",
                              it, steps, Date().timeIntervalSince(tp) / 100, model.n, l1s / 100, sss / 100, pls / 100, vig[0], vig[1], gabs,
                              Double(ti.resident_size) / 1e9, Double(gpu.dev.currentAllocatedSize) / 1e9))
                 tp = Date(); l1s = 0; sss = 0; pls = 0
@@ -636,13 +636,13 @@ final class Trainer {
         }
         try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
         let file = name ?? "splat_\(String(format: "%05d", steps))"
-        if name != nil { try? FileManager.default.removeItem(atPath: seedPath) }   // przebieg (wynik <nazwa miejsca>.ply): splat startowy niepotrzebny - miejsce na dysku
+        if name != nil { try? FileManager.default.removeItem(atPath: seedPath) }   // pipeline run (result <place name>.ply): seed splat no longer needed - saves disk space
         try model.save(ply: "\(out)/\(file).ply", comments: comments.isEmpty ? [] : comments + Library.eyeComment(Library.eye(model, D: String(S.dropLast("/session".count)))))
-        if name == nil {                                                        // diagnostyka (train <D> <kroki>); w przebiegu niepotrzebne - nikt ich nie czyta
+        if name == nil {                                                        // diagnostics (train <D> <steps>); not needed in a pipeline run - nobody reads them
             try "{\"vignette\": [\(vig[0]), \(vig[1])], \"gainmap\": [\(Trainer.GX), \(Trainer.GY), \(Trainer.GC)]}\n".write(toFile: "\(out)/train.json", atomically: true, encoding: .utf8)
-            try gmap.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(out)/gainmap.f32")) }   // klatka × GY·GX × kanał log mnożnika (diagnostyka)
+            try gmap.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(out)/gainmap.f32")) }   // frame × GY·GX × channel log multiplier (diagnostics)
         }
-        print(String(format: "dogęszczanie: %d razy, średnio %.3f s; winietowanie a %.4f b %.4f (róg kadru %.3f)", densN, densT / Double(max(densN, 1)), vig[0], vig[1], 1 + vig[0] + vig[1]))
-        print(String(format: "GOTOWE: %d gaussianów -> %@; %.0f s", model.n, out, Date().timeIntervalSince(t0)))
+        print(String(format: "densification: %d times, avg %.3f s; vignetting a %.4f b %.4f (frame corner %.3f)", densN, densT / Double(max(densN, 1)), vig[0], vig[1], 1 + vig[0] + vig[1]))
+        print(String(format: "DONE: %d gaussians -> %@; %.0f s", model.n, out, Date().timeIntervalSince(t0)))
     }
 }

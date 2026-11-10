@@ -1,6 +1,6 @@
-// Zmiana rozmiaru jak Pillow (Image.resize): filtr splotowy rozdzielny, nośnik filtra × skala przy zmniejszaniu, wagi znormalizowane
-// i zaokrąglone do stałego przecinka (22 bity), najpierw w poziomie, potem w pionie, wynik 8-bitowy po każdym przejściu.
-// Potrzebne, żeby wejście sieci (krok 2) było takie jak w Pythonie (PIL: resize 640×480 dwusześciennie, procesor HF: 384×384 dwuliniowo).
+// Resizing like Pillow (Image.resize): separable convolution filter, filter support × scale when downscaling, weights normalized
+// and rounded to fixed point (22 bits), horizontal first, then vertical, 8-bit result after each pass.
+// Needed so that the network input (step 2) matches Python (PIL: resize 640×480 bicubic, HF processor: 384×384 bilinear).
 import Foundation
 
 enum Resample {

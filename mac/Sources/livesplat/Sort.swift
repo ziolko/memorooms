@@ -1,7 +1,7 @@
-// Przydział gaussianów do kafelków i sortowanie na GPU (zamiast bin_tiles z torch.sort): klucz = (kafelek << 32) | bity odległości
-// od kamery (dodatni float jako int: ta sama kolejność), sortowanie pozycyjne (LSD radix, 8 bitów na przebieg, stabilne): w każdym bloku
-// 1024 kluczy jedna grupa SIMD przechodzi klucze po kolei (ranga w obrębie SIMD z głosowania po bitach cyfry), histogramy bloków,
-// przesunięcia cyfr (cyfra, blok) w kolejności cyfr, potem bloków. Wynik: indeksy gaussianów w kolejności, początki i liczby na kafelek.
+// Gaussian-to-tile assignment and sorting on the GPU (instead of bin_tiles with torch.sort): key = (tile << 32) | bits of the distance
+// from the camera (positive float as int: same ordering), radix sort (LSD radix, 8 bits per pass, stable): in each block of
+// 1024 keys one SIMD group walks the keys in order (rank within the SIMD group from a ballot over the digit bits), block histograms,
+// digit offsets (digit, block) ordered by digit, then by block. Result: gaussian indices in order, starts and counts per tile.
 import Foundation
 import Metal
 
@@ -10,7 +10,7 @@ enum TileSort {
     static let src = """
     #include <metal_stdlib>
     using namespace metal;
-    // liczba kafelków prostokąta promienia (0 dla niewidocznych)
+    // number of tiles in the radius rectangle (0 for invisible ones)
     kernel void tile_count(device const float* m2 [[buffer(0)]], device const float* rad [[buffer(1)]], device const char* vis [[buffer(2)]],
                            device uint* cnt [[buffer(3)]], constant int& tw [[buffer(4)]], constant int& th [[buffer(5)]], constant int& n [[buffer(6)]],
                            uint i [[thread_position_in_grid]]) {
@@ -33,7 +33,7 @@ enum TileSort {
         uint o = off[i];
         for (int ty = y0; ty <= y1; ty++) for (int tx = x0; tx <= x1; tx++) { keys[o] = (ulong(ty * tw + tx) << 32) | kb; vals[o] = i; o++; }
     }
-    // skan wyłączny w jednej grupie (n do kilku milionów: pętla po fragmentach po 1024)
+    // exclusive scan in a single group (n up to a few million: loop over chunks of 1024)
     kernel void scan_excl(device const uint* a [[buffer(0)]], device uint* o [[buffer(1)]], constant int& n [[buffer(2)]], device uint* total [[buffer(3)]],
                           uint t [[thread_position_in_threadgroup]], uint s [[simdgroup_index_in_threadgroup]], uint l [[thread_index_in_simdgroup]]) {
         threadgroup uint part[32]; threadgroup uint carry; if (t == 0) carry = 0;
@@ -52,7 +52,7 @@ enum TileSort {
         }
         if (t == 0) total[0] = carry;
     }
-    // histogram cyfr bloku: hist[cyfra * nb + blok]
+    // block digit histogram: hist[digit * nb + block]
     kernel void rs_hist(device const ulong* keys [[buffer(0)]], device uint* hist [[buffer(1)]], constant int& n [[buffer(2)]], constant int& shift [[buffer(3)]],
                         constant int& nb [[buffer(4)]], uint b [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]]) {
         threadgroup atomic_uint h[256];
@@ -62,7 +62,7 @@ enum TileSort {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         hist[t * nb + b] = atomic_load_explicit(&h[t], memory_order_relaxed);
     }
-    // stabilne rozłożenie: jedna grupa SIMD na blok, klucze po kolei
+    // stable scatter: one SIMD group per block, keys in order
     kernel void rs_scatter(device const ulong* keys [[buffer(0)]], device const uint* vals [[buffer(1)]], device ulong* ko [[buffer(2)]], device uint* vo [[buffer(3)]],
                            device const uint* offs [[buffer(4)]], constant int& n [[buffer(5)]], constant int& shift [[buffer(6)]], constant int& nb [[buffer(7)]],
                            uint b [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
@@ -83,13 +83,13 @@ enum TileSort {
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
-    // początki i liczby wpisów kafelków z posortowanych kluczy
+    // tile entry starts and counts from the sorted keys
     kernel void tile_ranges(device const ulong* keys [[buffer(0)]], device uint* starts [[buffer(1)]], device uint* counts [[buffer(2)]], constant int& n [[buffer(3)]],
                             uint i [[thread_position_in_grid]]) {
         if ((int)i >= n) return;
         uint t = uint(keys[i] >> 32);
         if (i == 0 || uint(keys[i - 1] >> 32) != t) starts[t] = i;
-        if ((int)i == n - 1 || uint(keys[i + 1] >> 32) != t) counts[t] = i + 1;          // na razie koniec; liczność w tile_len
+        if ((int)i == n - 1 || uint(keys[i + 1] >> 32) != t) counts[t] = i + 1;          // end for now; count in tile_len
     }
     kernel void tile_len(device const uint* starts [[buffer(0)]], device uint* counts [[buffer(1)]], constant int& nt [[buffer(2)]], uint t [[thread_position_in_grid]]) {
         if ((int)t < nt && counts[t] > 0) counts[t] -= starts[t];
@@ -97,13 +97,13 @@ enum TileSort {
     """
     static var loaded = false
     static var pool = [String: MTLBuffer]()
-    static func buf(_ name: String, _ bytes: Int) -> MTLBuffer {                // bufory wielokrotnego użytku (rosną w razie potrzeby)
+    static func buf(_ name: String, _ bytes: Int) -> MTLBuffer {                // reusable buffers (grow when needed)
         if let b = pool[name], b.length >= bytes { return b }
         let b = GPU.shared.zeros(max(bytes, 4)); pool[name] = b; return b
     }
     static func load() throws { if !loaded { try GPU.shared.load(src); loaded = true } }
 
-    /// m2, rad, vis, kd: bufory projekcji (n widocznych w wyborze). -> (gidx, starts, counts) bufory Int32 dla rasteryzacji.
+    /// m2, rad, vis, kd: projection buffers (n visible in the selection). -> (gidx, starts, counts) Int32 buffers for rasterization.
     static func bin(_ m2: MTLBuffer, _ rad: MTLBuffer, _ vis: MTLBuffer, _ kd: MTLBuffer, n: Int, W: Int, H: Int) throws -> (MTLBuffer, MTLBuffer, MTLBuffer, Int) {
         let g = GPU.shared
         try load()
