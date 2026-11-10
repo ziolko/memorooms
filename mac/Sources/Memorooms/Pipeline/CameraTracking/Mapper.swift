@@ -445,7 +445,7 @@ enum Mapper {
         print(String(format: "DONE: %d images; %.1f s", m.images.count, Date().timeIntervalSince(t0)))
     }
 
-    /// The full mapper on a database with features and matches (`livesplat mapper <database> <output>`): verification -> database, calibration,
+    /// The full mapper on a database with features and matches (`Memorooms mapper <database> <output>`): verification -> database, calibration,
     /// rotations, tracks -> <output>/rot; global positions, BA, retriangulation -> <output>/model.
     static func run(db path: String, out: String, f0: Double? = nil) throws {
         let t0 = Date(), fm = FileManager.default

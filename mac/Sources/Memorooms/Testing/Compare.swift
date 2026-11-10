@@ -3,7 +3,7 @@
 import Foundation
 
 enum Compare {
-    /// Camera poses of two COLMAP models (`livesplat compare-poses <modelA> <modelB>`): model B is aligned to A with a similarity
+    /// Camera poses of two COLMAP models (`Memorooms compare-poses <modelA> <modelB>`): model B is aligned to A with a similarity
     /// transform (Umeyama on camera centers), then per image: center distance in % of the scene size (RMS distance of centers from
     /// their mean) and rotation difference in degrees. Prints one line: images, median/max position, median/max rotation.
     static func poses(_ dirA: String, _ dirB: String) throws {
@@ -52,7 +52,7 @@ enum Compare {
         return out
     }
 
-    /// Consistent depth maps of two runs (`livesplat compare-depth <da3cA> <da3cB>`): for every frame file present in both folders,
+    /// Consistent depth maps of two runs (`Memorooms compare-depth <da3cA> <da3cB>`): for every frame file present in both folders,
     /// the depth (first 640×480 UInt16 values, mm) of pixels valid in both; prints the share of differing pixels and the mean/max
     /// absolute difference in mm.
     static func depth(_ dirA: String, _ dirB: String) throws {

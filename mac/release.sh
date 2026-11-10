@@ -16,7 +16,7 @@ plist() { /usr/libexec/PlistBuddy -c "Print :$1" $APP/Contents/Info.plist; }
 BUILD=$(plist CFBundleVersion); OUT=build/store; ARCHIVE=$OUT/Memorooms-$BUILD.xcarchive
 rm -rf $OUT/export; mkdir -p $ARCHIVE/Products/Applications
 ditto $APP $ARCHIVE/Products/Applications/$APP
-mkdir -p $ARCHIVE/dSYMs; dsymutil .build/release/livesplat -o $ARCHIVE/dSYMs/$APP.dSYM   # crash report symbols (TestFlight)
+mkdir -p $ARCHIVE/dSYMs; dsymutil .build/release/Memorooms -o $ARCHIVE/dSYMs/$APP.dSYM   # crash report symbols (TestFlight)
 cat > $ARCHIVE/Info.plist <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

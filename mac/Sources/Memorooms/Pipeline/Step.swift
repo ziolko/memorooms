@@ -8,7 +8,7 @@ extension Pipeline {
         case initSplat = "init"
         case train
 
-        /// Command line name of the step (livesplat <command> ...).
+        /// Command line name of the step (Memorooms <command> ...).
         var command: String { self == .depthCons ? "depth-cons" : rawValue }
         /// Marker file written in the place folder after the step succeeds.
         var marker: String { ".done_" + rawValue }

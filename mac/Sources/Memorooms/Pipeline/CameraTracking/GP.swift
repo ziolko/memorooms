@@ -286,7 +286,7 @@ enum GP {
         print("  post-positioning filters: angle > 2° \(a), > 1° \(b), small triangulation angle \(c) points, normalized error \(d); \(m.points.count) points remain")
     }
 
-    /// livesplat gp <model with rotations and tracks> <output>
+    /// Memorooms gp <model with rotations and tracks> <output>
     static func run(input: String, output: String, seed: UInt64 = 0) throws {
         let t = Date()
         var m = try BA.load(input)

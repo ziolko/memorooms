@@ -7,28 +7,28 @@
 #                 e.g. the capture/ folder of a memory; recordings are not stored in the repository
 #   --ref         commit to compare with (default: the tag `regression-baseline` if it exists, otherwise HEAD)
 #   --train       also compare training
-#   --work        working folder (default: $TMPDIR/livesplat-regression)
+#   --work        working folder (default: $TMPDIR/memorooms-regression)
 #
 # Everything the reference build produces for a (reference commit, recording) pair is computed once and cached in the working
 # folder: the reference build, the step inputs, the reference outputs and its run-to-run noise. Later runs only run the current
 # build. Move the `regression-baseline` tag only when a change is meant to alter results (git tag -f regression-baseline <commit>).
 #
 # What is checked:
-#   1. self-tests (`livesplat test-all`) of the current build must pass;
+#   1. self-tests (`Memorooms test-all`) of the current build must pass;
 #   2. every pipeline step runs on identical inputs (prepared by the reference build):
 #      - steps with reproducible output (frames, masks, scale, session, depth, split, init) must give the same files as the
 #        reference (JSON compared with sorted keys);
 #      - colmap and depth-cons are not reproducible between runs (GPU, threads): the reference runs several times to measure that
-#        noise; the current build must stay within it (camera poses, `livesplat compare-poses` over 5 reference runs: the mean of the
-#        per-pair medians ≤ 1.5× and the largest per-pair maximum ≤ 2× the reference's; depth, `livesplat compare-depth`: mean
+#        noise; the current build must stay within it (camera poses, `Memorooms compare-poses` over 5 reference runs: the mean of the
+#        per-pair medians ≤ 1.5× and the largest per-pair maximum ≤ 2× the reference's; depth, `Memorooms compare-depth`: mean
 #        difference ≤ 1.5×);
 #   3. with --train: training metrics of the current build (2 runs) must stay within the reference's spread (2 runs) plus a small
 #      tolerance.
-# Needs the CoreML models (LIVESPLAT_MODELS, otherwise the app's or ~/Library/Application Support/Memorooms/Models).
+# Needs the CoreML models (MEMOROOMS_MODELS, otherwise the app's or ~/Library/Application Support/Memorooms/Models).
 set -u
 REPO=${0:A:h:h:h}
 MAC=$REPO/mac
-RECORDING="" REF="" TRAIN=0 WORK=${TMPDIR:-/tmp}/livesplat-regression
+RECORDING="" REF="" TRAIN=0 WORK=${TMPDIR:-/tmp}/memorooms-regression
 while (( $# )); do
   case $1 in
     --ref) REF=$2; shift 2 ;;
@@ -45,20 +45,20 @@ FAILED=0
 fail() { echo "FAIL: $*"; FAILED=1 }
 
 # models
-if [[ -z ${LIVESPLAT_MODELS:-} ]]; then
+if [[ -z ${MEMOROOMS_MODELS:-} ]]; then
   for m in "$HOME/Library/Containers/com.memorooms.ios/Data/Library/Application Support/Memorooms/Models" \
            "$HOME/Library/Application Support/Memorooms/Models" "$MAC/models"; do
-    [[ -d $m/DA3.mlmodelc ]] && { export LIVESPLAT_MODELS=$m; break }
+    [[ -d $m/DA3.mlmodelc ]] && { export MEMOROOMS_MODELS=$m; break }
   done
 fi
-[[ -n ${LIVESPLAT_MODELS:-} ]] || { echo "CoreML models not found: set LIVESPLAT_MODELS"; exit 2 }
-export LIVESPLAT_KEEP=1 LIVESPLAT_LIBRARY=$WORK/library
-mkdir -p $LIVESPLAT_LIBRARY
+[[ -n ${MEMOROOMS_MODELS:-} ]] || { echo "CoreML models not found: set MEMOROOMS_MODELS"; exit 2 }
+export MEMOROOMS_KEEP=1 MEMOROOMS_LIBRARY=$WORK/library
+mkdir -p $MEMOROOMS_LIBRARY
 
 # builds: current tree and the reference commit (cached by commit hash)
 echo "== building current tree"
 (cd $MAC && swift build -c release 2>&1 | grep -E "error:|Build comp") || { echo "build failed"; exit 1 }
-CUR=$WORK/current; cp $MAC/.build/release/livesplat $CUR
+CUR=$WORK/current; cp $MAC/.build/release/Memorooms $CUR
 REF_HASH=$(git -C $REPO rev-parse --short "$REF^{commit}") || exit 2
 echo "== reference: $REF ($REF_HASH)"
 REFBIN=$WORK/ref-$REF_HASH
@@ -67,7 +67,7 @@ if [[ ! -x $REFBIN ]]; then
   SRC=$WORK/src-$REF_HASH; rm -rf $SRC
   git -C $REPO worktree add --detach $SRC $REF_HASH > /dev/null 2>&1 || { echo "git worktree failed"; exit 1 }
   (cd $SRC/mac && swift build -c release 2>&1 | grep -E "error:|Build comp")
-  cp $SRC/mac/.build/release/livesplat $REFBIN
+  cp $SRC/mac/.build/release/Memorooms $REFBIN
   git -C $REPO worktree remove --force $SRC
 fi
 

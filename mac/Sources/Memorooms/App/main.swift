@@ -1,4 +1,4 @@
-// livesplat <step> <arguments>: the window, the whole pipeline, single pipeline steps and diagnostic commands in one executable.
+// Memorooms <step> <arguments>: the window, the whole pipeline, single pipeline steps and diagnostic commands in one executable.
 import AppKit
 import Foundation
 
@@ -6,11 +6,11 @@ setvbuf(stdout, nil, _IOLBF, 0)                                             // w
 let args = CommandLine.arguments
 func usage() -> Never {
     print("""
-    usage:  livesplat [gui [<D>]]         window: video selection, progress, splat preview (<D>: existing results folder)
-            livesplat run <video> <D>      whole pipeline (steps with a <D>/.done_<step> marker are skipped)
-            livesplat receive              receive recordings from an iPhone without a window (diagnostics; always active in the window)
-            livesplat <step> ...
-      cleanup <D>...        remove intermediate data of finished steps (LIVESPLAT_KEEP=1 disables cleanup)
+    usage:  Memorooms [gui [<D>]]         window: video selection, progress, splat preview (<D>: existing results folder)
+            Memorooms run <video> <D>      whole pipeline (steps with a <D>/.done_<step> marker are skipped)
+            Memorooms receive              receive recordings from an iPhone without a window (diagnostics; always active in the window)
+            Memorooms <step> ...
+      cleanup <D>...        remove intermediate data of finished steps (MEMOROOMS_KEEP=1 disables cleanup)
       models                step 0: download missing CoreML models (ModelStore.swift)
       frames <video> <D>    step 1: frames from the video -> <D>/video, valid.png, video.json
       masks <D>             step 2: keyframes and test frames, person masks -> <D>/keyframes.json, masks/

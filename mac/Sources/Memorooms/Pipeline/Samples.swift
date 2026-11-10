@@ -18,7 +18,7 @@ enum Samples {
     static let notOurs = "This sample wasn't recorded by Memorooms. It's made from photos in the Zip-NeRF dataset by Barron et al. (Google Research), shared under CC BY 4.0, which we turned into a video."
     static let projectURL = URL(string: "https://jonbarron.info/zipnerf/")!
     static let licenseURL = URL(string: "https://creativecommons.org/licenses/by/4.0/")!
-    static var base: String { ProcessInfo.processInfo.environment["LIVESPLAT_SAMPLES_URL"] ?? SampleManifest.base }
+    static var base: String { ProcessInfo.processInfo.environment["MEMOROOMS_SAMPLES_URL"] ?? SampleManifest.base }
     static var all: [Item] { SampleManifest.samples }
     static func item(_ id: String) -> Item? { all.first { $0.id == id } }
 

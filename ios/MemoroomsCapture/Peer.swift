@@ -157,7 +157,7 @@ import Network
     }
 }
 
-/// Sends a session to Memorooms over a single TCP connection (PeerProtocol v1 in shared/; receiver: mac/Sources/livesplat/App/Peer.swift):
+/// Sends a session to Memorooms over a single TCP connection (PeerProtocol v1 in shared/; receiver: mac/Sources/Memorooms/App/Peer.swift):
 /// message = 4-byte BE header length, JSON header {v, session, name, size}, body; reply = 4 BE bytes + status JSON. Large files in chunks
 /// of 1 MB straight from disk.
 actor PeerUploader {

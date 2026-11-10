@@ -83,7 +83,7 @@ enum Sift {
                                                      wk.count, wk.cand, UInt32(MAX_CANDIDATES)], cmd: cmd)
             cmd.commit(); cmd.waitUntilCompleted()
             let numCand = min(Int(wk.count.contents().load(as: UInt32.self)), MAX_CANDIDATES)
-            if ProcessInfo.processInfo.environment["LIVESPLAT_SIFT_DEBUG"] != nil { print("  octave \(o): \(ow)×\(oh), candidates \(wk.count.contents().load(as: UInt32.self)) (limit \(MAX_CANDIDATES))") }
+            if ProcessInfo.processInfo.environment["MEMOROOMS_SIFT_DEBUG"] != nil { print("  octave \(o): \(ow)×\(oh), candidates \(wk.count.contents().load(as: UInt32.self)) (limit \(MAX_CANDIDATES))") }
             var perLevel = [[(Key, [UInt8])]](repeating: [], count: S), perLevelCount = [Int](repeating: 0, count: S)
             if numCand > 0 {
                 let cmd2 = gpu.q.makeCommandBuffer()!

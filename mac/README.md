@@ -4,30 +4,30 @@ The whole pipeline from a video to a splat in Swift - one program to download an
 
 ```
 swift build -c release
-.build/release/livesplat run <video.MOV> <D>     # whole pipeline (steps with a <D>/.done_<step> marker are skipped)
-.build/release/livesplat <step> <D>              # single step: frames, masks, colmap, scale, session, depth, split, depth-cons, init, train
+.build/release/Memorooms run <video.MOV> <D>     # whole pipeline (steps with a <D>/.done_<step> marker are skipped)
+.build/release/Memorooms <step> <D>              # single step: frames, masks, colmap, scale, session, depth, split, depth-cons, init, train
 ```
 
 Models on the first run (`models` step, `ModelStore.swift`): compiled `.mlmodelc` downloaded to `~/Library/Application Support/Memorooms/Models`
-(unless `mac/models` exists in the source tree or `LIVESPLAT_MODELS` is set). Downloaded in 100 MB parts (each with a SHA-256 checksum); an interrupted download resumes from the first missing part. New models to ship:
-`./package_models.sh <url>` -> `dist/models/*.partNN` + `Sources/livesplat/Pipeline/ModelManifest.swift` (URL, sizes, checksums); upload all parts
-to `<url>/` (Cloudflare R2, the dashboard accepts up to 300 MB), then `./make_app.sh`. `LIVESPLAT_MODELS_URL` changes the URL without rebuilding.
+(unless `mac/models` exists in the source tree or `MEMOROOMS_MODELS` is set). Downloaded in 100 MB parts (each with a SHA-256 checksum); an interrupted download resumes from the first missing part. New models to ship:
+`./package_models.sh <url>` -> `dist/models/*.partNN` + `Sources/Memorooms/Pipeline/ModelManifest.swift` (URL, sizes, checksums); upload all parts
+to `<url>/` (Cloudflare R2, the dashboard accepts up to 300 MB), then `./make_app.sh`. `MEMOROOMS_MODELS_URL` changes the URL without rebuilding.
 
-Window: `./make_app.sh` -> `Memorooms.app` (development build; double-click: video selection, step progress, splat preview); `livesplat gui [<D>]` from the terminal.
+Window: `./make_app.sh` -> `Memorooms.app` (development build; double-click: video selection, step progress, splat preview); `Memorooms gui [<D>]` from the terminal.
 Release: `./release.sh` builds the sandboxed app, signs it for the App Store and uploads it to App Store Connect (TestFlight); `--no-upload` only exports.
 
 Metal kernels: one `.metal` file per library in `Kernels/` (`project`, `raster`, `util`, `gather`, `sort`, `densify`, `live` - rendering;
 `train`, `init`, `depthcons` - steps; `sift`, `match`, `ransac`, `ba`, `gp` - camera tracking), all embedded in the executable at build time
 (`Plugins/EmbedKernels` plugin) and compiled at runtime (`Paths.kernel`, `GPU.load`). A few get `#define`s prepended at load time
 (`train`: gain map size, `init`: pixel size `PX`, `project` with `PBWD_COMPACT`: the `pbwd_c` variant).
-`LIVESPLAT_KERNELS=<directory>` - from files instead of the embedded ones. Outside the program only the CoreML models in `models/` are needed
+`MEMOROOMS_KERNELS=<directory>` - from files instead of the embedded ones. Outside the program only the CoreML models in `models/` are needed
 (conversion: `convert/README.md`); no Homebrew or external libraries (COLMAP replaced with our own code, JPEG via ImageIO).
 
 Shared with the iPhone app: `../shared` (Swift package `MemoroomsShared`, a dependency in `Package.swift`) - the peer protocol (`PeerProtocol`,
 used by `App/Peer.swift`) and the recording file formats (`RecordingInfo`, `DepthFile`, `MotionFile`, read by `Pipeline/Steps/ScaleSources.swift`
 and `Session.swift`). Change those formats only there; its tests (`../shared/test.sh`) pin the old bytes so old iPhone apps and recordings keep working.
 
-## Source layout (`Sources/livesplat/`)
+## Source layout (`Sources/Memorooms/`)
 
 | folder | contents |
 |---|---|
@@ -56,7 +56,7 @@ and `Session.swift`). Change those formats only there; its tests (`../shared/tes
 
 ## Tests
 
-- Self-tests: `.build/release/livesplat test-all` (kernels compile and define every dispatched function, merged math helpers bit-identical to their old copies, SIFT, matching, two-view geometry,
+- Self-tests: `.build/release/Memorooms test-all` (kernels compile and define every dispatched function, merged math helpers bit-identical to their old copies, SIFT, matching, two-view geometry,
   mapper, bundle adjustment, global positions, triangulation, 3×3 algebra); single groups: `test-kernels`, `test-merged-math`, `test-sift-synth`, `test-match`, `test-geom`, `test-mapper`, `test-ba`, `test-gp`, `test-tri`, `test-mat3`.
 - Regression test against a commit: `tests/regression.sh <recording> [--ref <git-ref>] [--train]`, where `<recording>` is a folder with
   `video.mov` (e.g. the `capture/` folder of a memory; recordings are not stored in the repository). It runs the self-tests, then every

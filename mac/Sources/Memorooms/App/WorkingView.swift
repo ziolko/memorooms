@@ -235,7 +235,7 @@ struct FramesShow: View {
         }
         let frame = FrameLook.load(files[slide % files.count], place.dir)
         if let frame { withAnimation { image = frame; slide += 1 } }
-        if ProcessInfo.processInfo.environment["LIVESPLAT_SHOT"] != nil { print("slide \(slide) of \(files.count)") }   // diagnostics
+        if ProcessInfo.processInfo.environment["MEMOROOMS_SHOT"] != nil { print("slide \(slide) of \(files.count)") }   // diagnostics
         zoom = false; DispatchQueue.main.async { zoom = true }
     }
 }

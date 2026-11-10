@@ -2,7 +2,7 @@
 
 The app uses two networks in CoreML. Users download them with their first memory as compiled `*.mlmodelc`
 (`~/Library/Application Support/Memorooms/Models`, from `https://files.memorooms.app/v1`, list and checksums in
-`Sources/livesplat/Pipeline/ModelManifest.swift`). This guide recreates them from the Hugging Face weights all the way to a new version on the server.
+`Sources/Memorooms/Pipeline/ModelManifest.swift`). This guide recreates them from the Hugging Face weights all the way to a new version on the server.
 The model source files (`*.mlpackage`) are neither in the repository nor on the server - they are produced only by these scripts.
 
 | model | script | HF weights | pipeline step |
@@ -58,7 +58,7 @@ Compilation is a required stage: the app uses only ready `.mlmodelc` and does no
 One run on a short video (steps 2 and 7 use the models; the rest as usual):
 
 ```
-cd mac && swift build -c release && .build/release/livesplat run <video.mov> /tmp/model-test
+cd mac && swift build -c release && .build/release/Memorooms run <video.mov> /tmp/model-test
 ```
 
 ## 6. Server packages and manifest
@@ -69,7 +69,7 @@ New models = **a new directory** on the server (`v2`, `v3`, ...): already distri
 cd mac && ./package_models.sh https://files.memorooms.app/v2
 ```
 
-Result: `mac/dist/models/*.mlmodelc.zip.partNN` (100 MB parts) and a new `Sources/livesplat/Pipeline/ModelManifest.swift` (URL, sizes,
+Result: `mac/dist/models/*.mlmodelc.zip.partNN` (100 MB parts) and a new `Sources/Memorooms/Pipeline/ModelManifest.swift` (URL, sizes,
 SHA-256 checksums of the parts and the whole).
 
 ## 7. Upload
@@ -78,7 +78,7 @@ In the Cloudflare R2 dashboard (the bucket behind `files.memorooms.app`) upload 
 Check that every part is at its URL and has the right size:
 
 ```
-grep -o 'Part(file: "[^"]*", bytes: [0-9]*' mac/Sources/livesplat/Pipeline/ModelManifest.swift | sed 's/Part(file: "\(.*\)", bytes: \(.*\)/\1 \2/' |
+grep -o 'Part(file: "[^"]*", bytes: [0-9]*' mac/Sources/Memorooms/Pipeline/ModelManifest.swift | sed 's/Part(file: "\(.*\)", bytes: \(.*\)/\1 \2/' |
 while read f b; do
   n=$(curl -sSI "https://files.memorooms.app/v2/$f" | awk 'tolower($1)=="content-length:"{print $2}' | tr -d '\r')
   [[ $n == $b ]] && echo "ok  $f" || echo "BAD $f: $n instead of $b"
@@ -88,7 +88,7 @@ done
 Full download test (as on a new Mac, into an empty directory):
 
 ```
-LIVESPLAT_MODELS=/tmp/models-test mac/.build/release/livesplat models
+MEMOROOMS_MODELS=/tmp/models-test mac/.build/release/Memorooms models
 ```
 
 ## 8. App

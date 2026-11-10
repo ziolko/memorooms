@@ -1,15 +1,15 @@
 // Inter-process communication: only through dedicated files, never through logs or stdout (those are for humans only
 // and may contain anything):
-// - step process -> run: <place>/.steps/<step>.json - a separate file per step (path in LIVESPLAT_STEP_FILE, set by Pipeline): step
+// - step process -> run: <place>/.steps/<step>.json - a separate file per step (path in MEMOROOMS_STEP_FILE, set by Pipeline): step
 //   progress and error message (Progress); kept after the run (last state of the step);
 // - run -> window: <place>/status.json (RunStatus): run state, step states and times, progress of the current step, error.
 // Each file has exactly one writing process; writes are always atomic (temporary file + swap), so a reader never sees half a file.
 import Foundation
 
-/// Step progress and error (step process). Without LIVESPLAT_STEP_FILE (command line) it does nothing.
+/// Step progress and error (step process). Without MEMOROOMS_STEP_FILE (command line) it does nothing.
 enum Progress {
     struct Step: Codable { var progress: Double? = nil; var error: String? = nil }
-    static let file = ProcessInfo.processInfo.environment["LIVESPLAT_STEP_FILE"]
+    static let file = ProcessInfo.processInfo.environment["MEMOROOMS_STEP_FILE"]
     private static let lock = NSLock()
     nonisolated(unsafe) private static var state = Step(), lastWrite = Date.distantPast
     /// Fraction 0...1 of the current step (written at most every 0.25 s, the end always).
@@ -86,8 +86,8 @@ enum Paths {
         let relocated = placeDir + "/" + path[match.upperBound...]
         return FileManager.default.fileExists(atPath: relocated) ? relocated : path
     }
-    /// Project root: this file is <root>/mac/Sources/livesplat/Progress.swift.
-    /// Repository root, from this file's location: <root>/mac/Sources/livesplat/Pipeline/Progress.swift.
+    /// Project root: this file is <root>/mac/Sources/Memorooms/Progress.swift.
+    /// Repository root, from this file's location: <root>/mac/Sources/Memorooms/Pipeline/Progress.swift.
     static let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent().path
     static func find(_ envVariable: String, _ relativePath: String) -> String {
@@ -95,16 +95,16 @@ enum Paths {
         let inCurrentDir = FileManager.default.currentDirectoryPath + "/" + relativePath
         return FileManager.default.fileExists(atPath: inCurrentDir) ? inCurrentDir : root + "/" + relativePath
     }
-    /// Models: LIVESPLAT_MODELS, the project directory (development version, if it exists), otherwise ~/Library/Application Support/Memorooms/Models
+    /// Models: MEMOROOMS_MODELS, the project directory (development version, if it exists), otherwise ~/Library/Application Support/Memorooms/Models
     /// (downloaded on the first run, ModelStore.swift).
     static var models: String {
-        let projectModels = find("LIVESPLAT_MODELS", "mac/models")
-        if ProcessInfo.processInfo.environment["LIVESPLAT_MODELS"] != nil || FileManager.default.fileExists(atPath: projectModels) { return projectModels }
+        let projectModels = find("MEMOROOMS_MODELS", "mac/models")
+        if ProcessInfo.processInfo.environment["MEMOROOMS_MODELS"] != nil || FileManager.default.fileExists(atPath: projectModels) { return projectModels }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Memorooms/Models").path
     }
-    /// Kernel source Kernels/<name>.metal: embedded in the program; LIVESPLAT_KERNELS=<directory> - from files (experiments without rebuilding).
+    /// Kernel source Kernels/<name>.metal: embedded in the program; MEMOROOMS_KERNELS=<directory> - from files (experiments without rebuilding).
     static func kernel(_ name: String) throws -> String {
-        if let dir = ProcessInfo.processInfo.environment["LIVESPLAT_KERNELS"] { return try String(contentsOfFile: "\(dir)/\(name).metal", encoding: .utf8) }
+        if let dir = ProcessInfo.processInfo.environment["MEMOROOMS_KERNELS"] { return try String(contentsOfFile: "\(dir)/\(name).metal", encoding: .utf8) }
         guard let source = EmbeddedKernels.files[name] else { throw Fail("no embedded kernel \(name)") }
         return source
     }

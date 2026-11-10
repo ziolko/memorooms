@@ -16,7 +16,7 @@ BUILD=$(date +%Y%m%d%H%M)
 BUILD_DIR=build; ARCHIVE=$BUILD_DIR/Memorooms-$BUILD.xcarchive
 mkdir -p $BUILD_DIR
 xcodegen --quiet
-xcodebuild -project LiveSplatCapture.xcodeproj -scheme LiveSplatCapture -configuration Release \
+xcodebuild -project MemoroomsCapture.xcodeproj -scheme MemoroomsCapture -configuration Release \
     -destination 'generic/platform=iOS' -archivePath $ARCHIVE -allowProvisioningUpdates \
     DEVELOPMENT_TEAM=$TEAM PRODUCT_BUNDLE_IDENTIFIER=$BUNDLE CURRENT_PROJECT_VERSION=$BUILD \
     archive | grep -E "error:|warning: .*sign|ARCHIVE" || true

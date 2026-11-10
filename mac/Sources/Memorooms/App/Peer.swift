@@ -1,4 +1,4 @@
-// Receiving recordings from the iPhone (ios/LiveSplatCapture) directly between devices: Network.framework with includePeerToPeer (AWDL, the same
+// Receiving recordings from the iPhone (ios/MemoroomsCapture) directly between devices: Network.framework with includePeerToPeer (AWDL, the same
 // link as AirDrop; also over a shared Wi-Fi network) and Bonjour “_memorooms._tcp” (this Mac advertises itself under its own name). Protocol v1 over TCP
 // (PeerProtocol in shared/: message = 4 BE bytes of header length, JSON header {v, session, name, size}, size bytes of content; reply = 4 BE bytes + JSON
 // {ok, photos, state, stage, lines} - a common status shape for all receivers, so the iPhone app doesn't distinguish
@@ -50,7 +50,7 @@ import Network
         browser.stateUpdateHandler = { [weak self, weak browser] state in
             Task { @MainActor in
                 guard let self, let browser, self.permissionBrowser === browser else { return }   // ignore a browser already replaced
-                print("peer: local network permission - browsing \(state)")           // window: to the log; `livesplat receive`: to the screen
+                print("peer: local network permission - browsing \(state)")           // window: to the log; `Memorooms receive`: to the screen
                 switch state {
                 case .waiting(let e), .failed(let e):
                     if Self.policyDenied(e) { self.denied = true; self.problem = Self.deniedText }
@@ -76,7 +76,7 @@ import Network
                 switch state {
                 case .ready:
                     self?.ready = true; if self?.denied == false { self?.problem = nil }   // denial: from browsing (checkPermission)
-                    print("peer: listening \(Self.service) “\(name)”, port \(newListener.port?.rawValue ?? 0)")   // window: to the log; `livesplat receive`: to the screen
+                    print("peer: listening \(Self.service) “\(name)”, port \(newListener.port?.rawValue ?? 0)")   // window: to the log; `Memorooms receive`: to the screen
                 case .waiting(let e) where Self.policyDenied(e):                       // denial: the listener waits until the user allows it
                     self?.ready = false; self?.denied = true; self?.problem = Self.deniedText
                 case .failed(let e):
@@ -132,7 +132,7 @@ final class PeerSession: @unchecked Sendable {
         connection.start(queue: queue); readMessage()
     }
 
-    /// Ends the connection with the reason in the log (window: output; `livesplat receive`: screen).
+    /// Ends the connection with the reason in the log (window: output; `Memorooms receive`: screen).
     private func drop(_ why: String) { print("peer: \(why)"); connection.cancel() }
 
     /// Next message: 4-byte big-endian header length, then the JSON header (then handle() reads the content).

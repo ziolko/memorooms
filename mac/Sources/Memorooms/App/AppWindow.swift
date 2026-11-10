@@ -1,6 +1,6 @@
-// Program window (livesplat without arguments) for non-technical people, in English, without jargon: start screen (choosing a video, recording
+// Program window (Memorooms without arguments) for non-technical people, in English, without jargon: start screen (choosing a video, recording
 // tips, saved places), video chosen (thumbnail, estimated time), working (4 stages instead of 10 steps, video frames on screen,
-// time remaining, details hidden), done (walking through the place, Preview.swift). Processing: `livesplat run` as a child process
+// time remaining, details hidden), done (walking through the place, Preview.swift). Processing: `Memorooms run` as a child process
 // (the same executable; state and progress from <place>/status.json - RunStatus, Progress.swift; process output only for the log view). The window is created by AppKit (a SwiftUI WindowGroup
 // in a program outside a .app bundle sometimes doesn't open a window).
 import AppKit
@@ -23,7 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
-            if let shotPath = ProcessInfo.processInfo.environment["LIVESPLAT_SHOT"] {   // diagnostics: window snapshot (without Metal layers) after 4 s
+            if let shotPath = ProcessInfo.processInfo.environment["MEMOROOMS_SHOT"] {   // diagnostics: window snapshot (without Metal layers) after 4 s
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [app, window] in
                     guard let app, let size = window?.contentView?.bounds.size else { return }
                     let screenView: AnyView = app.screen == .home ? AnyView(HomeView(scroll: false)) : AnyView(RootView())

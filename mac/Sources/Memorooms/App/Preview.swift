@@ -222,7 +222,7 @@ import SwiftUI
         let t = (0..<3).map { i in Float(-(rows[3 * i] * C[0] + rows[3 * i + 1] * C[1] + rows[3 * i + 2] * C[2])) }
         let fx = Float(recordingFocal * Double(W) / recordingWidth), K: [Float] = [fx, fx, Float(W) / 2, Float(H) / 2]
         let t0 = Date()
-        let snapshotPath = snapshotTaken ? nil : ProcessInfo.processInfo.environment["LIVESPLAT_SNAPSHOT"] ?? thumbnailPath   // first frame only
+        let snapshotPath = snapshotTaken ? nil : ProcessInfo.processInfo.environment["MEMOROOMS_SNAPSHOT"] ?? thumbnailPath   // first frame only
         let visible = (try? renderer.render(R: R, t: t, K: K, into: tex) { commandBuffer in
             if let snapshotPath { snapshotTaken = true; snapshotTexture(tex, commandBuffer, snapshotPath) }
             commandBuffer.present(drawable)
@@ -235,7 +235,7 @@ import SwiftUI
     }
 }
 
-/// Dumps the window texture to PNG after the command buffer completes (diagnostics: LIVESPLAT_SNAPSHOT=<file>).
+/// Dumps the window texture to PNG after the command buffer completes (diagnostics: MEMOROOMS_SNAPSHOT=<file>).
 func snapshotTexture(_ tex: MTLTexture, _ commandBuffer: MTLCommandBuffer, _ path: String) {
     let W = tex.width, H = tex.height, buffer = GPU.shared.zeros(W * H * 4), blit = commandBuffer.makeBlitCommandEncoder()!
     blit.copy(from: tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: MTLSize(width: W, height: H, depth: 1),

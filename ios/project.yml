@@ -1,6 +1,6 @@
 # iPhone app (Memorooms): records a room with the 0.5× camera (+ LiDAR), sent to Memorooms on the Mac (directly between devices).
-#   cd ios && xcodegen && open LiveSplatCapture.xcodeproj
-name: LiveSplatCapture
+#   cd ios && xcodegen && open MemoroomsCapture.xcodeproj
+name: MemoroomsCapture
 options:
   bundleIdPrefix: com.ziolko
   deploymentTarget:
@@ -14,10 +14,10 @@ settings:
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.0"
 targets:
-  LiveSplatCapture:
+  MemoroomsCapture:
     type: application
     platform: iOS
-    sources: [LiveSplatCapture]
+    sources: [MemoroomsCapture]
     dependencies:
       - package: MemoroomsShared
     settings:
@@ -33,9 +33,9 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon        # icon: LiveSplatCapture/Assets.xcassets (from tools/make_icon.swift)
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon        # icon: MemoroomsCapture/Assets.xcassets (from tools/make_icon.swift)
     info:
-      path: LiveSplatCapture/Info.plist
+      path: MemoroomsCapture/Info.plist
       properties:
         NSBonjourServices: [_memorooms._tcp]      # finding Memorooms on the Mac (Peer.swift); = PeerProtocol.service in shared/
         ITSAppUsesNonExemptEncryption: false      # system encryption only: no export compliance question on every TestFlight build

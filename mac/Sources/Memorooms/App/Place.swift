@@ -4,26 +4,9 @@ import Foundation
 enum Brand {
     static let name = "Memorooms"
     static let tagline = "Keep the places you've lived in. Walk through them again, years from now."
-    /// Places: ~/Library/Application Support/Memorooms/Places/<name> (places in ~/LiveSplat are visible too).
-    /// Compatibility with data written by earlier versions: an Application Support/Lived In directory is moved on first use, with a symlink
-    /// left at the old location (places' place.json and video.json hold full paths to the videos).
-    static let places: URL = {
-        let fileManager = FileManager.default, base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let oldDir = base.appendingPathComponent("Lived In"), newDir = base.appendingPathComponent(name)
-        func isSymlink(_ url: URL) -> Bool { (try? fileManager.destinationOfSymbolicLink(atPath: url.path)) != nil }
-        if !fileManager.fileExists(atPath: newDir.path), !isSymlink(oldDir), fileManager.fileExists(atPath: oldDir.path) {
-            do {
-                try fileManager.moveItem(at: oldDir, to: newDir)
-                do { try fileManager.createSymbolicLink(at: oldDir, withDestinationURL: newDir) } catch {
-                    logError("could not link \(oldDir.path) to \(newDir.path) (old full paths in place.json are relocated instead): \(error)")
-                }
-            } catch {
-                logError("could not move \(oldDir.path) to \(newDir.path): the places stored there are not shown: \(error)")
-            }
-        }
-        return newDir.appendingPathComponent("Places")
-    }()
-    static var legacy: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("LiveSplat") }
+    /// Places: ~/Library/Application Support/Memorooms/Places/<name> (inside the sandbox container).
+    static let places: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent(name).appendingPathComponent("Places")
     /// Preview state of memories without a working folder on this Mac (a file from someone else; settings, thumbnail): Application Support/Memorooms/Imported/<file>.
     static var imported: URL { places.deletingLastPathComponent().appendingPathComponent("Imported") }
 }

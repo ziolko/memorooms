@@ -165,7 +165,7 @@ enum Render {
         // tiles and sorting on the GPU
         let tw = (W + TILE - 1) / TILE, th = (H + TILE - 1) / TILE
         let (gidx, starts, counts, _) = ns > 0 ? try TileSort.bin(m2, rad, vis2, kd, n: ns, W: W, H: H) : (g.zeros(4), g.zeros(tw * th * 4), g.zeros(tw * th * 4), 0)
-        if let dp = ProcessInfo.processInfo.environment["LIVESPLAT_DUMP_RENDER"] {      // diagnostics: projection and tile results
+        if let dp = ProcessInfo.processInfo.environment["MEMOROOMS_DUMP_RENDER"] {      // diagnostics: projection and tile results
             try Data(bytes: m2.contents(), count: ns * 8).write(to: URL(fileURLWithPath: dp + "_m2.f32"))
             try Data(bytes: con.contents(), count: ns * 12).write(to: URL(fileURLWithPath: dp + "_con.f32"))
             try Data(bytes: col.contents(), count: ns * 12).write(to: URL(fileURLWithPath: dp + "_col.f32"))

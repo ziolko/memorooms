@@ -489,7 +489,7 @@ enum Tri {
         print(String(format: "  retriangulation: %d points, %d observations; %.0f s", s.numPoints, s.numObs, Date().timeIntervalSince(t0)))
     }
 
-    /// livesplat tri <database> <model after BA> <output>
+    /// Memorooms tri <database> <model after BA> <output>
     static func runCLI(db: String, input: String, output: String) throws {
         let t = Date()
         var m = try BA.load(input)

@@ -170,7 +170,7 @@ import SwiftUI
         process.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
         process.arguments = ["run", video.path, placeDir.path]
         var env = ProcessInfo.processInfo.environment
-        env["LIVESPLAT_MODELS"] = Paths.models
+        env["MEMOROOMS_MODELS"] = Paths.models
         process.environment = env; process.currentDirectoryURL = placeDir
         let pipe = Pipe(); process.standardOutput = pipe; process.standardError = pipe
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in

@@ -109,7 +109,7 @@ enum Masks {
             for i in 0..<(384 * 384) {
                 for c in 0..<3 { p[c * 384 * 384 + i] = (Float(x.px[3 * i + 2 - c]) / 255 - mean[c]) / std[c] }   // BGR -> RGB
             }
-            if let dump = ProcessInfo.processInfo.environment["LIVESPLAT_DUMP"], frames[k].file.hasPrefix(dump) {   // diagnostics: network input
+            if let dump = ProcessInfo.processInfo.environment["MEMOROOMS_DUMP"], frames[k].file.hasPrefix(dump) {   // diagnostics: network input
                 try Data(bytes: p, count: 3 * 384 * 384 * 4).write(to: URL(fileURLWithPath: files.path("dump_\(dump).f32")))
             }
             let person: [Bool] = try autoreleasepool {                         // network output (IOSurface) released immediately, not at process end

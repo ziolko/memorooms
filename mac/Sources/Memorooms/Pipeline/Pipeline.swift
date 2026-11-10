@@ -89,7 +89,7 @@ enum Pipeline {
             process.arguments = arguments
             let stepFile = files.stepFile(step)
             try? FileManager.default.removeItem(atPath: stepFile)
-            var env = ProcessInfo.processInfo.environment; env["LIVESPLAT_STEP_FILE"] = stepFile; process.environment = env
+            var env = ProcessInfo.processInfo.environment; env["MEMOROOMS_STEP_FILE"] = stepFile; process.environment = env
             let pipe = Pipe(); process.standardOutput = pipe; process.standardError = pipe
             // output thread: passes the step's output through to stdout and appends whole lines to output.log
             let outputDone = DispatchSemaphore(value: 0), output = pipe.fileHandleForReading
@@ -134,7 +134,7 @@ enum Pipeline {
                 throw Fail("step \(arguments[0]) \(failure)")
             }
         }
-        log("== livesplat \(src) -> \(placeDir)")
+        log("== Memorooms \(src) -> \(placeDir)")
         // places written by earlier versions (initial splat in session/init, which is not read): redo init if training has not finished yet
         let fm = FileManager.default
         if fm.fileExists(atPath: files.marker(.initSplat)), !fm.fileExists(atPath: files.marker(.train)), !fm.fileExists(atPath: files.initPLY) {
@@ -166,7 +166,7 @@ enum Pipeline {
 
 /// Place cleanup: intermediate data is deleted once all steps that read it are finished (the <place>/.done_<step> marker
 /// of the last of them) - an interrupted run always has the data it needs to finish. After training these remain: splat/splat.ply, session/index.json
-/// (poses: start and walk), video.json, place.json, thumbnail, logs, capture/ (the iPhone recording). LIVESPLAT_KEEP=1: no cleanup
+/// (poses: start and walk), video.json, place.json, thumbnail, logs, capture/ (the iPhone recording). MEMOROOMS_KEEP=1: no cleanup
 /// (for rerunning individual steps while working on the pipeline).
 enum Cleanup {
     /// (step after which the data is no longer needed, paths relative to the place folder)
@@ -183,7 +183,7 @@ enum Cleanup {
         if fm.fileExists(atPath: files.marker(.train)), Result.find(placeDir) != nil {   // finished result -> library ~/Movies/Memorooms (Library.publish)
             do { if let u = try Library.publish(placeDir: placeDir) { print("in library: \(u.path)") } } catch { print("ERROR: moving to library: \(error)") }
         }
-        if ProcessInfo.processInfo.environment["LIVESPLAT_KEEP"] == "1" { return 0 }
+        if ProcessInfo.processInfo.environment["MEMOROOMS_KEEP"] == "1" { return 0 }
         var freed: Int64 = 0
         for (step, paths) in rules where fm.fileExists(atPath: files.marker(step)) {
             for relative in paths where fm.fileExists(atPath: files.path(relative)) {

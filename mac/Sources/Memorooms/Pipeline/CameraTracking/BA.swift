@@ -616,7 +616,7 @@ enum BA {
 
     // MARK: pipeline like GlobalMapper::IterativeBundleAdjustment
 
-    static let debug = ProcessInfo.processInfo.environment["LIVESPLAT_BA_DEBUG"] != nil
+    static let debug = ProcessInfo.processInfo.environment["MEMOROOMS_BA_DEBUG"] != nil
         static let MAX_NORM_ERR = 1e-2, MIN_TRI_DEG = 1.0, NUM_ITER = 3, MIN_TRACK = 3
 
     static func iterative(_ m: inout Model, o: Opts = Opts()) throws {
@@ -648,7 +648,7 @@ enum BA {
         print("  final rejection: observations \(a), points with small angle \(b); \(m.points.count) points remain")
     }
 
-    /// livesplat ba-once <in> <out>: a single LM without rejection (squared loss, all points, 100 iterations) - compares the solver alone
+    /// Memorooms ba-once <in> <out>: a single LM without rejection (squared loss, all points, 100 iterations) - compares the solver alone
     /// with colmap bundle_adjuster (same default settings).
     static func once(input: String, output: String) throws {
         let t = Date()
@@ -661,7 +661,7 @@ enum BA {
         try save(m, output, rigs: "\(input)/rigs.bin")
     }
 
-    /// livesplat ba <input model> <output model>
+    /// Memorooms ba <input model> <output model>
     static func run(input: String, output: String) throws {
         let t = Date()
         var m = try load(input)

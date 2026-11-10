@@ -10,7 +10,7 @@ swift build -c release
 APP="Memorooms.app"
 rm -rf "$PWD/$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/livesplat "$APP/Contents/MacOS/livesplat"
+cp .build/release/Memorooms "$APP/Contents/MacOS/Memorooms"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # from ../ios/tools/make_icon.swift --mac (the same icon as on the iPhone)
 cp -R Resources/Samples "$APP/Contents/Resources/"                   # Zip-NeRF sample thumbnails (Samples.swift)
 cp Resources/container-migration.plist "$APP/Contents/Resources/"   # sandbox: data from Application Support into the container (once)
@@ -21,7 +21,7 @@ cat > "$APP/Contents/Info.plist" <<PL
   <key>CFBundleName</key><string>Memorooms</string>
   <key>CFBundleDisplayName</key><string>Memorooms</string>
   <key>CFBundleIdentifier</key><string>com.memorooms.ios</string>   <!-- as on the iPhone: one App Store app for both platforms (universal purchase) -->
-  <key>CFBundleExecutable</key><string>livesplat</string>
+  <key>CFBundleExecutable</key><string>Memorooms</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>

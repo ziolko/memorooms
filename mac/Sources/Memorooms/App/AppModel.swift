@@ -29,10 +29,10 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
             self.notify("Received from iPhone", video ? "“\(name)” is ready to start." : "“\(name)” has no video.")
         }
                                                                               // listening only after choosing “From your iPhone” in the “+” tile, never at launch
-        let args = CommandLine.arguments                                      // livesplat gui <folder>: go straight to this place
+        let args = CommandLine.arguments                                      // Memorooms gui <folder>: go straight to this place
         if args.count > 2 && args[1] == "gui" {
             let p = place(URL(fileURLWithPath: args[2]))
-            if ProcessInfo.processInfo.environment["LIVESPLAT_DEMO"] == "working" { job.demo(p.dir); screen = .working(p) }   // diagnostics: working screen
+            if ProcessInfo.processInfo.environment["MEMOROOMS_DEMO"] == "working" { job.demo(p.dir); screen = .working(p) }   // diagnostics: working screen
             else if p.done { screen = .viewing(p) } else { job.show(p.dir); screen = .working(p) }
         }
         job.onFinish = { [weak self] ok in
@@ -100,8 +100,9 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
                 out.append(Place(dir: stateDir, title: title, created: made, file: file, generated: meta.created, supported: meta.start != nil, credit: meta.credit))
             }
         }
-        for base in [Brand.places, Brand.legacy] {
-            for name in (try? fileManager.contentsOfDirectory(atPath: base.path)) ?? [] where !(base == Brand.places && claimed.contains(name)) {
+        do {
+            let base = Brand.places
+            for name in (try? fileManager.contentsOfDirectory(atPath: base.path)) ?? [] where !claimed.contains(name) {
                 let dir = base.appendingPathComponent(name), files = PlaceFiles(dir.path)
                 if fileManager.fileExists(atPath: files.marker(.train)) && Result.find(dir.path) == nil { continue }
                 if fileManager.fileExists(atPath: files.placeJSON) || fileManager.fileExists(atPath: files.runLog) {
