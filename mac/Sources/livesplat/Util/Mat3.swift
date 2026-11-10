@@ -1,5 +1,5 @@
 // Small 3×3 algebra in Double: matrices as 9 values row-major ([Double]), vectors as tuples; products, transpose, determinant,
-// cross-product matrix, Jacobi eigendecompositions of symmetric matrices, a 3×3 SVD built on them (no LAPACK) and the minimal
+// cross-product matrix, quaternion <-> rotation, Jacobi eigendecompositions of symmetric matrices, a 3×3 SVD built on them (no LAPACK) and the minimal
 // rotation taking one vector onto another.
 import Foundation
 
@@ -39,8 +39,29 @@ enum Mat3 {
     /// acos with the argument clamped to [-1, 1] (guards against rounding just outside the domain).
     @inline(__always) static func acosClamped(_ x: Double) -> Double { acos(min(1, max(-1, x))) }
 
+    /// Rotation matrix of a quaternion (w, x, y, z), normalized first (COLMAP qvec: world -> camera).
+    /// Match.DB.geometries converts stored two-view qvecs without normalizing (a different formula, kept there).
+    static func quatToRot(_ q: [Double]) -> M3 {
+        let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).squareRoot(), w = q[0] / n, x = q[1] / n, y = q[2] / n, z = q[3] / n
+        return [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+                2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+                2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]
+    }
+    /// Quaternion (w, x, y, z) of a rotation matrix (branch on the largest of trace / diagonal), sign chosen so that w >= 0.
+    static func rotToQuat(_ R: M3) -> [Double] {
+        let tr = R[0] + R[4] + R[8]; var q: [Double]
+        if tr > 0 { let s = (tr + 1).squareRoot() * 2; q = [0.25 * s, (R[7] - R[5]) / s, (R[2] - R[6]) / s, (R[3] - R[1]) / s] }
+        else if R[0] > R[4] && R[0] > R[8] { let s = (1 + R[0] - R[4] - R[8]).squareRoot() * 2; q = [(R[7] - R[5]) / s, 0.25 * s, (R[1] + R[3]) / s, (R[2] + R[6]) / s] }
+        else if R[4] > R[8] { let s = (1 + R[4] - R[0] - R[8]).squareRoot() * 2; q = [(R[2] - R[6]) / s, (R[1] + R[3]) / s, 0.25 * s, (R[5] + R[7]) / s] }
+        else { let s = (1 + R[8] - R[0] - R[4]).squareRoot() * 2; q = [(R[3] - R[1]) / s, (R[2] + R[6]) / s, (R[5] + R[7]) / s, 0.25 * s] }
+        if q[0] < 0 { q = q.map { -$0 } }
+        return q
+    }
+
     /// Eigendecomposition of a symmetric n×n matrix (cyclic Jacobi; A row-major): values ascending, vectors in columns (vecs[n * i + k] = i-th
-    /// component of the k-th vector).
+    /// component of the k-th vector). Sweeps over all (p, q) pairs, at most 60, stop when Σ off-diagonal² <= 1e-30 · Σ diagonal².
+    /// For any n and the full spectrum: DLT null spaces (Geom.nullSpace) and svd3. Not interchangeable with eigSym3 or Tri.minEig4
+    /// (other rotation order, iteration limit and stop test: values agree to rounding, eigenvector signs may differ).
     static func symEig(_ A0: [Double], _ n: Int) -> (vals: [Double], vecs: [Double]) {
         var A = A0, V = [Double](repeating: 0, count: n * n)
         for i in 0..<n { V[n * i + i] = 1 }
@@ -63,7 +84,9 @@ enum Mat3 {
         return (vals, vecs)
     }
 
-    /// Eigendecomposition of a symmetric 3×3 matrix (Jacobi on the largest off-diagonal element): values ascending, vecs.k = k-th vector.
+    /// Eigendecomposition of a symmetric 3×3 matrix (classical Jacobi: each rotation zeroes the largest off-diagonal element, at most 100,
+    /// stop when it is < 1e-300): values ascending, vecs.k = k-th vector, no arrays in the result. For 3×3 covariances and normal
+    /// estimates (Session plane normal, Depth singular values, Init splat normals), whose byte-identical outputs depend on its exact results.
     static func eigSym3(_ a0: M3) -> (vals: V3, vecs: (V3, V3, V3)) {
         var a = a0, v: M3 = [1, 0, 0, 0, 1, 0, 0, 0, 1]
         for _ in 0..<100 {

@@ -16,9 +16,14 @@ final class GPU {
 
     /// Kernels from source code (function name -> pipeline).
     func load(_ src: String) throws {
-        let options = MTLCompileOptions(); options.mathMode = .fast; options.mathFloatingPointFunctions = .fast   // performance over bit-exactness
-        let lib = try dev.makeLibrary(source: src, options: options)
+        let lib = try compile(src)
         for name in lib.functionNames { pipes[name] = try dev.makeComputePipelineState(function: lib.makeFunction(name: name)!) }
+    }
+
+    /// Kernel library from source code (the options of every kernel the program uses).
+    func compile(_ src: String) throws -> MTLLibrary {
+        let options = MTLCompileOptions(); options.mathMode = .fast; options.mathFloatingPointFunctions = .fast   // performance over bit-exactness
+        return try dev.makeLibrary(source: src, options: options)
     }
 
     /// Kernel pipeline (custom encoding, e.g. with a texture).

@@ -85,7 +85,7 @@ enum Session {
         let m = try Colmap.load(files.colmapModel)
         var idxOf = [String: Int](); for (k, f) in frames.enumerated() { idxOf[f.file] = k }
         let images = m.images.values.map { (idxOf[$0.name]!, $0) }.sorted { $0.0 < $1.0 }
-        let Rs = images.map { Colmap.Model.rot($0.1.q) }                           // world -> camera
+        let Rs = images.map { Mat3.quatToRot($0.1.q) }                           // world -> camera
         let Cs = zip(Rs, images).map { (R, im) in Mat3.smul(Mat3.mulv(Mat3.tr(R), Mat3.vec(im.1.t)), -1) }
         // vertical
         let upCam = Mat3.vec(video.up_cam)

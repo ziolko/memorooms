@@ -57,7 +57,7 @@ extension Scale {
         let m = try Colmap.load(files.colmapModel), t0 = cap.frames[0].t
         return m.images.values.compactMap { im -> (Double, V3, M3, String)? in
             guard let tt = time[im.name] else { return nil }
-            let R = Colmap.Model.rot(im.q)
+            let R = Mat3.quatToRot(im.q)
             return (t0 + tt, Mat3.smul(Mat3.mulv(Mat3.tr(R), Mat3.vec(im.t)), -1), R, im.name)
         }.sorted { $0.0 < $1.0 }
     }

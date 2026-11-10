@@ -179,8 +179,10 @@ do {
     case "test-mapper" where args.count == 2: try Mapper.test()               // rotation averaging, components, focal length from F, tracks
     case "test-sift-synth" where args.count == 2: try Sift.test()             // SIFT: blobs at known scales, 90° rotation, mask, feature limit
     case "test-mat3" where args.count == 2: try Mat3.testLegacy()             // 3×3 algebra: bit-identical to the nested-array reference
+    case "test-kernels" where args.count == 2: try KernelTest.test()          // every kernel library compiles, dispatched kernels exist
+    case "test-merged-math" where args.count == 2: try MergedMathTest.test()  // merged quaternion / projection helpers: bit-identical to the old copies
     case "test-all" where args.count == 2:
-        try Mat3.testLegacy(); try Sift.test(); try Match.test(); try Geom.test(); try Mapper.test(); try BA.test(); try GP.test(); try Tri.test()
+        try KernelTest.test(); try Mat3.testLegacy(); try MergedMathTest.test(); try Sift.test(); try Match.test(); try Geom.test(); try Mapper.test(); try BA.test(); try GP.test(); try Tri.test()
     case "test-ba" where args.count == 2: try BA.test()                       // BA on the GPU: synthetic scene, perturbation, recovery
     case "ba-once" where args.count == 4: try BA.once(input: args[2], output: args[3])
     case "tri" where args.count == 5: try Tri.runCLI(db: args[2], input: args[3], output: args[4])   // retriangulation + BA (like global_mapper)

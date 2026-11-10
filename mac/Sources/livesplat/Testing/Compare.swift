@@ -46,7 +46,7 @@ enum Compare {
     private static func cameras(_ model: Colmap.Model) -> [String: (center: Mat3.V3, rotation: Mat3.M3)] {
         var out = [String: (center: Mat3.V3, rotation: Mat3.M3)]()
         for image in model.images.values {
-            let R = Colmap.Model.rot(image.q), t: Mat3.V3 = (image.t[0], image.t[1], image.t[2])
+            let R = Mat3.quatToRot(image.q), t: Mat3.V3 = (image.t[0], image.t[1], image.t[2])
             out[image.name] = (Mat3.smul(Mat3.mulv(Mat3.tr(R), t), -1), R)
         }
         return out

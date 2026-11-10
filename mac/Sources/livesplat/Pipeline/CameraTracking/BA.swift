@@ -10,70 +10,6 @@ import Foundation
 import Metal
 
 enum BA {
-    static let src = """
-    #include <metal_stdlib>
-    using namespace metal;
-    struct Par { uint nObs, nPt, nCam; float delta, mu; uint rotFixed, huber, jac; };
-    constant uint JS = 30;                                                    // per observation: Jc 2×6 | Jp 2×3 | Ji 2×6
-    inline uint ut(uint m, uint n) { return m * 6 - m * (m - 1) / 2 + (n - m); }   // upper triangle 6×6 (m <= n) -> 0..20
-
-    // Observation: residual, Huber weight, cost, Jacobians (OPENCV projection as in COLMAP: x, y = X/Z, distortion, f, principal point).
-    kernel void lin(device const float* cam [[buffer(0)]], device const float* X [[buffer(1)]], constant float* K [[buffer(2)]],
-                    device const uint* oc [[buffer(3)]], device const uint* op [[buffer(4)]], device const float2* ox [[buffer(5)]],
-                    device float2* R [[buffer(6)]], device float* W [[buffer(7)]], device float* J [[buffer(8)]],
-                    device float* cost [[buffer(9)]], constant Par& P [[buffer(10)]], uint i [[thread_position_in_grid]]) {
-        if (i >= P.nObs) return;
-        device const float* c = cam + 12 * oc[i]; const uint p = op[i];
-        const float3 Xw = float3(X[3 * p], X[3 * p + 1], X[3 * p + 2]);
-        const float3 q = float3(c[0] * Xw.x + c[1] * Xw.y + c[2] * Xw.z, c[3] * Xw.x + c[4] * Xw.y + c[5] * Xw.z, c[6] * Xw.x + c[7] * Xw.y + c[8] * Xw.z);
-        const float3 Xc = q + float3(c[9], c[10], c[11]);
-        device float* j = J + (ulong)JS * i;
-        if (Xc.z < 1e-6f) { R[i] = float2(0); W[i] = 0; cost[i] = 0; if (P.jac) for (uint k = 0; k < JS; k++) j[k] = 0; return; }
-        const float fx = K[0], fy = K[1], cx = K[2], cy = K[3], k1 = K[4], k2 = K[5], p1 = K[6], p2 = K[7];
-        const float invZ = 1 / Xc.z, x = Xc.x * invZ, y = Xc.y * invZ, r2 = x * x + y * y, rad = 1 + k1 * r2 + k2 * r2 * r2;
-        const float xd = x * rad + 2 * p1 * x * y + p2 * (r2 + 2 * x * x), yd = y * rad + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y;   // distorted
-        const float2 r = float2(fx * xd + cx, fy * yd + cy) - ox[i];
-        float sqErr = dot(r, r), w = 1, rho = sqErr;
-        if (P.huber && sqErr > P.delta * P.delta) { float n = sqrt(sqErr); w = P.delta / n; rho = 2 * P.delta * n - P.delta * P.delta; }
-        R[i] = r; W[i] = w; cost[i] = 0.5f * rho;
-        if (!P.jac) return;
-        const float dRad = k1 + 2 * k2 * r2;                                  // d(rad)/d(r2)
-        // a = d(u, v)/d(x, y) (2×2), then A = a · d(x, y)/d(Xc) (2×3)
-        const float a11 = fx * (rad + 2 * x * x * dRad + 2 * p1 * y + 6 * p2 * x), a12 = fx * (2 * x * y * dRad + 2 * p1 * x + 2 * p2 * y);
-        const float a21 = fy * (2 * x * y * dRad + 2 * p1 * x + 2 * p2 * y), a22 = fy * (rad + 2 * y * y * dRad + 6 * p1 * y + 2 * p2 * x);
-        const float A[6] = {a11 * invZ, a12 * invZ, -(a11 * x + a12 * y) * invZ, a21 * invZ, a22 * invZ, -(a21 * x + a22 * y) * invZ};   // d(u, v)/d(Xc)
-        for (uint k = 0; k < 2; k++) {
-            const float b0 = A[3 * k], b1 = A[3 * k + 1], b2 = A[3 * k + 2];
-            j[6 * k + 0] = P.rotFixed ? 0 : (-b1 * q.z + b2 * q.y);          // left-multiplied rotation: dXc/dω = -[q]×
-            j[6 * k + 1] = P.rotFixed ? 0 : (b0 * q.z - b2 * q.x);
-            j[6 * k + 2] = P.rotFixed ? 0 : (-b0 * q.y + b1 * q.x);
-            j[6 * k + 3] = b0; j[6 * k + 4] = b1; j[6 * k + 5] = b2;
-            for (uint m = 0; m < 3; m++) j[12 + 3 * k + m] = b0 * c[m] + b1 * c[3 + m] + b2 * c[6 + m];   // point: A R
-        }
-        // lens Jacobian, columns: fx, fy, k1, k2, p1, p2
-        j[18] = xd; j[19] = 0; j[20] = fx * x * r2; j[21] = fx * x * r2 * r2; j[22] = fx * 2 * x * y; j[23] = fx * (r2 + 2 * x * x);
-        j[24] = 0; j[25] = yd; j[26] = fy * y * r2; j[27] = fy * y * r2 * r2; j[28] = fy * (r2 + 2 * y * y); j[29] = fy * 2 * x * y;
-    }
-
-    // Predicted cost decrease (IRLS model): ½ w (|r|² - |r + JΔ|²) per observation.
-    kernel void mdl(device const float2* R [[buffer(0)]], device const float* W [[buffer(1)]], device const float* J [[buffer(2)]],
-                    device const uint* oc [[buffer(3)]], device const uint* op [[buffer(4)]], device const float* x [[buffer(5)]],
-                    device const float* dp [[buffer(6)]], device float* out [[buffer(7)]], constant Par& P [[buffer(8)]],
-                    uint i [[thread_position_in_grid]]) {
-        if (i >= P.nObs) return;
-        const float w = W[i]; if (w == 0) { out[i] = 0; return; }
-        device const float* j = J + (ulong)JS * i; device const float* camStep = x + 6 * oc[i]; device const float* lensStep = x + 6 * P.nCam;
-        device const float* ptStep = dp + 3 * op[i]; const float2 r = R[i]; float newSq = 0;   // newSq = |r + JΔ|²
-        for (uint k = 0; k < 2; k++) {
-            float u = k == 0 ? r.x : r.y;
-            for (uint m = 0; m < 6; m++) u += j[6 * k + m] * camStep[m] + j[18 + 6 * k + m] * lensStep[m];
-            u += j[12 + 3 * k] * ptStep[0] + j[13 + 3 * k] * ptStep[1] + j[14 + 3 * k] * ptStep[2];
-            newSq += u * u;
-        }
-        out[i] = 0.5f * w * (dot(r, r) - newSq);
-    }
-    """
-
     // MARK: COLMAP model (binary files, raw observations - not undistorted)
 
     struct Img { var q: [Double]; var t: [Double]; let cam: UInt32; let name: String; var xy: [(Double, Double)]; var pid: [Int64] }
@@ -170,23 +106,8 @@ enum BA {
         }
     }
 
-    // MARK: rotations
+    // MARK: rotations (quaternion <-> matrix: Mat3.quatToRot, Mat3.rotToQuat)
 
-    static func rot(_ q: [Double]) -> [Double] {
-        let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).squareRoot(), w = q[0] / n, x = q[1] / n, y = q[2] / n, z = q[3] / n
-        return [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
-                2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
-                2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]
-    }
-    static func quat(_ R: [Double]) -> [Double] {
-        let tr = R[0] + R[4] + R[8]; var q: [Double]
-        if tr > 0 { let s = (tr + 1).squareRoot() * 2; q = [0.25 * s, (R[7] - R[5]) / s, (R[2] - R[6]) / s, (R[3] - R[1]) / s] }
-        else if R[0] > R[4] && R[0] > R[8] { let s = (1 + R[0] - R[4] - R[8]).squareRoot() * 2; q = [(R[7] - R[5]) / s, 0.25 * s, (R[1] + R[3]) / s, (R[2] + R[6]) / s] }
-        else if R[4] > R[8] { let s = (1 + R[4] - R[0] - R[8]).squareRoot() * 2; q = [(R[2] - R[6]) / s, (R[1] + R[3]) / s, 0.25 * s, (R[5] + R[7]) / s] }
-        else { let s = (1 + R[8] - R[0] - R[4]).squareRoot() * 2; q = [(R[3] - R[1]) / s, (R[2] + R[6]) / s, (R[5] + R[7]) / s, 0.25 * s] }
-        if q[0] < 0 { q = q.map { -$0 } }
-        return q
-    }
     /// exp(ω) R (left-multiplied rotation, Rodrigues).
     static func leftRot(_ w: [Double], _ R: [Double]) -> [Double] {
         let th = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).squareRoot()
@@ -222,10 +143,10 @@ enum BA {
         var colStart = [Int](), rowIdx = [Int32]()
 
         init(_ m: Model, minTrack: Int) throws {
-            try gpu.load(BA.src)
+            try gpu.load(Paths.kernel("ba"))
             imgIds = m.images.keys.sorted(); nCam = imgIds.count
             let ci = Dictionary(uniqueKeysWithValues: imgIds.enumerated().map { ($1, $0) })
-            for id in imgIds { let im = m.images[id]!; Rd += BA.rot(im.q); td += im.t }
+            for id in imgIds { let im = m.images[id]!; Rd += Mat3.quatToRot(im.q); td += im.t }
             Kd = m.K
             // observations in point order (ids ascending - reproducible), then a stable bucket sort by image (points ascending within an image)
             var obsCam0 = [UInt32](), obsPt0 = [UInt32](), obsXY0 = [Float]()        // per observation, in point order
@@ -568,7 +489,7 @@ enum BA {
         }
 
         func write(into m: inout Model) {
-            for (i, id) in imgIds.enumerated() { m.images[id]!.q = BA.quat(Array(Rd[(9 * i)..<(9 * i + 9)])); m.images[id]!.t = Array(td[(3 * i)..<(3 * i + 3)]) }
+            for (i, id) in imgIds.enumerated() { m.images[id]!.q = Mat3.rotToQuat(Array(Rd[(9 * i)..<(9 * i + 9)])); m.images[id]!.t = Array(td[(3 * i)..<(3 * i + 3)]) }
             for (k, pid) in ptIds.enumerated() { m.points[pid]!.X = Array(Xd[(3 * k)..<(3 * k + 3)]) }
             m.K = Kd
         }
@@ -576,13 +497,25 @@ enum BA {
 
     // MARK: observation rejection (like ObservationManager)
 
+    // MARK: projection (CPU, Double; the GPU lin kernel in Kernels/ba.metal evaluates the same model in Float with 1/z multiplied, so it is separate)
+
+    /// Camera-space point R X + t (R row-major, world -> camera).
+    @inline(__always) static func toCam(_ R: [Double], _ t: [Double], _ X: [Double]) -> (Double, Double, Double) {
+        (R[0] * X[0] + R[1] * X[1] + R[2] * X[2] + t[0], R[3] * X[0] + R[4] * X[1] + R[5] * X[2] + t[1], R[6] * X[0] + R[7] * X[1] + R[8] * X[2] + t[2])
+    }
+    /// Pixel of a camera-space point through the OPENCV lens K (fx, fy, cx, cy, k1, k2, p1, p2); the caller checks z > 0.
+    @inline(__always) static func pixel(_ K: [Double], _ c: (Double, Double, Double)) -> (Double, Double) {
+        let x = c.0 / c.2, y = c.1 / c.2, r2 = x * x + y * y, rad = 1 + K[4] * r2 + K[5] * r2 * r2
+        return (K[0] * (x * rad + 2 * K[6] * x * y + K[7] * (r2 + 2 * x * x)) + K[2], K[1] * (y * rad + K[6] * (r2 + 2 * y * y) + 2 * K[7] * x * y) + K[3])
+    }
+    /// Camera center C = -Rᵀ t.
+    @inline(__always) static func center(_ R: [Double], _ t: [Double]) -> [Double] { (0..<3).map { k in -(R[k] * t[0] + R[3 + k] * t[1] + R[6 + k] * t[2]) } }
+
     /// Reprojection error of an observation in pixels.
     static func reproj(_ m: Model, _ img: UInt32, _ X: [Double], _ xy: (Double, Double)) -> Double {
-        let im = m.images[img]!, R = rot(im.q)
-        let Xc = (0..<3).map { R[3 * $0] * X[0] + R[3 * $0 + 1] * X[1] + R[3 * $0 + 2] * X[2] + im.t[$0] }
-        if Xc[2] <= 1e-9 { return .infinity }
-        let K = m.K, x = Xc[0] / Xc[2], y = Xc[1] / Xc[2], r2 = x * x + y * y, rad = 1 + K[4] * r2 + K[5] * r2 * r2
-        let u = K[0] * (x * rad + 2 * K[6] * x * y + K[7] * (r2 + 2 * x * x)) + K[2], v = K[1] * (y * rad + K[6] * (r2 + 2 * y * y) + 2 * K[7] * x * y) + K[3]
+        let im = m.images[img]!, c = toCam(Mat3.quatToRot(im.q), im.t, X)
+        if c.2 <= 1e-9 { return .infinity }
+        let (u, v) = pixel(m.K, c)
         return ((u - xy.0) * (u - xy.0) + (v - xy.1) * (v - xy.1)).squareRoot()
     }
 
@@ -611,7 +544,7 @@ enum BA {
     /// (infinite behind the camera or when undistortion does not converge); a point is removed when fewer than 2 observations would remain.
     static func filterReproj(_ m: inout Model, _ maxN: Double) -> Int {
         var removed = 0, R = [UInt32: [Double]](), und = [UInt32: [(Double, Double)?]]()
-        for (id, im) in m.images { R[id] = rot(im.q); und[id] = im.xy.map { undistort(m.K, $0) } }
+        for (id, im) in m.images { R[id] = Mat3.quatToRot(im.q); und[id] = im.xy.map { undistort(m.K, $0) } }
         for pid in Array(m.points.keys) {
             var p = m.points[pid]!; var keep = [(UInt32, UInt32)](), del = [(UInt32, UInt32)](), errs = 0.0
             if p.track.count < 2 {
@@ -644,8 +577,8 @@ enum BA {
         let ids = m.images.keys.sorted(); if ids.count < 2 { return }
         var centerCoord = [[Double]](repeating: [], count: 3)                 // centerCoord[k] = k-th coordinate of every camera center
         for id in ids {
-            let im = m.images[id]!, R = rot(im.q)
-            for k in 0..<3 { centerCoord[k].append(-(R[k] * im.t[0] + R[3 + k] * im.t[1] + R[6 + k] * im.t[2])) }   // C = -Rᵀ t
+            let im = m.images[id]!, C = center(Mat3.quatToRot(im.q), im.t)
+            for k in 0..<3 { centerCoord[k].append(C[k]) }
         }
         let last = ids.count - 1, lo = min(last, Int(floor(0.1 * Double(last)))), hi = min(last, Int(ceil(0.9 * Double(last))))
         // per axis: c = mean of the 10-90 % percentile range, d2 = squared extent of that range
@@ -653,7 +586,7 @@ enum BA {
         for k in 0..<3 { let v = centerCoord[k].sorted(); c[k] = v[lo...hi].reduce(0, +) / Double(hi - lo + 1); d2 += (v[hi] - v[lo]) * (v[hi] - v[lo]) }
         let s = d2 > 0 ? 10 / d2.squareRoot() : 1
         for id in ids {
-            let R = rot(m.images[id]!.q), t = m.images[id]!.t
+            let R = Mat3.quatToRot(m.images[id]!.q), t = m.images[id]!.t
             m.images[id]!.t = (0..<3).map { s * t[$0] + s * (R[3 * $0] * c[0] + R[3 * $0 + 1] * c[1] + R[3 * $0 + 2] * c[2]) }
         }
         for pid in Array(m.points.keys) { m.points[pid]!.X = (0..<3).map { s * (m.points[pid]!.X[$0] - c[$0]) } }
@@ -662,7 +595,7 @@ enum BA {
     /// Removes points whose largest angle between rays is smaller than minDeg.
     static func filterAngle(_ m: inout Model, _ minDeg: Double) -> Int {
         var C = [UInt32: [Double]]()
-        for (id, im) in m.images { let R = rot(im.q); C[id] = (0..<3).map { k in -(R[k] * im.t[0] + R[3 + k] * im.t[1] + R[6 + k] * im.t[2]) } }
+        for (id, im) in m.images { C[id] = center(Mat3.quatToRot(im.q), im.t) }
         let cmin = cos(minDeg * .pi / 180); var removed = 0
         for pid in Array(m.points.keys) {
             let p = m.points[pid]!
@@ -756,16 +689,13 @@ enum BA {
             let axisY = [axisZ[1] * axisX[2] - axisZ[2] * axisX[1], axisZ[2] * axisX[0] - axisZ[0] * axisX[2], axisZ[0] * axisX[1] - axisZ[1] * axisX[0]]
             let R = axisX + axisY + axisZ, t = (0..<3).map { r in -(R[3 * r] * C[0] + R[3 * r + 1] * C[1] + R[3 * r + 2] * C[2]) }
             Rs.append(R); ts.append(t)
-            m.images[UInt32(k + 1)] = Img(q: quat(R), t: t, cam: 1, name: "s\(k)", xy: [], pid: [])
+            m.images[UInt32(k + 1)] = Img(q: Mat3.rotToQuat(R), t: t, cam: 1, name: "s\(k)", xy: [], pid: [])
         }
         for j in 0..<np {
             let X = [2 * u() - 1, 2 * u() - 1, 2 * u() - 1]; var track = [(UInt32, UInt32)]()
             for k in 0..<nc {
-                var xy = (0.0, 0.0)
-                let R = Rs[k], t = ts[k], Xc = (0..<3).map { R[3 * $0] * X[0] + R[3 * $0 + 1] * X[1] + R[3 * $0 + 2] * X[2] + t[$0] }
-                let K = m.K, x = Xc[0] / Xc[2], y = Xc[1] / Xc[2], r2 = x * x + y * y, rad = 1 + K[4] * r2 + K[5] * r2 * r2
-                xy = (K[0] * (x * rad + 2 * K[6] * x * y + K[7] * (r2 + 2 * x * x)) + K[2] + noise * gauss(),
-                      K[1] * (y * rad + K[6] * (r2 + 2 * y * y) + 2 * K[7] * x * y) + K[3] + noise * gauss())
+                let p = pixel(m.K, toCam(Rs[k], ts[k], X))
+                let xy = (p.0 + noise * gauss(), p.1 + noise * gauss())
                 if xy.0 < 0 || xy.0 > 1280 || xy.1 < 0 || xy.1 > 960 || u() < drop { continue }
                 let id = UInt32(k + 1); track.append((id, UInt32(m.images[id]!.xy.count)))
                 m.images[id]!.xy.append(xy); m.images[id]!.pid.append(Int64(j + 1))
@@ -778,7 +708,7 @@ enum BA {
 
     /// Camera centers of the model (sorted by id).
     static func centers(_ m: Model) -> [[Double]] {
-        m.images.keys.sorted().map { id in let im = m.images[id]!, R = rot(im.q); return (0..<3).map { k in -(R[k] * im.t[0] + R[3 + k] * im.t[1] + R[6 + k] * im.t[2]) } }
+        m.images.keys.sorted().map { id in let im = m.images[id]!; return center(Mat3.quatToRot(im.q), im.t) }
     }
 
     /// Pose error vs. ground truth after a similarity alignment without rotation (least-squares scale and translation; rotations compared
@@ -792,7 +722,7 @@ enum BA {
         var maxC = 0.0, maxR = 0.0
         for (i, id) in m.images.keys.sorted().enumerated() {
             maxC = max(maxC, (0..<3).map { k in sc * (ce[i][k] - me[k]) + mt[k] - ct[i][k] }.map { $0 * $0 }.reduce(0, +).squareRoot())
-            let A = rot(m.images[id]!.q), B = rot(truth.images[id]!.q)
+            let A = Mat3.quatToRot(m.images[id]!.q), B = Mat3.quatToRot(truth.images[id]!.q)
             var tr = 0.0; for r in 0..<3 { for k in 0..<3 { tr += A[3 * r + k] * B[3 * r + k] } }   // trace of A Bᵀ
             maxR = max(maxR, acos(min(1, max(-1, (tr - 1) / 2))) * 180 / .pi)
         }
@@ -812,7 +742,7 @@ enum BA {
             let truth = synthetic(nc: 30, np: 3000, noise: noise, &g); var m = truth
             for id in m.images.keys where id != 1 {                          // image 1 = gauge (fixed)
                 let w = (0..<3).map { _ in (Double(g.next() % 1000) / 1000 - 0.5) * 0.02 }
-                m.images[id]!.q = quat(leftRot(w, rot(m.images[id]!.q))); m.images[id]!.t = m.images[id]!.t.map { $0 + (Double(g.next() % 1000) / 1000 - 0.5) * 0.05 }
+                m.images[id]!.q = Mat3.rotToQuat(leftRot(w, Mat3.quatToRot(m.images[id]!.q))); m.images[id]!.t = m.images[id]!.t.map { $0 + (Double(g.next() % 1000) / 1000 - 0.5) * 0.05 }
             }
             for pid in m.points.keys { m.points[pid]!.X = m.points[pid]!.X.map { $0 + (Double(g.next() % 1000) / 1000 - 0.5) * 0.05 } }
             m.K[0] *= 1.03; m.K[1] *= 0.98; m.K[4] = 0; m.K[5] = 0; m.K[6] = 0; m.K[7] = 0

@@ -93,7 +93,7 @@ enum Paths {
         if ProcessInfo.processInfo.environment["LIVESPLAT_MODELS"] != nil || FileManager.default.fileExists(atPath: projectModels) { return projectModels }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Memorooms/Models").path
     }
-    /// Kernel source (project, raster, util): embedded in the program; LIVESPLAT_KERNELS=<directory> - from files (experiments without rebuilding).
+    /// Kernel source Kernels/<name>.metal: embedded in the program; LIVESPLAT_KERNELS=<directory> - from files (experiments without rebuilding).
     static func kernel(_ name: String) throws -> String {
         if let dir = ProcessInfo.processInfo.environment["LIVESPLAT_KERNELS"] { return try String(contentsOfFile: "\(dir)/\(name).metal", encoding: .utf8) }
         guard let source = EmbeddedKernels.files[name] else { throw Fail("no embedded kernel \(name)") }

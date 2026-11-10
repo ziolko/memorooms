@@ -15,7 +15,10 @@ to `<url>/` (Cloudflare R2, the dashboard accepts up to 300 MB), then `./make_ap
 
 Window: `./make_app.sh` -> `Memorooms.app` (double-click: video selection, step progress, splat preview); `livesplat gui [<D>]` from the terminal.
 
-Metal kernels from `Kernels/` are embedded in the executable at build time (`Plugins/EmbedKernels` plugin);
+Metal kernels: one `.metal` file per library in `Kernels/` (`project`, `raster`, `util`, `gather`, `sort`, `densify`, `live` - rendering;
+`train`, `init`, `depthcons` - steps; `sift`, `match`, `ransac`, `ba`, `gp` - camera tracking), all embedded in the executable at build time
+(`Plugins/EmbedKernels` plugin) and compiled at runtime (`Paths.kernel`, `GPU.load`). A few get `#define`s prepended at load time
+(`train`: gain map size, `init`: pixel size `PX`, `project` with `PBWD_COMPACT`: the `pbwd_c` variant).
 `LIVESPLAT_KERNELS=<directory>` - from files instead of the embedded ones. Outside the program only the CoreML models in `models/` are needed
 (conversion: `convert/README.md`); no Homebrew or external libraries (COLMAP replaced with our own code, JPEG via ImageIO).
 
@@ -29,7 +32,7 @@ Metal kernels from `Kernels/` are embedded in the executable at build time (`Plu
 | `Pipeline/CameraTracking/` | structure from motion for the `colmap` step: `Sift.swift` (features on the GPU), `Match.swift` (matching, COLMAP database), `Geom.swift` + `Ransac.swift` (two-view geometry), `Mapper.swift` (focal length, rotation averaging, tracks), `GP.swift` (global positions), `BA.swift` (bundle adjustment), `Tri.swift` (triangulation) |
 | `Rendering/` | Gaussian splats on the GPU, shared by training and the viewer: `GPU.swift`, `Render.swift` (renderer, `.ply` model), `Sort.swift` (tiles, radix sort), `DensifyGPU.swift` |
 | `Util/` | `Mat3.swift` (3×3 algebra, symmetric eigendecomposition, SVD), `Stats.swift` (median), `Image.swift` (JPEG/PNG via ImageIO), `Resample.swift` (resizing like Pillow), `Grid.swift` (neighbor search), `Rng.swift` (SplitMix64) |
-| `Testing/` | comparisons used by the regression test: `Compare.swift` (`compare-poses`, `compare-depth`) |
+| `Testing/` | comparisons used by the regression test: `Compare.swift` (`compare-poses`, `compare-depth`); `KernelTest.swift` (`test-kernels`), `MergedMathTest.swift` (`test-merged-math`) |
 
 ## Steps
 
@@ -48,8 +51,8 @@ Metal kernels from `Kernels/` are embedded in the executable at build time (`Plu
 
 ## Tests
 
-- Self-tests: `.build/release/livesplat test-all` (SIFT, matching, two-view geometry, mapper, bundle adjustment, global positions,
-  triangulation, 3×3 algebra); single groups: `test-sift-synth`, `test-match`, `test-geom`, `test-mapper`, `test-ba`, `test-gp`, `test-tri`, `test-mat3`.
+- Self-tests: `.build/release/livesplat test-all` (kernels compile and define every dispatched function, merged math helpers bit-identical to their old copies, SIFT, matching, two-view geometry,
+  mapper, bundle adjustment, global positions, triangulation, 3×3 algebra); single groups: `test-kernels`, `test-merged-math`, `test-sift-synth`, `test-match`, `test-geom`, `test-mapper`, `test-ba`, `test-gp`, `test-tri`, `test-mat3`.
 - Regression test against a commit: `tests/regression.sh <recording> [--ref <git-ref>] [--train]`, where `<recording>` is a folder with
   `video.mov` (e.g. the `capture/` folder of a memory; recordings are not stored in the repository). It runs the self-tests, then every
   pipeline step on identical inputs with the reference and the current build: reproducible steps must give identical files, colmap and

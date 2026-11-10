@@ -126,10 +126,9 @@ enum Mapper {
 
     // MARK: 3. rotations
 
-    static func quat(_ R: M3) -> [Double] { BA.quat(R) }
     /// log: rotation -> axis-angle vector (via quaternion, w >= 0).
     static func logRot(_ R: M3) -> V3 {
-        let q = BA.quat(R), n = (q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).squareRoot()
+        let q = Mat3.rotToQuat(R), n = (q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).squareRoot()
         if n < 1e-15 { return (0, 0, 0) }
         let a = 2 * atan2(n, q[0]); return (q[1] / n * a, q[2] / n * a, q[3] / n * a)
     }
@@ -369,7 +368,7 @@ enum Mapper {
     }
     /// Model image with rotation R, zero translation and no observed points.
     static func image(_ id: UInt32, R: M3, kp: [UInt32: [P2]], names: [UInt32: String]) -> BA.Img {
-        BA.Img(q: quat(R), t: [0, 0, 0], cam: 1, name: names[id] ?? "\(id)", xy: kp[id]!, pid: [Int64](repeating: -1, count: kp[id]!.count))
+        BA.Img(q: Mat3.rotToQuat(R), t: [0, 0, 0], cam: 1, name: names[id] ?? "\(id)", xy: kp[id]!, pid: [Int64](repeating: -1, count: kp[id]!.count))
     }
     static func countConfigs(_ pairs: [Pair]) -> [Geom.Config: Int] {
         var counts = [Geom.Config: Int](); for p in pairs { counts[p.g.config, default: 0] += 1 }

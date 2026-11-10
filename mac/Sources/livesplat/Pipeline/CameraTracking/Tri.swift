@@ -69,7 +69,7 @@ enum Tri {
 
         init(_ m: BA.Model, _ g: Graph) {
             self.m = m; self.g = g
-            for (id, im) in m.images { R[id] = BA.rot(im.q); pid[id] = [Int](repeating: -1, count: im.xy.count) }
+            for (id, im) in m.images { R[id] = Mat3.quatToRot(im.q); pid[id] = [Int](repeating: -1, count: im.xy.count) }
             let ids = Array(m.images.keys)
             var rays = [[(Double, Double, Double)?]](repeating: [], count: ids.count)
             DispatchQueue.concurrentPerform(iterations: ids.count) { k in
@@ -79,14 +79,11 @@ enum Tri {
             updateCenters()
         }
         func updateCenters() {
-            for (id, im) in m.images { let Rm = R[id]!; C[id] = (0..<3).map { k in -(Rm[k] * im.t[0] + Rm[3 + k] * im.t[1] + Rm[6 + k] * im.t[2]) } }
+            for (id, im) in m.images { C[id] = BA.center(R[id]!, im.t) }
         }
-        func reloadPoses() { for (id, im) in m.images { R[id] = BA.rot(im.q) }; updateCenters() }
+        func reloadPoses() { for (id, im) in m.images { R[id] = Mat3.quatToRot(im.q) }; updateCenters() }
 
-        @inline(__always) func cam(_ img: UInt32, _ X: [Double]) -> (Double, Double, Double) {
-            let Rm = R[img]!, t = m.images[img]!.t
-            return (Rm[0] * X[0] + Rm[1] * X[1] + Rm[2] * X[2] + t[0], Rm[3] * X[0] + Rm[4] * X[1] + Rm[5] * X[2] + t[1], Rm[6] * X[0] + Rm[7] * X[1] + Rm[8] * X[2] + t[2])
-        }
+        @inline(__always) func cam(_ img: UInt32, _ X: [Double]) -> (Double, Double, Double) { BA.toCam(R[img]!, m.images[img]!.t, X) }
         /// Angle (rad) between the observation ray and the direction to the point (CalculateAngularReprojectionError; π without undistortion).
         func angularError(_ img: UInt32, _ idx: UInt32, _ X: [Double]) -> Double {
             guard let r = ray[img]![Int(idx)] else { return .pi }
@@ -96,8 +93,7 @@ enum Tri {
         /// Squared reprojection error in pixels (CalculateSquaredReprojectionError; max behind the camera).
         func squaredPixelError(_ img: UInt32, _ idx: UInt32, _ X: [Double]) -> Double {
             let c = cam(img, X); if c.2 < Double.ulpOfOne { return .greatestFiniteMagnitude }
-            let K = m.K, x = c.0 / c.2, y = c.1 / c.2, r2 = x * x + y * y, rad = 1 + K[4] * r2 + K[5] * r2 * r2
-            let u = K[0] * (x * rad + 2 * K[6] * x * y + K[7] * (r2 + 2 * x * x)) + K[2], v = K[1] * (y * rad + K[6] * (r2 + 2 * y * y) + 2 * K[7] * x * y) + K[3]
+            let (u, v) = BA.pixel(m.K, c)
             let xy = m.images[img]!.xy[Int(idx)]
             return (u - xy.0) * (u - xy.0) + (v - xy.1) * (v - xy.1)
         }
@@ -129,7 +125,9 @@ enum Tri {
         let n = (u.0 * u.0 + u.1 * u.1 + 1).squareRoot(); return (u.0 / n, u.1 / n, 1 / n)
     }
 
-    /// Smallest eigenvector of a symmetric 4×4 matrix (Jacobi).
+    /// Smallest eigenvector of a symmetric 4×4 matrix, dehomogenized (nil at infinity) - the DLT triangulation point.
+    /// Cyclic Jacobi like Mat3.symEig(A, 4), but at most 50 sweeps and a strict stop test (< instead of <=), and only the smallest
+    /// vector: kept separate because the results are not guaranteed bit-identical to symEig.
     static func minEig4(_ A0: [Double]) -> [Double]? {
         var A = A0, V = [1.0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
         for _ in 0..<50 {

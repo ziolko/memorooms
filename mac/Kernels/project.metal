@@ -161,7 +161,15 @@ kernel void pfwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
   }
 }
 
-kernel void pbwd(constant float* means [[buffer(0)]], constant float* ls [[buffer(1)]], constant float* quats [[buffer(2)]],
+// pbwd writes gradients at the gaussian's row g; with PBWD_COMPACT defined it is compiled as pbwd_c, writing at row i (i-th visible)
+#ifdef PBWD_COMPACT
+#define PBWD pbwd_c
+#define PBWD_ROW i
+#else
+#define PBWD pbwd
+#define PBWD_ROW g
+#endif
+kernel void PBWD(constant float* means [[buffer(0)]], constant float* ls [[buffer(1)]], constant float* quats [[buffer(2)]],
                  constant float* dc [[buffer(3)]], constant float* rest [[buffer(4)]], constant int* sel [[buffer(5)]],
                  constant float* cp [[buffer(6)]], constant int* ip [[buffer(7)]],
                  constant float* gm2 [[buffer(8)]], constant float* gcon [[buffer(9)]], constant float* gzo [[buffer(10)]],
@@ -268,7 +276,7 @@ kernel void pbwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
   gqn[2] = 2 * (-2 * y * G[0] + x * G[1] + w * G[2] + x * G[3] + z * G[5] - w * G[6] + z * G[7] - 2 * y * G[8]);
   gqn[3] = 2 * (-2 * z * G[0] - w * G[1] + x * G[2] + w * G[3] - 2 * z * G[4] + y * G[5] + x * G[6] + y * G[7]);
   float dq = gqn[0] * w + gqn[1] * x + gqn[2] * y + gqn[3] * z;
-  for (int k = 0; k < 4; k++) dquats[4 * g + k] = (gqn[k] - f.qn[k] * dq) / f.qlen;
+  for (int k = 0; k < 4; k++) dquats[4 * PBWD_ROW + k] = (gqn[k] - f.qn[k] * dq) / f.qlen;
   // SH color
   float b[15], bx[15], by[15], bz[15];
   int nb = shb(f.d[0], f.d[1], f.d[2], deg, b, bx, by, bz);
@@ -277,16 +285,16 @@ kernel void pbwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
     float c = C0 * dc[3 * g + ch];
     for (int k = 0; k < nb; k++) c += b[k] * rest[(g * KR + k) * 3 + ch];
     graw[ch] = (c + 0.5f >= 0) ? gcol[3 * i + ch] : 0.0f;
-    ddc[3 * g + ch] = C0 * graw[ch];
+    ddc[3 * PBWD_ROW + ch] = C0 * graw[ch];
   }
   float gd[3] = {gdx[0], gdx[1], gdx[2]};
   for (int k = 0; k < nb; k++) {
     float rg = 0;
-    for (int ch = 0; ch < 3; ch++) { float rv = rest[(g * KR + k) * 3 + ch]; rg += rv * graw[ch]; drest[(g * KR + k) * 3 + ch] = b[k] * graw[ch]; }
+    for (int ch = 0; ch < 3; ch++) { float rv = rest[(g * KR + k) * 3 + ch]; rg += rv * graw[ch]; drest[(PBWD_ROW * KR + k) * 3 + ch] = b[k] * graw[ch]; }
     gd[0] += bx[k] * rg; gd[1] += by[k] * rg; gd[2] += bz[k] * rg;
   }
   float dd = gd[0] * f.d[0] + gd[1] * f.d[1] + gd[2] * f.d[2];
   float vlen = sqrt((f.p[0] - cp[18]) * (f.p[0] - cp[18]) + (f.p[1] - cp[19]) * (f.p[1] - cp[19]) + (f.p[2] - cp[20]) * (f.p[2] - cp[20]));
   for (int k = 0; k < 3; k++) gp[k] += (vlen >= 1e-8f) ? (gd[k] - f.d[k] * dd) / f.dn : gd[k] / f.dn;
-  for (int k = 0; k < 3; k++) { dmeans[3 * g + k] = gp[k]; dls[3 * g + k] = gl[k]; }
+  for (int k = 0; k < 3; k++) { dmeans[3 * PBWD_ROW + k] = gp[k]; dls[3 * PBWD_ROW + k] = gl[k]; }
 }
