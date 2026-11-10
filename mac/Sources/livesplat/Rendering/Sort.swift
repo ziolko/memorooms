@@ -13,7 +13,7 @@ enum TileSort {
         if let b = pool[name], b.length >= bytes { return b }
         let b = GPU.shared.zeros(max(bytes, 4)); pool[name] = b; return b
     }
-    static func load() throws { if !loaded { try GPU.shared.load(Paths.kernel("sort")); loaded = true } }
+    static func load() throws { if !loaded { try GPU.shared.load(Paths.kernel("sort"), library: "sort"); loaded = true } }
 
     /// m2, rad, vis, kd: projection buffers (n visible in the selection). -> (gidx, starts, counts) Int32 buffers for rasterization.
     static func bin(_ m2: MTLBuffer, _ rad: MTLBuffer, _ vis: MTLBuffer, _ kd: MTLBuffer, n: Int, W: Int, H: Int) throws -> (MTLBuffer, MTLBuffer, MTLBuffer, Int) {

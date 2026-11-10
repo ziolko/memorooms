@@ -49,7 +49,7 @@ enum Sift {
 
     /// Features of a grayscale image (float 0..1, w × h); mask: 0 = skip (like COLMAP, after level selection).
     static func extract(_ gray: [Float], w: Int, h: Int, mask: Image8? = nil, _ opt: Opts = Opts()) -> Features {
-        if !loaded { try! gpu.load(Paths.kernel("sift")); loaded = true }
+        if !loaded { try! gpu.load(Paths.kernel("sift"), library: "sift"); loaded = true }
         let S = opt.levels, oMin = opt.firstOctave, sigmak = pow(2.0, 1.0 / Double(S)), sigma0 = 1.6 * sigmak
         let dsigma0 = sigma0 * (1 - 1 / (sigmak * sigmak)).squareRoot()
         let baseW = octaveSize(w, oMin), baseH = octaveSize(h, oMin)

@@ -92,8 +92,8 @@ final class Trainer {
         }
         K = idx.K.map { Float($0 * Double(Trainer.W) / Double(idx.tex[0])) }
         seedPath = files.initPLY; model = try Gaussians(ply: seedPath)   // seed splat from the init step
-        try gpu.load(Trainer.kernelSource()); try gpu.load(Paths.kernel("densify")); try Render.kernels()
-        try gpu.load(Trainer.compactProjectSource())                          // backward projection with compact gradients: pbwd_c
+        try gpu.load(Trainer.kernelSource(), library: "train"); try gpu.load(Paths.kernel("densify"), library: "densify"); try Render.kernels()
+        try gpu.load(Trainer.compactProjectSource(), library: "project")                          // backward projection with compact gradients: pbwd_c
         let g = (0..<11).map { exp(-pow(Double($0) - 5, 2) / (2 * 1.5 * 1.5)) }, gs = g.reduce(0, +)
         gwin = gpu.buf(g.map { Float($0 / gs) })
         gacc = gpu.zeros(4); gcnt = gpu.zeros(4)                                // the real ones (sized to capacity) in run()

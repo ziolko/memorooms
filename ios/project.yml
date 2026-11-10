@@ -5,6 +5,9 @@ options:
   bundleIdPrefix: com.ziolko
   deploymentTarget:
     iOS: "17.0"
+packages:
+  MemoroomsShared:
+    path: ../shared                               # peer protocol and recording files, shared with the Mac app
 settings:
   base:
     MARKETING_VERSION: "1.0"
@@ -15,6 +18,8 @@ targets:
     type: application
     platform: iOS
     sources: [LiveSplatCapture]
+    dependencies:
+      - package: MemoroomsShared
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.memorooms.ios
@@ -32,5 +37,5 @@ targets:
     info:
       path: LiveSplatCapture/Info.plist
       properties:
-        NSBonjourServices: [_memorooms._tcp]      # finding Memorooms on the Mac (Peer.swift)
+        NSBonjourServices: [_memorooms._tcp]      # finding Memorooms on the Mac (Peer.swift); = PeerProtocol.service in shared/
         ITSAppUsesNonExemptEncryption: false      # system encryption only: no export compliance question on every TestFlight build

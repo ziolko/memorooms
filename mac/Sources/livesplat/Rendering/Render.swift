@@ -118,8 +118,8 @@ enum Render {
 
     static func kernels() throws {
         if loaded { return }
-        try GPU.shared.load(Paths.kernel("gather"))
-        for f in ["project", "raster", "util"] { try GPU.shared.load(Paths.kernel(f)) }
+        try GPU.shared.load(Paths.kernel("gather"), library: "gather")
+        for f in ["project", "raster", "util"] { try GPU.shared.load(Paths.kernel(f), library: f) }
         try TileSort.load()
         loaded = true
     }

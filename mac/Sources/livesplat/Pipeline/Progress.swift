@@ -31,7 +31,11 @@ enum Progress {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
         return try? JSONDecoder().decode(Step.self, from: data)
     }
-    private static func write(_ step: Step, _ path: String) { try? JSONEncoder().encode(step).write(to: URL(fileURLWithPath: path), options: .atomic) }
+    private static func write(_ step: Step, _ path: String) {
+        do { try JSONEncoder().encode(step).write(to: URL(fileURLWithPath: path), options: .atomic) } catch {
+            logError("could not write the step file \(path) (the window won't see this step's progress or error): \(error)")
+        }
+    }
 }
 
 /// Run state in <place>/status.json: written only by Pipeline.run, read by the window (Job, RunReport). Times of finished steps carry over to later
@@ -56,7 +60,12 @@ struct RunStatus: Codable {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: PlaceFiles(placeDir).statusJSON)) else { return nil }
         return try? JSONDecoder().decode(RunStatus.self, from: data)
     }
-    func save(_ placeDir: String) { try? JSONEncoder().encode(self).write(to: URL(fileURLWithPath: PlaceFiles(placeDir).statusJSON), options: .atomic) }
+    func save(_ placeDir: String) {
+        let path = PlaceFiles(placeDir).statusJSON
+        do { try JSONEncoder().encode(self).write(to: URL(fileURLWithPath: path), options: .atomic) } catch {
+            logError("could not write \(path) (the window won't see the run state): \(error)")
+        }
+    }
 }
 
 /// Resources: embedded kernels (EmbedKernels plugin); models outside the program for now: environment variable, then the current directory (project root), then the source tree

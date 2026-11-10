@@ -32,7 +32,7 @@ enum Ransac {
     /// Sampling phase for all pairs: data[i] = the pair's points (F/H: float4 x1 y1 x2 y2 in pixels; E: 2 × float4 rays),
     /// n[i] point pairs, opts[i] (maxError in data units), seeds[i]; rounds up to the dynamic number of trials of each pair.
     static func sample(_ kind: Kind, data: [SIMD4<Float>], n: [Int], opts: [Geom.RansacOpts], seeds: [UInt64], norm: [(SIMD4<Float>, SIMD4<Float>)]? = nil) -> [Raw] {
-        if !loaded { try! gpu.load(Paths.kernel("ransac")); loaded = true }
+        if !loaded { try! gpu.load(Paths.kernel("ransac"), library: "ransac"); loaded = true }
         let numPairs = n.count, minSamples = kind.minSamples
         var info = [PInfo](), off = 0
         for i in 0..<numPairs {

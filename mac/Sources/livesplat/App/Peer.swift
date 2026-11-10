@@ -1,16 +1,17 @@
 // Receiving recordings from the iPhone (ios/LiveSplatCapture) directly between devices: Network.framework with includePeerToPeer (AWDL, the same
-// link as AirDrop; also over a shared Wi-Fi network) and Bonjour “_memorooms._tcp” (this Mac advertises itself under its own name). Protocol v1 over TCP:
-// message = 4 BE bytes of header length, JSON header {v, session, name, size}, size bytes of content; reply = 4 BE bytes + JSON
+// link as AirDrop; also over a shared Wi-Fi network) and Bonjour “_memorooms._tcp” (this Mac advertises itself under its own name). Protocol v1 over TCP
+// (PeerProtocol in shared/: message = 4 BE bytes of header length, JSON header {v, session, name, size}, size bytes of content; reply = 4 BE bytes + JSON
 // {ok, photos, state, stage, lines} - a common status shape for all receivers, so the iPhone app doesn't distinguish
-// the target. Special names: "status" (state query, size 0) and "done" (end of session). Files land in Places/<session>/capture/; after “done”
+// the target). Special names: "status" (state query, size 0) and "done" (end of session). Files land in Places/<session>/capture/; after “done”
 // place.json is created with the video (video.mov, back.mov or the first .mov/.mp4). No automatic processing start: the user
 // starts the place in the window (rule: nothing starts on its own). In the window, listening is toggled by the “+” tile; always off after launch.
 import AppKit
 import Foundation
+import MemoroomsShared
 import Network
 
 @MainActor final class PeerReceiver: ObservableObject {
-    static let service = "_memorooms._tcp"
+    static let service = PeerProtocol.service
     /// Ongoing receive: session (future place), file and its progress (nil: small file, no percentage).
     struct Incoming: Equatable { var session: String; var file: String; var fraction: Double? }
     @Published var on = false                                                 // listening only on request: the local network permission prompt only appears then
@@ -111,8 +112,6 @@ import Network
 
 /// One connection with the iPhone: successive messages (file by file) on the receive queue.
 final class PeerSession: @unchecked Sendable {
-    struct Header: Decodable { let v: Int; let session: String; let name: String; let size: Int }
-    struct Reply: Encodable { let ok: Bool; let photos: Int; let state: String; let stage: String; let lines: [String] }
     static let chunk = 1 << 20
     private let connection: NWConnection, base: URL, queue: DispatchQueue, mac: String
     private var dir: URL? = nil, session = "", files = 0                     // dir: <place>/capture of this session
@@ -143,11 +142,10 @@ final class PeerSession: @unchecked Sendable {
                 if !eof { drop("missing header: \(error.map { "\($0)" } ?? "end of data")") } else { connection.cancel() }
                 return
             }
-            let b = lengthBytes.startIndex
-            let headerLength = Int(lengthBytes[b]) << 24 | Int(lengthBytes[b + 1]) << 16 | Int(lengthBytes[b + 2]) << 8 | Int(lengthBytes[b + 3])
-            guard headerLength > 0, headerLength < 1 << 16 else { drop("bad header length \(headerLength)"); return }
+            let headerLength = PeerProtocol.length(lengthBytes)
+            guard headerLength > 0, headerLength < PeerProtocol.maxHeaderLength else { drop("bad header length \(headerLength)"); return }
             connection.receive(minimumIncompleteLength: headerLength, maximumLength: headerLength) { [self] headerData, _, _, error in
-                guard let headerData, let header = try? JSONDecoder().decode(Header.self, from: headerData), header.v == 1 else {
+                guard let headerData, let header = PeerProtocol.decodeHeader(headerData) else {
                     let headerText = headerData.flatMap { String(data: $0, encoding: .utf8) } ?? "none"
                     drop("bad header: \(headerText) \(error.map { "\($0)" } ?? "")")
                     return
@@ -157,27 +155,34 @@ final class PeerSession: @unchecked Sendable {
         }
     }
 
-    private func handle(_ header: Header) {
+    private func handle(_ header: PeerProtocol.Header) {
         if dir == nil {                                                       // first message: the session's capture folder
             let id = URL(fileURLWithPath: header.session).lastPathComponent
             guard !id.isEmpty, !id.hasPrefix(".") else { drop("bad session name “\(header.session)”"); return }
             session = id
             let captureDir = URL(fileURLWithPath: PlaceFiles(base.appendingPathComponent(id).path).capture, isDirectory: true)
-            try? FileManager.default.createDirectory(at: captureDir, withIntermediateDirectories: true); dir = captureDir
+            do { try FileManager.default.createDirectory(at: captureDir, withIntermediateDirectories: true) } catch {
+                drop("can't create \(captureDir.path): \(error)"); return
+            }
+            dir = captureDir
         }
         guard let dir else { return }
         let doneMarker = dir.appendingPathComponent(".received")              // “done” marker on disk: status after reconnecting is also “done”
         switch header.name {
-        case "status":
+        case PeerProtocol.statusName:
             if let marker = try? String(contentsOf: doneMarker, encoding: .utf8) {
                 replyDone(video: marker == "video")
             } else {
                 reply(state: "receiving", stage: "Receiving on \(mac)…")
             }
             readMessage()
-        case "done":
-            let video = makePlace(), place = dir.deletingLastPathComponent()
-            try? (video ? "video" : "novideo").write(to: doneMarker, atomically: true, encoding: .utf8)
+        case PeerProtocol.doneName:
+            let video: Bool
+            do { video = try makePlace() } catch { drop("can't write place.json: \(error)"); return }   // the phone keeps the recording and can retry
+            let place = dir.deletingLastPathComponent()
+            do { try (video ? "video" : "novideo").write(to: doneMarker, atomically: true, encoding: .utf8) } catch {
+                print("peer: can't write \(doneMarker.path) (a reconnecting phone won't see “done”): \(error)")
+            }
             replyDone(video: video); finished(place, video); readMessage()
         default:
             let name = URL(fileURLWithPath: header.name).lastPathComponent
@@ -211,8 +216,8 @@ final class PeerSession: @unchecked Sendable {
         }
     }
 
-    /// place.json with the session's video (if any); the place appears in the window, started manually.
-    private func makePlace() -> Bool {
+    /// place.json with the session's video (if any); the place appears in the window, started manually. Throws if place.json can't be written.
+    private func makePlace() throws -> Bool {
         guard let dir else { return false }
         let place = dir.deletingLastPathComponent(), names = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
         let videoName = ["video.mov", "back.mov"].first { names.contains($0) }
@@ -220,7 +225,7 @@ final class PeerSession: @unchecked Sendable {
         guard let videoName else { return false }
         let placeJSON = URL(fileURLWithPath: PlaceFiles(place.path).placeJSON, isDirectory: false)
         if !FileManager.default.fileExists(atPath: placeJSON.path) {
-            try? JSONEncoder().encode(PlaceInfo(title: session, video: dir.appendingPathComponent(videoName).path, created: Date())).write(to: placeJSON)
+            try JSONEncoder().encode(PlaceInfo(title: session, video: dir.appendingPathComponent(videoName).path, created: Date())).write(to: placeJSON)
         }
         return true
     }
@@ -234,10 +239,7 @@ final class PeerSession: @unchecked Sendable {
 
     /// Sends a reply: 4-byte big-endian length + JSON.
     private func reply(state: String, stage: String, lines: [String] = []) {
-        guard let json = try? JSONEncoder().encode(Reply(ok: true, photos: files, state: state, stage: stage, lines: lines)) else { return }
-        let length = json.count
-        var out = Data([UInt8(length >> 24 & 255), UInt8(length >> 16 & 255), UInt8(length >> 8 & 255), UInt8(length & 255)])
-        out.append(json)
+        guard let out = PeerProtocol.reply(.init(ok: true, photos: files, state: state, stage: stage, lines: lines)) else { return }
         connection.send(content: out, completion: .contentProcessed { _ in })
     }
 }

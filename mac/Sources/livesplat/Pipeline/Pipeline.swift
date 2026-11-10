@@ -54,7 +54,9 @@ enum Pipeline {
         status.pid = getpid(); status.state = .running; status.step = nil; status.progress = 0
         status.code = nil; status.signal = nil; status.message = nil
         status.save(placeDir)
-        try? FileManager.default.createDirectory(atPath: files.stepsDir, withIntermediateDirectories: true)   // file of each step (Progress.swift)
+        do { try FileManager.default.createDirectory(atPath: files.stepsDir, withIntermediateDirectories: true) } catch {   // file of each step (Progress.swift)
+            logError("could not create \(files.stepsDir) (step progress and errors won't reach the window): \(error)")
+        }
         // stopping (Pause, quitting the app: SIGTERM): the current step is stopped too, log entry, exit; finished steps are kept
         // (markers), so a rerun starts the interrupted step over
         var current: (process: Process, step: Step)? = nil, stopping = false   // the running step process

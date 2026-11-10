@@ -124,3 +124,8 @@ struct Fail: Error, CustomStringConvertible {
     let description: String
     init(_ m: String) { description = m }
 }
+
+/// A failure that loses data but does not stop the caller: one line to stderr (the window's log; in a pipeline step: output.log).
+func logError(_ message: String) {
+    FileHandle.standardError.write(Data("ERROR: \(message)\n".utf8))
+}

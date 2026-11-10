@@ -10,6 +10,7 @@
 // Writes <place>/session/{index.json, tex/, frames/, masks/, points.json, world.json (COLMAP -> session world, for step 6)}.
 // Plane RANSAC with the SplitMix64 generator (deterministic sample sequence, points in identifier order).
 import Foundation
+import MemoroomsShared
 
 enum Session {
     static let PLANE_DEG = 20.0, TW = 640, TH = 480
@@ -51,14 +52,14 @@ enum Session {
     static let IMU_MAX_SPREAD = 3.0
     static func imuUp(placeDir: String, times: [Double], Rs: [M3]) -> (V3, Double)? {
         guard let cap = Scale.capture(placeDir), let t0 = cap.frames.first?.t,
-              let d = FileManager.default.contents(atPath: "\(cap.dir)/motion.json"),
-              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let samples = j["samples"] as? [[Double]], samples.count > 100 else { return nil }
-        let ts = samples.map { $0[0] }
+              let d = FileManager.default.contents(atPath: "\(cap.dir)/\(MotionFile.fileName)"),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let samples = j[MotionFile.samplesKey] as? [[Double]], samples.count > 100 else { return nil }
+        let ts = samples.map { $0[MotionFile.time] }, gc = MotionFile.gravity
         func gravityAt(_ t: Double) -> V3 {
             var lo = 0, hi = ts.count - 1
             while lo < hi { let mid = (lo + hi) / 2; if ts[mid] < t { lo = mid + 1 } else { hi = mid } }
             if lo > 0 && abs(ts[lo - 1] - t) < abs(ts[lo] - t) { lo -= 1 }
-            return (samples[lo][4], samples[lo][5], samples[lo][6])
+            return (samples[lo][gc], samples[lo][gc + 1], samples[lo][gc + 2])
         }
         let gravity = times.map { gravityAt(t0 + $0) }
         var best: (V3, Double)? = nil

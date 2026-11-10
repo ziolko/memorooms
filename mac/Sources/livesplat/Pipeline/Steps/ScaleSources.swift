@@ -1,31 +1,16 @@
 // Step 4, scale sources from an iPhone app recording. Files next to the video (the “source” directory from video.json, usually <place>/capture):
-//   recording.json (frames t in host clock, intrinsics, lidarToCamera), depth.bin (LiDAR, format in ios/.../RoomRecorder.swift),
-//   motion.json (IMU 100 Hz).
+//   recording.json (frames t in host clock, intrinsics, lidarToCamera), depth.bin (LiDAR), motion.json (IMU 100 Hz); formats in
+//   shared/ (MemoroomsShared: RecordingInfo, DepthFile, MotionFile), the same code the iPhone app writes them with.
 // Video frame time = t of the first recording frame + frame time from our video.json (Frames: from the first timestamp in the file).
 // Order: LiDAR (depth in meters vs. COLMAP point depth), IMU (accelerations
 // from the accelerometer vs. the second difference of COLMAP positions), then the existing filming-distance assumption. Each source returns
 // a scale [m / COLMAP unit] and a description; nil when data is missing or unreliable.
 import Foundation
+import MemoroomsShared
 
 extension Scale {
     struct CapFrame { let t: Double; let K: [Double]? }
     struct Capture { let dir: String; var frames: [CapFrame]; var lidarToCam: [Double]?; var rotation: Int?; var width: Int?; var height: Int? }
-    /// recording.json from the iPhone app (RecordingInfo in ios/LiveSplatCapture/RoomRecorder.swift). All fields optional (older recordings
-    /// may lack some); numbers the app writes as Float are read as Double, like any JSON number.
-    struct Recording: Codable {
-        struct Frame: Codable { var i: Int?; var t: Double?; var fx: Double?, fy: Double?, cx: Double?, cy: Double?; var exposure: Double? }
-        var camera: String?
-        var width: Int?, height: Int?                                           // frames in sensor orientation
-        var rotation: Int?                                                      // display rotation (°)
-        var gravity: [Double]?
-        var exposure: Double?, iso: Double?, whiteBalance: [Double]?
-        var lidar: String?
-        var lidarToCamera: [Double]?                                            // 4×3 matrix (column-major) LiDAR -> recording camera
-        var lidarToCameraFrom: String?
-        var intrinsics: String?
-        var depthFrames: Int?
-        var frames: [Frame]?                                                    // t: frame time in the host clock (same as in depth.bin)
-    }
     typealias V3 = Mat3.V3
     typealias M3 = Mat3.M3
 
@@ -36,9 +21,9 @@ extension Scale {
         var isDir: ObjCBool = false                                             // photo directory: no iPhone recording
         if FileManager.default.fileExists(atPath: src, isDirectory: &isDir), isDir.boolValue { return nil }
         let dir = (src as NSString).deletingLastPathComponent
-        for name in ["recording.json"] {
+        for name in [RecordingInfo.fileName] {
             guard let d = FileManager.default.contents(atPath: "\(dir)/\(name)"), d.count > 0,
-                  let rec = try? JSONDecoder().decode(Recording.self, from: d), let fr = rec.frames, !fr.isEmpty else { continue }
+                  let rec = try? JSONDecoder().decode(RecordingInfo.self, from: d), let fr = rec.frames, !fr.isEmpty else { continue }
             let frames = fr.compactMap { f -> CapFrame? in
                 guard let t = f.t else { return nil }
                 var K: [Double]? = nil                                          // only when all four intrinsics are present
@@ -75,19 +60,17 @@ extension Scale {
 
     struct DepthFrame { let t: Double; let w: Int; let h: Int; let K: [Float]; let off: Int }
 
-    /// Frames of depth.bin: "LIDR" + 4 bytes, then per frame a 60-byte header (t: Double, w, h: Int32, 11 Floats: intrinsics 3×3
+    /// Frames of depth.bin (DepthFile): file header, then per frame a 60-byte header (t: Double, w, h: Int32, 11 Floats: intrinsics 3×3
     /// column-major + reference width and height) followed by w × h Float16 depths.
     static func depthIndex(_ data: Data) -> [DepthFrame] {
-        guard data.count > 8, String(decoding: data[0..<4], as: UTF8.self) == "LIDR" else { return [] }
-        let header = 60
-        var o = 8, out = [DepthFrame]()
+        guard DepthFile.hasMagic(data) else { return [] }
+        let header = DepthFile.frameHeaderSize
+        var o = DepthFile.fileHeaderSize, out = [DepthFrame]()
         data.withUnsafeBytes { b in
             while o + header <= data.count {
-                let t = b.loadUnaligned(fromByteOffset: o, as: Double.self)
-                let w = Int(b.loadUnaligned(fromByteOffset: o + 8, as: Int32.self)), h = Int(b.loadUnaligned(fromByteOffset: o + 12, as: Int32.self))
-                let K = (0..<11).map { b.loadUnaligned(fromByteOffset: o + 16 + 4 * $0, as: Float.self) }
-                guard w > 0, h > 0, o + header + w * h * 2 <= data.count else { break }
-                out.append(DepthFrame(t: t, w: w, h: h, K: K, off: o + header)); o += header + w * h * 2
+                let f = DepthFile.readFrameHeader(b, at: o), w = f.width, h = f.height
+                guard w > 0, h > 0, o + DepthFile.frameSize(width: w, height: h) <= data.count else { break }
+                out.append(DepthFrame(t: f.t, w: w, h: h, K: f.intrinsics, off: o + header)); o += DepthFile.frameSize(width: w, height: h)
             }
         }
         return out
@@ -96,7 +79,7 @@ extension Scale {
     /// Scale from LiDAR: image COLMAP point (pixel, depth) -> recording camera ray (frame intrinsics) -> LiDAR frame (rotation
     /// from lidarToCamera; 1-2 cm translation ignored) -> depth map pixel; median over images of the medians of d_LiDAR / z_COLMAP.
     static func fromLiDAR(_ files: PlaceFiles, _ ims: [(t: Double, C: V3, R: M3, name: String)], _ cap: Capture) -> (Double, String)? {
-        guard let data = FileManager.default.contents(atPath: "\(cap.dir)/depth.bin") else { return nil }
+        guard let data = FileManager.default.contents(atPath: "\(cap.dir)/\(DepthFile.fileName)") else { return nil }
         let depthFrames = depthIndex(data)
         guard depthFrames.count >= 10 else { return nil }
         if let r = cap.rotation, r != 0 && r != 90 { return nil }                       // Frames frames rotated relative to the sensor (rare)
@@ -153,9 +136,10 @@ extension Scale {
     /// using a_phone directly yields a negative scale, which is rejected). Unknowns: s and the constant accelerometer bias b (phone frame): least squares,
     /// 2 passes with outlier rejection. Result only with R² >= 0.5 and >= 30 triples.
     static func fromIMU(_ ims: [(t: Double, C: V3, R: M3, name: String)], _ cap: Capture) -> (Double, String)? {
-        guard let d = FileManager.default.contents(atPath: "\(cap.dir)/motion.json"),
-              let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let samples = json["samples"] as? [[Double]], samples.count > 500 else { return nil }
-        let ts = samples.map { $0[0] }, G = 9.80665
+        guard let d = FileManager.default.contents(atPath: "\(cap.dir)/\(MotionFile.fileName)"),
+              let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let samples = json[MotionFile.samplesKey] as? [[Double]], samples.count > 500 else { return nil }
+        let ts = samples.map { $0[MotionFile.time] }, G = 9.80665
+        let rate = MotionFile.rotationRate, accel = MotionFile.acceleration
         func range(_ a: Double, _ b: Double) -> Range<Int> {
             func lowerBound(_ x: Double) -> Int { var lo = 0, hi = ts.count; while lo < hi { let m = (lo + hi) / 2; if ts[m] < x { lo = m + 1 } else { hi = m } }; return lo }
             return lowerBound(a)..<lowerBound(b)
@@ -174,7 +158,7 @@ extension Scale {
                 let omegaCam = Mat3.smul(axis, -sign * ang / dt)
                 let sampleRange = range(a.t, b.t); guard sampleRange.count >= 3 else { continue }
                 var omegaPhone: V3 = (0, 0, 0)                                  // mean gyroscope reading over the interval
-                for k in sampleRange { omegaPhone = Mat3.add(omegaPhone, (samples[k][7], samples[k][8], samples[k][9])) }
+                for k in sampleRange { omegaPhone = Mat3.add(omegaPhone, (samples[k][rate], samples[k][rate + 1], samples[k][rate + 2])) }
                 omegaPhone = Mat3.smul(omegaPhone, 1 / Double(sampleRange.count))
                 pairs.append((omegaCam, omegaPhone))
                 for r in 0..<3 { for q in 0..<3 { H[3 * r + q] += Mat3.comp(omegaCam, r) * Mat3.comp(omegaPhone, q) } }
@@ -207,7 +191,7 @@ extension Scale {
                     while nearestImage + 1 <= k && abs(ims[nearestImage + 1].t - t) < abs(ims[nearestImage].t - t) { nearestImage += 1 }
                     let w = t < tj ? (t - ims[i].t) / d1 : (ims[k].t - t) / d2
                     let worldFromPhone = Mat3.mulAcc(Mat3.tr(ims[nearestImage].R), camFromPhone)                      // phone -> COLMAP world
-                    y = Mat3.add(y, Mat3.smul(Mat3.mulv(worldFromPhone, (samples[q][1], samples[q][2], samples[q][3])), -G * w * dt))
+                    y = Mat3.add(y, Mat3.smul(Mat3.mulv(worldFromPhone, (samples[q][accel], samples[q][accel + 1], samples[q][accel + 2])), -G * w * dt))
                     for r in 0..<9 { M[r] += worldFromPhone[r] * G * w * dt }
                 }
                 nTrip += 1

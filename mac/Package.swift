@@ -5,10 +5,11 @@ import PackageDescription
 let package = Package(
     name: "livesplat",
     platforms: [.macOS(.v26)],
+    dependencies: [.package(path: "../shared")],                        // MemoroomsShared: peer protocol, recording files (also used by ios/)
     targets: [
         .executableTarget(name: "embed-kernels", path: "Sources/embed-kernels"),
         .plugin(name: "EmbedKernels", capability: .buildTool(), dependencies: ["embed-kernels"]),
-        .executableTarget(name: "livesplat", path: "Sources/livesplat",
+        .executableTarget(name: "livesplat", dependencies: [.product(name: "MemoroomsShared", package: "shared")], path: "Sources/livesplat",
                           swiftSettings: [.unsafeFlags(["-Ounchecked"])],
                           plugins: ["EmbedKernels"]),
     ],

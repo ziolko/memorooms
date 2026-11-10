@@ -27,20 +27,17 @@ func usage() -> Never {
 }
 /// SIFT options used by the COLMAP step (Colmap.PEAK, Colmap.NFEAT).
 func colmapSiftOptions() -> Sift.Opts { Sift.Opts(peak: Double(Colmap.PEAK)!, maxFeatures: Int(Colmap.NFEAT)!) }
-if args.count == 1 || args[1] == "gui" || args[1].hasPrefix("-psn") { MainActor.assumeIsolated { runGUI() } }   // window (also when launched from Finder)
+if args.count == 1 || args[1] == "gui" || args[1].hasPrefix("-psn") { runGUI() }   // window (also when launched from Finder)
 guard args.count >= 2 else { usage() }
 do {
     let t0 = Date()
     switch args[1] {
     case "receive":                                                            // diagnostics: receive from an iPhone without a window (Peer.swift); Ctrl-C quits
-        let receiver = MainActor.assumeIsolated { () -> PeerReceiver in         // the receiver must stay alive (handlers hold it weakly)
-            let receiver = PeerReceiver()
-            receiver.onSession = { sessionDir, hasVideo in
-                print("received session: \(sessionDir.path), video: \(hasVideo ? "present" : "missing")")
-            }
-            receiver.start()
-            return receiver
+        let receiver = PeerReceiver()                                          // the receiver must stay alive (handlers hold it weakly)
+        receiver.onSession = { sessionDir, hasVideo in
+            print("received session: \(sessionDir.path), video: \(hasVideo ? "present" : "missing")")
         }
+        receiver.start()
         withExtendedLifetime(receiver) { RunLoop.main.run() }
     case "run" where args.count == 4: try Pipeline.run(src: args[2], placeDir: args[3])
     case "library-recorded" where args.count == 2:                             // one-off: recording date in library file headers
@@ -143,11 +140,9 @@ do {
         print(String(format: "decoding %.1f ms (%.1f ms average of 5), downscaling %.1f ms (%d×%d)",
                      firstDecode * 1000, averageDecode * 1000, resize * 1000, resized.w, resized.h))
     case "debug-report" where args.count == 3:                                  // place report like “Copy report” in the window (check)
-        MainActor.assumeIsolated {
-            let dir = URL(fileURLWithPath: args[2])
-            let report = RunReport(place: Place(dir: dir, title: dir.lastPathComponent, created: Date()), job: Job())
-            print(report.text.split(separator: "\n").prefix(22).joined(separator: "\n"))   // first 22 lines
-        }
+        let dir = URL(fileURLWithPath: args[2])
+        let report = RunReport(place: Place(dir: dir, title: dir.lastPathComponent, created: Date()), job: Job())
+        print(report.text.split(separator: "\n").prefix(22).joined(separator: "\n"))   // first 22 lines
     case "colmap-finish" where args.count == 3:                                // model in <D>/colmap/sparse/* -> model, points_colmap.json, lens in video.json (end of the colmap step)
         let placeDir = args[2]
         let video = try Frames.Video.load(PlaceFiles(placeDir).videoJSON)
@@ -156,7 +151,7 @@ do {
     case "mapper" where args.count >= 4: try Mapper.run(db: args[2], out: args[3], f0: args.count > 4 ? Double(args[4]) : nil)   // database with features and matches -> model
     case "sift-db" where args.count >= 4:                                       // sift-db <db> <images> [masks]: SIFT features on the GPU -> database
         let masks = args.count > 4 ? args[4] : nil
-        try Sift.runDB(db: args[2], images: args[3], masks: masks, colmapSiftOptions()) { print($0) }
+        try Sift.runDB(db: args[2], images: args[3], masks: masks, colmapSiftOptions(), log: { print($0) })
     case "test-sift" where args.count >= 4:                                     // test-sift <db> <images> [image count [masks]]
         let masks = args.count > 5 ? args[5] : nil, imageCount = args.count > 4 ? Int(args[4])! : 3
         try Sift.compare(db: args[2], images: args[3], masks: masks, n: imageCount, colmapSiftOptions())

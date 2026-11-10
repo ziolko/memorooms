@@ -205,7 +205,7 @@ enum Depth {
         let mean: [Float] = [0.485, 0.456, 0.406], std: [Float] = [0.229, 0.224, 0.225]
         let sx = Float(PW) / Float(W), sy = Float(PH) / Float(H)
         let K = index.K.map { Float($0) }
-        var stats = [(Int, Double?)](); var jobs = groups(N); var done = 0
+        var stats = [(Int, Double?)](), firstWriteError: Error? = nil; var jobs = groups(N); var done = 0
         if let n = env["LSP_DEPTH_JOBS"].flatMap(Int.init) { jobs = Array(jobs.prefix(n)) }
         let writeQueue = DispatchQueue(label: "write", attributes: .concurrent), writeGroup = DispatchGroup(), lock = NSLock()
         /// camera center of a world -> camera pose [R|t] (row-major 4×4)
@@ -271,8 +271,9 @@ enum Depth {
                             depthMM[i] = UInt16(max(0, min(65535, zo * 1000))); sourceByte[i] = zo > 0 ? (fit != nil ? 2 : 1) : 0
                         }
                     }
-                    try? outData.write(to: URL(fileURLWithPath: "\(outDir)/\(name.dropLast(4)).bin"))
-                    lock.lock(); stats.append((pts.count, fit)); lock.unlock()
+                    var writeError: Error? = nil
+                    do { try outData.write(to: URL(fileURLWithPath: "\(outDir)/\(name.dropLast(4)).bin")) } catch { writeError = error }
+                    lock.lock(); stats.append((pts.count, fit)); if firstWriteError == nil { firstWriteError = writeError }; lock.unlock()
                 }
                 done += 1
             }
@@ -280,6 +281,7 @@ enum Depth {
             if j % 50 == 0 { print(String(format: "%d/%d: groups %d/%d; %.0f s", done, N, j + 1, jobs.count, Date().timeIntervalSince(t0))) }
         }
         writeGroup.wait()
+        if let firstWriteError { throw Fail("could not write a depth map to \(outDir): \(firstWriteError)") }
         print(String(format: "time: input (waiting) %.1f s, network %.1f s, groups %d", tPrep, tPred, jobs.count))
         let fits = stats.compactMap { $0.1 }
         print(String(format: "DONE: %d frames -> %@; median points per frame %.0f, median agreement with points %.1f%%, frames without points %.0f%%; %.0f s",

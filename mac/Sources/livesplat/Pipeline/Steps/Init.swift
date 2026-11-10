@@ -71,7 +71,7 @@ enum Init {
             DMED = median(zs); PX = DMED / F.fx
         }
         for d in [files.depthPrior, files.depthPriorConf] { try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true) }
-        var Z = [Int: [Float]](), agree = [Double](); let lock = NSLock(); let ks = Z0.keys.sorted()
+        var Z = [Int: [Float]](), agree = [Double](), firstWriteError: Error? = nil; let lock = NSLock(); let ks = Z0.keys.sorted()
         DispatchQueue.concurrentPerform(iterations: ks.count) { ii in
             let k = ks[ii], z = Z0[k]!, m = F.M[k]
             var vote = [Int](repeating: 0, count: W * H), seen = [Int](repeating: 0, count: W * H)   // per pixel: confirming / seeing neighbor frames
@@ -100,10 +100,14 @@ enum Init {
                         conf16[p] = UInt16(Float(Double(vote[p]) / Double(max(seen[p], 1))) * 65535) }
                 }
             }
-            try? out.write(to: URL(fileURLWithPath: files.depthPriorFile(F.names[k])))
-            try? writeAlpha16(files.depthPriorConfFile(F.names[k]), conf16, W, H)
-            lock.lock(); Z[k] = zp; agree.append(Double(numConfirmed) / Double(max(numValid, 1))); lock.unlock()
+            var writeError: Error? = nil                                        // training reads these files: a missing one loses the frame's prior
+            do {
+                try out.write(to: URL(fileURLWithPath: files.depthPriorFile(F.names[k])))
+                try writeAlpha16(files.depthPriorConfFile(F.names[k]), conf16, W, H)
+            } catch { writeError = error }
+            lock.lock(); Z[k] = zp; agree.append(Double(numConfirmed) / Double(max(numValid, 1))); if firstWriteError == nil { firstWriteError = writeError }; lock.unlock()
         }
+        if let firstWriteError { throw Fail("could not write a depth prior to \(files.depthPrior): \(firstWriteError)") }
         print(String(format: "prior: %d frames, pixels confirmed in >= 2 neighboring frames: median %.0f%%", Z.count, median(agree) * 100))
         return (Z0, SRC0, Z)
     }
@@ -199,7 +203,7 @@ enum Init {
             print(String(format: "single surface %d: shift along normal median %.1f mm, p90 %.1f mm; cubes %d -> %d", it + 1, median(am) * 1000, am[Int(0.9 * Double(am.count - 1))] * 1000, n0, WV.count))
         }
         // no carving before reseeding: carving after reseeding (7.) also checks surface points
-        let gpu = GPU.shared; try gpu.load(kernelSource())
+        let gpu = GPU.shared; try gpu.load(kernelSource(), library: "init")
         let n = WV.count, P2 = Pv
         let Kb = gpu.buf([Float(F.fx), Float(F.fy), Float(F.cx), Float(F.cy)])
         func Mi(_ k: Int) -> MTLBuffer { gpu.buf(Array(F.inv(k).prefix(12)).map { Float($0) }) }
@@ -268,7 +272,7 @@ enum Init {
         }
     }
     static func carveAll(_ F: Frames, _ Z0: [Int: [Float]], _ m: Gaussians) throws -> Gaussians {
-        let gpu = GPU.shared; try gpu.load(kernelSource())
+        let gpu = GPU.shared; try gpu.load(kernelSource(), library: "init")
         let n = m.n, viol = gpu.zeros(n * 48), sup = gpu.zeros(n * 48), mxw = gpu.zeros(n * 48), ks = Z0.keys.sorted()
         let Kb = gpu.buf([Float(F.fx), Float(F.fy), Float(F.cx), Float(F.cy)])
         for k in stride(from: 0, to: ks.count, by: CARVE_STEP).map({ ks[$0] }) {

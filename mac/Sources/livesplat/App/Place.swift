@@ -12,7 +12,14 @@ enum Brand {
         let oldDir = base.appendingPathComponent("Lived In"), newDir = base.appendingPathComponent(name)
         func isSymlink(_ url: URL) -> Bool { (try? fileManager.destinationOfSymbolicLink(atPath: url.path)) != nil }
         if !fileManager.fileExists(atPath: newDir.path), !isSymlink(oldDir), fileManager.fileExists(atPath: oldDir.path) {
-            if (try? fileManager.moveItem(at: oldDir, to: newDir)) != nil { try? fileManager.createSymbolicLink(at: oldDir, withDestinationURL: newDir) }
+            do {
+                try fileManager.moveItem(at: oldDir, to: newDir)
+                do { try fileManager.createSymbolicLink(at: oldDir, withDestinationURL: newDir) } catch {
+                    logError("could not link \(oldDir.path) to \(newDir.path) (old full paths in place.json are relocated instead): \(error)")
+                }
+            } catch {
+                logError("could not move \(oldDir.path) to \(newDir.path): the places stored there are not shown: \(error)")
+            }
         }
         return newDir.appendingPathComponent("Places")
     }()

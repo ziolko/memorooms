@@ -1,35 +1,15 @@
 import AVFoundation
 import CoreMotion
 import ImageIO
+import MemoroomsShared
 import UIKit
-
-/// Recording description (recording.json, sent together with the video).
-struct RecordingInfo: Codable {
-    struct Frame: Codable {
-        let i: Int; let t: Double; let fx: Float?, fy: Float?, cx: Float?, cy: Float?
-        var exposure: Double? = nil         // actual frame exposure time [s] (lock check)
-    }
-    let camera: String                      // "ultrawide" (0.5×) or "wide" (1×, when there is no 0.5×)
-    let width: Int, height: Int             // frames in sensor orientation
-    let rotation: Int                       // display rotation (°, as in the file) from gravity at start
-    let gravity: [Double]                   // gravity in the phone's frame at start (CoreMotion)
-    let exposure: Double, iso: Float, whiteBalance: [Float]   // locked settings
-    let lidar: String                       // "recorded" or the reason it is missing
-    let lidarToCamera: [Float]?             // 4×3 matrix (column-major) LiDAR -> recording camera, if iOS provides it
-    var lidarToCameraFrom: String? = nil    // source: "lidar" (direct) or "wide" (the 1× camera that iOS aligns LiDAR depth to)
-    var intrinsics: String? = nil           // frame intrinsics: "delivered" or the reason they are missing (diagnostics)
-    let depthFrames: Int
-    let frames: [Frame]                     // t: frame time in the host clock (same as in depth.bin)
-}
 
 /// The app's only mode: a video of the room with the 0.5× camera (if missing, 1× with a warning) with locked exposure, white balance
 /// and focus, plus LiDAR depth (when the phone has it and allows combining it with 0.5×), then sent to Memorooms on the Mac (Peer.swift):
 /// recording.json, depth.bin, video.mov, done. No ARKit (ARKit only uses the 1× camera); vertical from CoreMotion gravity -> rotation in the file.
 /// Phone without 0.5×: 1× camera (same AVFoundation path). Scale comes from LiDAR or the IMU (resolved in Memorooms).
-/// motion.json: always, 100 Hz IMU in the host clock (same as the frames): t, user acceleration [g], gravity [g], rotation rate [rad/s]
-/// in the phone's frame (CoreMotion: x to the right, y up the screen, z toward the viewer).
-/// depth.bin: "LIDR", version UInt32 = 1, then frames: t Float64, w, h Int32, intrinsics 3×3 Float32 (column-major), intrinsics
-/// reference dimensions 2×Float32, depth w×h Float16 [m] row-major.
+/// motion.json: always, 100 Hz IMU in the host clock (same as the frames). depth.bin: LiDAR depth per depth frame, when recorded.
+/// File formats (RecordingInfo, MotionFile, DepthFile) and the peer protocol live in shared/ (MemoroomsShared), also used by the Mac.
 final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDepthDataOutputDelegate,
                           @unchecked Sendable {
     enum Phase: Equatable { case idle, preparing, recording, waitingForMac, sending, sent, failed }
@@ -85,9 +65,11 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private let sessionQ = DispatchQueue(label: "session")
     private let motion = CMMotionManager()
     private let lock = NSLock()
-    // under the lock (video and depth queues)
+    // under the lock (main thread, video, depth and motion queues). The writer and its input are only used (created, appended to,
+    // finished, cancelled) on the video queue; the lock only hands the references over. A writer is installed only while `recording`.
     private var recording = false
     private var writer: AVAssetWriter?, input: AVAssetWriterInput?
+    private var videoURL: URL?                                    // video.mov of the current recording (set in beginRecording)
     private var frames: [RecordingInfo.Frame] = []
     private var firstFrameTime: Double?
     private var depthFile: FileHandle?, depthCount = 0
@@ -110,10 +92,14 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let formatter = DateFormatter(); formatter.dateFormat = "yyyyMMdd-HHmm"
         sessionId = "ios-" + formatter.string(from: Date())
         let recordingDir = FileManager.default.temporaryDirectory.appendingPathComponent(sessionId + "-" + UUID().uuidString.prefix(6))
-        try? FileManager.default.createDirectory(at: recordingDir, withIntermediateDirectories: true); dir = recordingDir
+        do { try FileManager.default.createDirectory(at: recordingDir, withIntermediateDirectories: true) } catch {
+            print("RoomRecorder: could not create \(recordingDir.path): \(error)")
+            startError = "Could not prepare the recording: \(error.localizedDescription)"; return
+        }
+        dir = recordingDir
         info = nil; clock = "0:00"; progress = 0; message = ""
         locked = nil; offFrames = 0; relocks = 0; lastRelock = 0; lockTries = 0
-        lock.withLock { frames = []; firstFrameTime = nil; depthCount = 0; writer = nil; input = nil; recording = false; motionSamples = []; }
+        lock.withLock { frames = []; firstFrameTime = nil; depthCount = 0; writer = nil; input = nil; videoURL = nil; recording = false; motionSamples = [] }
         do { try configure() } catch { startError = "Could not start the camera: \(error.localizedDescription)"; return }
         phase = .preparing
         hint = "Point at the room, about 2 m away, and hold still…"
@@ -138,7 +124,13 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     func cancel() {
         stopCapture()
-        lock.withLock { recording = false; writer?.cancelWriting(); writer = nil; try? depthFile?.close(); depthFile = nil }
+        let cancelledWriter = lock.withLock { () -> AVAssetWriter? in
+            recording = false; try? depthFile?.close(); depthFile = nil
+            let current = writer; writer = nil; input = nil
+            return current
+        }
+        // on the video queue: after a frame append that may be in progress (the writer must not be cancelled during one)
+        if let cancelledWriter { videoQ.sync { cancelledWriter.cancelWriting() } }
         if let dir { try? FileManager.default.removeItem(at: dir) }
         phase = .idle; hint = ""
     }
@@ -161,14 +153,15 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 return (writer, input, frames, depthCount, rotationDeg, gravity, motionSamples)
             }
         if let dir {
-            writeMotionFile(samples, to: dir.appendingPathComponent("motion.json"))
+            writeMotionFile(samples, to: dir.appendingPathComponent(MotionFile.fileName))
         }
         stopCapture()
         Task {
             if let finishedWriter, let finishedInput {
+                let handoff = FinishingWriter(writer: finishedWriter, input: finishedInput)
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    videoQ.async { [self] in
-                        finishedInput.markAsFinished(); finishedWriter.finishWriting { continuation.resume() }
+                    videoQ.async {
+                        handoff.input.markAsFinished(); handoff.writer.finishWriting { continuation.resume() }
                     }
                 }
             }
@@ -189,11 +182,13 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
     }
 
+    /// The stopped recording's writer, handed to the video queue to be finished there (nothing else uses it after stop()).
+    private struct FinishingWriter: @unchecked Sendable { let writer: AVAssetWriter, input: AVAssetWriterInput }
+
     private func writeMotionFile(_ samples: [[Double]], to url: URL) {
-        let json: [String: Any] = ["columns": ["t", "ax", "ay", "az", "gx", "gy", "gz", "rx", "ry", "rz"],
-                                   "units": "s (host clock), g, g, rad/s; device axes (CoreMotion)", "samples": samples]
-        if let data = try? JSONSerialization.data(withJSONObject: json) {
-            try? data.write(to: url)
+        let json: [String: Any] = [MotionFile.columnsKey: MotionFile.columns, MotionFile.unitsKey: MotionFile.units, MotionFile.samplesKey: samples]
+        do { try JSONSerialization.data(withJSONObject: json).write(to: url) } catch {
+            print("RoomRecorder: could not write \(url.lastPathComponent), the recording is sent without it: \(error)")
         }
     }
 
@@ -230,24 +225,24 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         guard let mac else { return }
         await MainActor.run { self.phase = .sending; self.macName = mac.name; self.progress = 0 }
         let uploader = PeerUploader(endpoint: mac.endpoint, session: sessionId)
-        let video = dir.appendingPathComponent("video.mov"), depth = dir.appendingPathComponent("depth.bin")
-        let hasDepth = FileManager.default.fileExists(atPath: depth.path), motionFile = dir.appendingPathComponent("motion.json")
+        let video = dir.appendingPathComponent("video.mov"), depth = dir.appendingPathComponent(DepthFile.fileName)
+        let hasDepth = FileManager.default.fileExists(atPath: depth.path), motionFile = dir.appendingPathComponent(MotionFile.fileName)
         // overall progress: depth.bin is sent first, then video.mov; each counts in proportion to its size
         let videoSize = Double(Self.fileSize(video) ?? 1)
         let depthSize = hasDepth ? Double(Self.fileSize(depth) ?? 0) : 0
         let totalSize = videoSize + depthSize
         do {
-            try await uploader.post(path: "recording.json", body: try JSONEncoder().encode(info))
-            if let motionData = try? Data(contentsOf: motionFile) { try await uploader.post(path: "motion.json", body: motionData) }
+            try await uploader.post(path: RecordingInfo.fileName, body: try JSONEncoder().encode(info))
+            if let motionData = try? Data(contentsOf: motionFile) { try await uploader.post(path: MotionFile.fileName, body: motionData) }
             if hasDepth {
-                try await uploader.postFile(path: "depth.bin", file: depth) { fraction in
+                try await uploader.postFile(path: DepthFile.fileName, file: depth) { fraction in
                     DispatchQueue.main.async { self.progress = fraction * depthSize / totalSize }
                 }
             }
             try await uploader.postFile(path: "video.mov", file: video) { fraction in
                 DispatchQueue.main.async { self.progress = (depthSize + fraction * videoSize) / totalSize }
             }
-            let status = try await uploader.post(path: "done", body: Data())
+            let status = try await uploader.post(path: PeerProtocol.doneName, body: Data())
             await uploader.close()
             try? FileManager.default.removeItem(at: dir)
             await MainActor.run { self.dir = nil; self.message = status.stage; self.phase = .sent }
@@ -477,13 +472,12 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private func beginRecording(dark: Bool) {
         guard phase == .preparing, let dir else { return }
         let rotation = Self.displayRotation(gravity: lock.withLock { gravity })
-        let depthPath = dir.appendingPathComponent("depth.bin").path
+        let depthPath = dir.appendingPathComponent(DepthFile.fileName).path
         if lidar != nil {
-            let depthHeader = Data("LIDR".utf8) + Data([1, 0, 0, 0])            // magic + version 1 (UInt32 little-endian)
-            FileManager.default.createFile(atPath: depthPath, contents: depthHeader)
+            FileManager.default.createFile(atPath: depthPath, contents: DepthFile.fileHeader)   // magic + version
         }
         lock.withLock {
-            rotationDeg = rotation
+            rotationDeg = rotation; videoURL = dir.appendingPathComponent("video.mov")
             if lidar != nil, let handle = FileHandle(forWritingAtPath: depthPath) { handle.seekToEndOfFile(); depthFile = handle }
             recording = true
         }
@@ -503,9 +497,13 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
     }
 
-    /// The video file starts at the first recorded frame (time = its timestamp in the host clock).
-    private func makeWriter(_ dir: URL, _ startTime: CMTime) -> Bool {
-        guard let newWriter = try? AVAssetWriter(outputURL: dir.appendingPathComponent("video.mov"), fileType: .mov) else { return false }
+    /// The video file starts at the first recorded frame (time = its timestamp in the host clock). Video queue only.
+    /// Returns the new input, or nil if the writer failed or the recording ended meanwhile (then the writer is cancelled).
+    private func makeWriter(_ url: URL, _ startTime: CMTime) -> AVAssetWriterInput? {
+        let newWriter: AVAssetWriter
+        do { newWriter = try AVAssetWriter(outputURL: url, fileType: .mov) } catch {
+            print("RoomRecorder: could not create the video writer: \(error)"); return nil
+        }
         let newInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: Self.bitRate, AVVideoExpectedSourceFrameRateKey: 30,
@@ -516,19 +514,26 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let creationDate = AVMutableMetadataItem()                             // recording date in the file (Mac: memory date on the tile)
         creationDate.identifier = .commonIdentifierCreationDate; creationDate.value = ISO8601DateFormatter().string(from: Date()) as NSString
         newWriter.metadata = [creationDate]
-        guard newWriter.startWriting() else { return false }
+        guard newWriter.startWriting() else {
+            print("RoomRecorder: could not start writing the video: \(String(describing: newWriter.error))"); return nil
+        }
         newWriter.startSession(atSourceTime: startTime)
-        lock.withLock { writer = newWriter; input = newInput }
-        return true
+        let installed = lock.withLock { () -> Bool in
+            guard recording, writer == nil else { return false }             // stopped or cancelled while the writer was being set up
+            writer = newWriter; input = newInput; return true
+        }
+        if !installed { newWriter.cancelWriting(); return nil }
+        return newInput
     }
 
     // MARK: frames
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard lock.withLock({ recording }), let dir else { return }
+        // one lock per frame for the hand-over; the append itself runs unlocked (stop/cancel finish the writer on this queue)
+        let (isRecording, currentInput, url) = lock.withLock { (recording, input, videoURL) }
+        guard isRecording, let url else { return }
         let frameTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        if writer == nil && !makeWriter(dir, frameTime) { return }
-        guard let input, input.isReadyForMoreMediaData, input.append(sampleBuffer) else { return }
+        guard let input = currentInput ?? makeWriter(url, frameTime), input.isReadyForMoreMediaData, input.append(sampleBuffer) else { return }
         // matrix_float3x3, column-major, each column padded to 4 floats: fx = [0], fy = [5], cx = [8], cy = [9]
         var intrinsics: [Float]? = nil
         if let matrixData = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data,
@@ -545,10 +550,10 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     /// Common steps after writing a frame: frame list, timer, hint and vibration on blur.
     /// `frame.i` is ignored: the frame gets the next index in the list.
     private func frameWritten(_ frame: RecordingInfo.Frame) {
-        let t = frame.t
+        guard let t = frame.t else { return }                                 // always set (captureOutput)
         let (frameCount, startTime, peakRotationRate) = lock.withLock { () -> (Int, Double, Double) in
             if firstFrameTime == nil { firstFrameTime = t }
-            frames.append(.init(i: frames.count, t: frame.t, fx: frame.fx, fy: frame.fy, cx: frame.cx, cy: frame.cy, exposure: frame.exposure))
+            var indexed = frame; indexed.i = frames.count; frames.append(indexed)
             return (frames.count, firstFrameTime!, peakRate)
         }
         // UI updates at most twice a second
@@ -556,7 +561,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         lastUIUpdate = t
         lock.withLock { peakRate = 0 }
         let seconds = Int(t - startTime)
-        let focalLength = Double(frame.fx ?? Float(width) * 0.45)                              // estimate when intrinsics are missing
+        let focalLength = frame.fx ?? Double(Float(width) * 0.45)                              // estimate when intrinsics are missing
         let blur = peakRotationRate * settings.exposure * focalLength                          // rotation · exposure time · focal length [px]
         let buzz = blur > Self.maxBlur && t - lastBuzz > 1.0
         if buzz { lastBuzz = t }
@@ -575,7 +580,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
     }
 
-    /// Appends one depth frame to depth.bin (layout in the class description).
+    /// Appends one depth frame to depth.bin (layout: DepthFile in shared/).
     func depthDataOutput(_ output: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData, timestamp: CMTime, connection: AVCaptureConnection) {
         guard lock.withLock({ recording && depthFile != nil }) else { return }
         let depth16 = depthData.depthDataType == kCVPixelFormatType_DepthFloat16
@@ -584,18 +589,20 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         CVPixelBufferLockBaseAddress(depthMap, .readOnly); defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
         let w = CVPixelBufferGetWidth(depthMap), h = CVPixelBufferGetHeight(depthMap), bytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
         guard let base = CVPixelBufferGetBaseAddress(depthMap) else { return }
-        var record = Data(capacity: 8 + 8 + 44 + w * h * 2)
-        var t = timestamp.seconds; record.append(Data(bytes: &t, count: 8))
-        var size = [Int32(w), Int32(h)]; record.append(Data(bytes: &size, count: 8))
-        var intrinsics = [Float](repeating: 0, count: 11)                     // 3×3 matrix + reference width, height
-        if let calibration = depth16.cameraCalibrationData {
-            let m = calibration.intrinsicMatrix, refSize = calibration.intrinsicMatrixReferenceDimensions
-            intrinsics = [m.columns.0.x, m.columns.0.y, m.columns.0.z, m.columns.1.x, m.columns.1.y, m.columns.1.z,
-                          m.columns.2.x, m.columns.2.y, m.columns.2.z, Float(refSize.width), Float(refSize.height)]
+        var record = Data(capacity: DepthFile.frameSize(width: w, height: h))
+        let calibration = depth16.cameraCalibrationData.map {                // 3×3 matrix + reference width, height
+            ($0.intrinsicMatrix, Float($0.intrinsicMatrixReferenceDimensions.width), Float($0.intrinsicMatrixReferenceDimensions.height))
         }
-        record.append(Data(bytes: &intrinsics, count: 44))
+        DepthFile.appendFrameHeader(to: &record, t: timestamp.seconds, width: w, height: h, calibration: calibration)
         // copy row by row: rows in the pixel buffer may be padded (bytesPerRow > w * 2)
         for y in 0..<h { record.append(Data(bytes: base.advanced(by: y * bytesPerRow), count: w * 2)) }
-        lock.withLock { try? depthFile?.write(contentsOf: record); depthCount += 1 }
+        lock.withLock {
+            guard let depthFile else { return }
+            do { try depthFile.write(contentsOf: record); depthCount += 1 } catch {
+                // stop recording depth: depth.bin keeps the frames written so far, matching depthFrames
+                print("RoomRecorder: could not write \(DepthFile.fileName), depth recording stopped: \(error)")
+                try? depthFile.close(); self.depthFile = nil
+            }
+        }
     }
 }

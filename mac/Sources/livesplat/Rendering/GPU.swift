@@ -6,7 +6,8 @@ import Metal
 final class GPU {
     static let shared = GPU()
     let dev: MTLDevice, q: MTLCommandQueue
-    private var pipes = [String: MTLComputePipelineState]()
+    private var pipes = [String: MTLComputePipelineState]()                   // keyed by kernel name only: names must be unique across libraries
+    private var pipeLibrary = [String: String]()                               // kernel name -> library it was loaded from
     var kernelTime = [String: Double]()                                       // GPU kernel time (s), for measurements
 
     private init() {
@@ -14,10 +15,16 @@ final class GPU {
         dev = d; self.q = q
     }
 
-    /// Kernels from source code (function name -> pipeline).
-    func load(_ src: String) throws {
+    /// Kernels from source code (function name -> pipeline). `library` names the Kernels file: reloading it (or a variant of it,
+    /// e.g. with other defines) replaces its kernels, while a name already loaded from another library is an error, not a silent override.
+    func load(_ src: String, library: String) throws {
         let lib = try compile(src)
-        for name in lib.functionNames { pipes[name] = try dev.makeComputePipelineState(function: lib.makeFunction(name: name)!) }
+        for name in lib.functionNames {
+            if let other = pipeLibrary[name], other != library { throw Fail("kernel \(name) is defined in both \(other) and \(library)") }
+        }
+        for name in lib.functionNames {
+            pipes[name] = try dev.makeComputePipelineState(function: lib.makeFunction(name: name)!); pipeLibrary[name] = library
+        }
     }
 
     /// Kernel library from source code (the options of every kernel the program uses).

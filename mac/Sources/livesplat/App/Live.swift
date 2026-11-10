@@ -11,7 +11,7 @@ final class LiveRender {
 
     init(_ m: Gaussians) throws {
         self.m = m
-        try Render.kernels(); try g.load(Trainer.kernelSource()); try g.load(Paths.kernel("live"))
+        try Render.kernels(); try g.load(Trainer.kernelSource(), library: "train"); try g.load(Paths.kernel("live"), library: "live")
     }
 
     private func buf(_ name: String, _ bytes: Int) -> MTLBuffer {

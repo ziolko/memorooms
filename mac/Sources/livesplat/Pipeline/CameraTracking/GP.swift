@@ -15,7 +15,7 @@ enum GP {
 
     /// Global positioning for a model with rotations and tracks (positions and points arbitrary); modifies the model in place.
     static func solve(_ m: inout BA.Model, seed: UInt64 = 0) throws {
-        let gpu = GPU.shared; try gpu.load(Paths.kernel("gp"))
+        let gpu = GPU.shared; try gpu.load(Paths.kernel("gp"), library: "gp")
         let t0 = Date()
         let imgIds = m.images.keys.sorted(), nCam = imgIds.count, camIndex = Dictionary(uniqueKeysWithValues: imgIds.enumerated().map { ($1, $0) })
         let Rs = imgIds.map { Mat3.quatToRot(m.images[$0]!.q) }

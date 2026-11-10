@@ -65,7 +65,7 @@ enum DepthCons {
         let isTrain = (0..<ptFrame.count).map { _ in rng.next() >> 63 == 0 }   // random half of the points for training, the rest for the report
         func pick<T>(_ a: [T], _ m: Bool) -> [T] { zip(a, isTrain).filter { $0.1 == m }.map { $0.0 } }
         // GPU
-        let gpu = GPU.shared; try gpu.load(Paths.kernel("depthcons"))
+        let gpu = GPU.shared; try gpu.load(Paths.kernel("depthcons"), library: "depthcons")
         let Kds = index.K.map { Float($0 / Double(DS)) }
         var params = Params(W: Int32(W), H: Int32(H), GW: Int32(GW), GH: Int32(GH), fx: Kds[0], fy: Kds[1], cx: Kds[2], cy: Kds[3], sc: SC, sp: SP, gate: GATE)
         let bParams = gpu.dev.makeBuffer(bytes: &params, length: MemoryLayout<Params>.stride, options: .storageModeShared)!
@@ -101,7 +101,7 @@ enum DepthCons {
             gpu.batch { c in
                 gpu.run("pairs", nTr, [bTr, bZ, G, bM, bMi, bParams, dummy, dummy, dGp, acc, Int32(1)], cmd: c)
                 gpu.run("points", nTrainPts, [trainPts.0, trainPts.1, trainPts.2, trainPts.3, bZ, G, bParams, dummy, dummy, dGq, acc, Int32(1)], cmd: c)
-                gpu.run("adam", nG, [G, dGp, dGq, acc, m1, m2, bParams, Int32(N), Int32(it + 1), W_SM, W_0, sm], cmd: c)
+                gpu.run("dc_adam", nG, [G, dGp, dGq, acc, m1, m2, bParams, Int32(N), Int32(it + 1), W_SM, W_0, sm], cmd: c)
             }
             if it % 25 == 0 { Progress.report(Double(it) / Double(IT)) }
             if it % 250 == 0 || it == IT - 1 {

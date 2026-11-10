@@ -298,7 +298,7 @@ enum Match {
     /// Matches image pairs on the GPU (batches of up to MAXPART partial results, both directions in one pass); for each pair a list of (feature a, feature b).
     static func run(_ data: [UInt8], _ at: [UInt32: (Int, Int)], _ pairs: [(UInt32, UInt32)], ratio: Float = RATIO, check: Bool = true,
                     progress: ((Int) -> Void)? = nil) throws -> [[(UInt32, UInt32)]] {
-        let gpu = GPU.shared; try gpu.load(Paths.kernel("match"))
+        let gpu = GPU.shared; try gpu.load(Paths.kernel("match"), library: "match")
         let D = gpu.buf(data), pipe = gpu.pipeline("top2"), pipeC = gpu.pipeline("top2c")
         let MAXPART = 96 << 20                                                // partial column results per batch (×12 B)
         var out = [[(UInt32, UInt32)]](repeating: [], count: pairs.count)

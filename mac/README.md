@@ -22,6 +22,10 @@ Metal kernels: one `.metal` file per library in `Kernels/` (`project`, `raster`,
 `LIVESPLAT_KERNELS=<directory>` - from files instead of the embedded ones. Outside the program only the CoreML models in `models/` are needed
 (conversion: `convert/README.md`); no Homebrew or external libraries (COLMAP replaced with our own code, JPEG via ImageIO).
 
+Shared with the iPhone app: `../shared` (Swift package `MemoroomsShared`, a dependency in `Package.swift`) - the peer protocol (`PeerProtocol`,
+used by `App/Peer.swift`) and the recording file formats (`RecordingInfo`, `DepthFile`, `MotionFile`, read by `Pipeline/Steps/ScaleSources.swift`
+and `Session.swift`). Change those formats only there; its tests (`cd ../shared && swift test`) pin the old bytes so old iPhone apps and recordings keep working.
+
 ## Source layout (`Sources/livesplat/`)
 
 | folder | contents |

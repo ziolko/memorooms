@@ -82,11 +82,11 @@ kernel void points(device const int* F [[buffer(0)]], device const float* U [[bu
 }
 
 // total gradient (pairs / count, points / count, smoothness, prior) and an Adam step (standard Adam, lr 0.01)
-kernel void adam(device float* G [[buffer(0)]], device float* dGp [[buffer(1)]], device float* dGq [[buffer(2)]],
-                 device float* acc [[buffer(3)]], device float* m1 [[buffer(4)]], device float* m2 [[buffer(5)]],
-                 constant P& p [[buffer(6)]], constant int& N [[buffer(7)]], constant int& t [[buffer(8)]],
-                 constant float& wsm [[buffer(9)]], constant float& w0 [[buffer(10)]], device float* sm [[buffer(11)]],
-                 uint k [[thread_position_in_grid]]) {
+kernel void dc_adam(device float* G [[buffer(0)]], device float* dGp [[buffer(1)]], device float* dGq [[buffer(2)]],
+                    device float* acc [[buffer(3)]], device float* m1 [[buffer(4)]], device float* m2 [[buffer(5)]],
+                    constant P& p [[buffer(6)]], constant int& N [[buffer(7)]], constant int& t [[buffer(8)]],
+                    constant float& wsm [[buffer(9)]], constant float& w0 [[buffer(10)]], device float* sm [[buffer(11)]],
+                    uint k [[thread_position_in_grid]]) {
     int x = k % p.GW, y = (k / p.GW) % p.GH;
     float g = dGp[k] / max(acc[1], 1.0f) + dGq[k] / max(acc[3], 1.0f);
     // n1, n2: number of vertical / horizontal neighbor differences (normalization)

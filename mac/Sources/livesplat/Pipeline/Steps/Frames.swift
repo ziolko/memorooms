@@ -130,6 +130,20 @@ enum Frames {
         guard reader.startReading() else { throw Fail("decoding failed: \(String(describing: reader.error))") }
         try writeValid(files, W: W, H: H, top: top, imageH: imageH)
         try writeView(files, rows: [top, top + imageH], up: upCam)
+        let recs = decodeFrames(out, total: total, every: EVERY, rot: rot, W: W, H: H, imageH: imageH, top: top, files: files)
+        let saved = recs.count
+        if reader.status == .failed { throw Fail("decoding interrupted: \(String(describing: reader.error))") }
+        let absSource = (src as NSString).standardizingPath.hasPrefix("/") ? src : fm.currentDirectoryPath + "/" + src
+        let v = Video(source: absSource, fps: fps, width: W, height: H, valid_rows: [top, top + imageH], up_cam: upCam,
+                      f: initialFocal(W), cx: Double(W) / 2, cy: Double(H) / 2, frames: recs)
+        try JSONEncoder().encode(v).write(to: URL(fileURLWithPath: files.videoJSON))
+        print("DONE: \(saved) frames \(W)×\(H) (image \(W)×\(imageH), bands \(top) px; video \(lw)×\(lh)\(W > lw ? ", upscaled" : "")), \(String(format: "%.2f", fps)) fps -> \(placeDir)")
+    }
+
+    /// Decodes every `every`-th video frame and writes the JPEGs (encoded on a concurrent queue, at most 8 frames in flight).
+    /// Synchronous on purpose: the reader, the in-flight semaphore and the final wait all block.
+    private static func decodeFrames(_ out: AVAssetReaderTrackOutput, total: Int, every EVERY: Int, rot: Int, W: Int, H: Int, imageH: Int, top: Int,
+                                     files: PlaceFiles) -> [FrameRec] {
         var recs = [FrameRec?](); let lock = NSLock(); let group = DispatchGroup(); let jpegQueue = DispatchQueue(label: "jpeg", attributes: .concurrent)
         let inFlight = DispatchSemaphore(value: 8)                              // at most 8 frames being encoded
         var videoFrame = 0, saved = 0; var t0: Double? = nil
@@ -145,7 +159,7 @@ enum Frames {
             let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds; if t0 == nil { t0 = pts }
             let time = pts - t0!                                                // time from the frame timestamp (not from the rounded frames-per-second)
             let idx = saved; saved += 1
-            lock.lock(); recs.append(nil); lock.unlock()
+            lock.withLock { recs.append(nil) }
             inFlight.wait(); group.enter()
             jpegQueue.async {
                 defer { inFlight.signal(); group.leave() }
@@ -154,16 +168,11 @@ enum Frames {
                 let name = String(format: "f_%05d.jpg", idx)
                 do { try full.writeJPEG(files.frame(name)) } catch { fatalError("\(error)") }
                 let sharp = (img.shrink(W / 640).laplacianVar() * 10).rounded() / 10
-                lock.lock(); recs[idx] = FrameRec(file: name, time: time, sharp: sharp); lock.unlock()
+                lock.withLock { recs[idx] = FrameRec(file: name, time: time, sharp: sharp) }
             }
         }
         group.wait()
-        if reader.status == .failed { throw Fail("decoding interrupted: \(String(describing: reader.error))") }
-        let absSource = (src as NSString).standardizingPath.hasPrefix("/") ? src : fm.currentDirectoryPath + "/" + src
-        let v = Video(source: absSource, fps: fps, width: W, height: H, valid_rows: [top, top + imageH], up_cam: upCam,
-                      f: initialFocal(W), cx: Double(W) / 2, cy: Double(H) / 2, frames: recs.map { $0! })
-        try JSONEncoder().encode(v).write(to: URL(fileURLWithPath: files.videoJSON))
-        print("DONE: \(saved) frames \(W)×\(H) (image \(W)×\(imageH), bands \(top) px; video \(lw)×\(lh)\(W > lw ? ", upscaled" : "")), \(String(format: "%.2f", fps)) fps -> \(placeDir)")
+        return recs.map { $0! }
     }
 
     // MARK: photo directory (e.g. an unpacked Zip-NeRF dataset instead of a video)

@@ -72,56 +72,6 @@ kernel void prep(device const float* out [[buffer(0)]], device const float* T [[
     atomic_fetch_add_explicit(&acc[1], (a > 0.5f ? 1.0f : 0.0f) * m, memory_order_relaxed);
     atomic_fetch_add_explicit(&acc[2], l1, memory_order_relaxed);
 }
-// convolution with a Gaussian window (11, σ 1.5) without padding: horizontal (in: nc maps W×H -> W-10), vertical (H -> H-10); transposed (full)
-kernel void conv_h(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant float* g [[buffer(2)]], constant int& W [[buffer(3)]],
-                   constant int& H [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
-    int Wo = W - 10; if ((int)i >= Wo * H * nc) return;
-    int c = i / (Wo * H), r = i % (Wo * H), y = r / Wo, x = r % Wo; float s = 0;
-    for (int k = 0; k < 11; k++) s += g[k] * in[c * W * H + y * W + x + k];
-    o[i] = s;
-}
-kernel void conv_v(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant float* g [[buffer(2)]], constant int& W [[buffer(3)]],
-                   constant int& H [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
-    int Ho = H - 10; if ((int)i >= W * Ho * nc) return;
-    int c = i / (W * Ho), r = i % (W * Ho), y = r / W, x = r % W; float s = 0;
-    for (int k = 0; k < 11; k++) s += g[k] * in[c * W * H + (y + k) * W + x];
-    o[i] = s;
-}
-kernel void convT_v(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant float* g [[buffer(2)]], constant int& W [[buffer(3)]],
-                    constant int& Ho [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
-    int H = Ho + 10; if ((int)i >= W * H * nc) return;
-    int c = i / (W * H), r = i % (W * H), y = r / W, x = r % W; float s = 0;
-    for (int k = 0; k < 11; k++) { int yy = y - k; if (yy >= 0 && yy < Ho) s += g[k] * in[c * W * Ho + yy * W + x]; }
-    o[i] = s;
-}
-kernel void convT_h(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant float* g [[buffer(2)]], constant int& Wo [[buffer(3)]],
-                    constant int& H [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
-    int W = Wo + 10; if ((int)i >= W * H * nc) return;
-    int c = i / (W * H), r = i % (W * H), y = r / W, x = r % W; float s = 0;
-    for (int k = 0; k < 11; k++) { int xx = x - k; if (xx >= 0 && xx < Wo) s += g[k] * in[c * Wo * H + y * Wo + xx]; }
-    o[i] = s;
-}
-// maps for SSIM: [x, y, x², y², x·y] × 3 channels
-kernel void ssim_in(device const float* X [[buffer(0)]], device const float* Y [[buffer(1)]], device float* o [[buffer(2)]], constant int& n [[buffer(3)]],
-                    uint i [[thread_position_in_grid]]) {
-    if ((int)i >= 3 * n) return; float x = X[i], y = Y[i];
-    o[i] = x; o[3 * n + i] = y; o[6 * n + i] = x * x; o[9 * n + i] = y * y; o[12 * n + i] = x * y;
-}
-// SSIM at a map point and gradient coefficients w.r.t. μx, E[x²], E[x·y] (together with dL/dS = -0.2 / count)
-kernel void ssim_map(device const float* f [[buffer(0)]], device float* gc [[buffer(1)]], device atomic_float* acc [[buffer(2)]],
-                     constant int& n [[buffer(3)]], constant float& dLdS [[buffer(4)]], uint i [[thread_position_in_grid]]) {
-    if ((int)i >= 3 * n) return;
-    float mx = f[i], my = f[3 * n + i], exx = f[6 * n + i], eyy = f[9 * n + i], exy = f[12 * n + i];
-    float c1 = 0.0001f, c2 = 0.0009f;
-    float vx = exx - mx * mx, vy = eyy - my * my, cxy = exy - mx * my;
-    float A1 = 2 * mx * my + c1, A2 = 2 * cxy + c2, B1 = mx * mx + my * my + c1, B2 = vx + vy + c2;
-    float S = A1 * A2 / (B1 * B2);
-    atomic_fetch_add_explicit(&acc[3], S, memory_order_relaxed);
-    float dA1 = A2 / (B1 * B2), dA2 = A1 / (B1 * B2), dB1 = -S / B1, dB2 = -S / B2;
-    gc[i] = dLdS * (dA1 * 2 * my + dA2 * (-2 * my) + dB1 * 2 * mx + dB2 * (-2 * mx));
-    gc[3 * n + i] = dLdS * dB2;
-    gc[6 * n + i] = dLdS * 2 * dA2;
-}
 // SSIM in a single pass: 11×11 window (product of Gaussian weights, no padding) on x = rgb·M + gt·(1-M) and y = gt; at a map point
 // S and gradient coefficients w.r.t. μx, E[x²], E[x·y] (with dL/dS); no intermediate maps
 kernel void ssim_fwd(device const float* X [[buffer(0)]], device const float* Y [[buffer(1)]], device float* gc [[buffer(2)]], device atomic_float* acc [[buffer(3)]],
@@ -161,28 +111,6 @@ kernel void adam_s(device float* p [[buffer(0)]], device const float* gs [[buffe
     int row = i / k, visRow = inv[row]; float gg = visRow >= 0 ? gs[visRow * k + i % k] : 0.0f;
     m[i] = 0.9f * m[i] + 0.1f * gg; v[i] = 0.999f * v[i] + 0.001f * gg * gg;
     p[i] -= lr / bc1 * m[i] / (sqrt(v[i]) / bc2s + 1e-15f);
-}
-// box sums (no padding in the denominator: count_include_pad = False) - horizontal / vertical, k = half window
-kernel void box_h(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant int& W [[buffer(2)]], constant int& H [[buffer(3)]],
-                  constant int& k [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
-    if ((int)i >= W * H * nc) return; int c = i / (W * H), r = i % (W * H), y = r / W, x = r % W; float s = 0;
-    int a = max(0, x - k), b = min(W - 1, x + k); for (int j = a; j <= b; j++) s += in[c * W * H + y * W + j];
-    o[i] = s / float(b - a + 1);
-}
-kernel void box_v(device const float* in [[buffer(0)]], device float* o [[buffer(1)]], constant int& W [[buffer(2)]], constant int& H [[buffer(3)]],
-                  constant int& k [[buffer(4)]], constant int& nc [[buffer(5)]], uint i [[thread_position_in_grid]]) {
-    if ((int)i >= W * H * nc) return; int c = i / (W * H), r = i % (W * H), y = r / W, x = r % W; float s = 0;
-    int a = max(0, y - k), b = min(H - 1, y + k); for (int j = a; j <= b; j++) s += in[c * W * H + j * W + x];
-    o[i] = s / float(b - a + 1);
-}
-// photo luminance and its square (for 7×7 smoothness) and pixels with interpolated depth (640×480 -> W×H nearest)
-kernel void smooth_in(device const float* Y [[buffer(0)]], device const uchar* interp [[buffer(1)]], device float* o [[buffer(2)]],
-                      device float* oi [[buffer(3)]], constant int& W [[buffer(4)]], constant int& H [[buffer(5)]], constant int& hasI [[buffer(6)]],
-                      uint p [[thread_position_in_grid]]) {
-    int n = W * H; if ((int)p >= n) return;
-    float g = (Y[p] + Y[n + p] + Y[2 * n + p]) / 3.0f;
-    o[p] = g; o[n + p] = g * g;
-    int x = p % W, y = p / W; oi[p] = hasI ? float(interp[(y * 480 / H) * 640 + x * 640 / W]) : 0.0f;
 }
 struct LP { float tolr, rsm, xtol, xabs; float fx, fy, cx, cy; float R[9]; float t[3]; float campos[3]; int hasX; float l1w, nM, nCov, free; float ga, gb, xsm; };
 // flatness: second differences of positions P = F/A along x and y at two scales sc[0..1] px: e = P(p-s) + P(p+s) - 2P(p), r = |e|/D (D depth of p);
@@ -310,10 +238,6 @@ kernel void grads(device const float* out [[buffer(0)]], device const float* out
         }
     }
     gT[s] = gradT * aw;                                                    // dL/dT = -dL/dA, dL/dA = -Σ gP·F/A²
-}
-kernel void ssim_dx(device const float* d [[buffer(0)]], device const float* X [[buffer(1)]], device const float* Y [[buffer(2)]],
-                    device float* o [[buffer(3)]], constant int& n [[buffer(4)]], uint i [[thread_position_in_grid]]) {
-    if ((int)i >= 3 * n) return; o[i] = d[i] + 2 * X[i] * d[3 * n + i] + Y[i] * d[6 * n + i];
 }
 kernel void tend(device const int* ncon [[buffer(0)]], device int* te [[buffer(1)]], constant int& nt [[buffer(2)]], uint t [[thread_position_in_grid]]) {
     if ((int)t >= nt) return; int m = 0; for (int l = 0; l < 256; l++) m = max(m, ncon[t * 256 + l]); te[t] = m;

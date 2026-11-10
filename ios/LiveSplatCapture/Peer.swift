@@ -1,4 +1,5 @@
 import Foundation
+import MemoroomsShared
 import Network
 
 /// Nearby Macs with Memorooms open (“Receive from iPhone”): Bonjour “_memorooms._tcp” with includePeerToPeer (AWDL, like AirDrop) -
@@ -14,7 +15,7 @@ import Network
         var id: String { name }
         static func == (a: Mac, b: Mac) -> Bool { a.name == b.name }
     }
-    static let PROBE_EVERY = 5.0, PROBE_TIMEOUT = 6.0, PROBE_FAILS = 2
+    nonisolated static let PROBE_EVERY = 5.0, PROBE_TIMEOUT = 6.0, PROBE_FAILS = 2
     @Published var macs: [Mac] = []                                           // found and responding
     private var found: [Mac] = []                                             // from Bonjour (may be stale)
     private var alive = Set<String>()
@@ -127,7 +128,7 @@ import Network
         let connection = NWConnection(to: endpoint, using: params)
         let isReachable: Bool = await withCheckedContinuation { continuation in
             let once = Once()
-            func finish(_ result: Bool) { if once.take() { continuation.resume(returning: result) } }
+            @Sendable func finish(_ result: Bool) { if once.take() { continuation.resume(returning: result) } }
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready: finish(true)
@@ -156,12 +157,12 @@ import Network
     }
 }
 
-/// Sends a session to Memorooms over a single TCP connection (protocol v1, mac/Sources/livesplat/Peer.swift): message = 4-byte BE
-/// header length, JSON header {v, session, name, size}, body; reply = 4 BE bytes + status JSON. Large files in chunks
+/// Sends a session to Memorooms over a single TCP connection (PeerProtocol v1 in shared/; receiver: mac/Sources/livesplat/App/Peer.swift):
+/// message = 4-byte BE header length, JSON header {v, session, name, size}, body; reply = 4 BE bytes + status JSON. Large files in chunks
 /// of 1 MB straight from disk.
 actor PeerUploader {
-    struct Status: Decodable { let state: String; let stage: String; let lines: [String] }
-    static let service = "_memorooms._tcp"
+    typealias Status = PeerProtocol.Reply
+    static let service = PeerProtocol.service
     static let chunk = 1 << 20
     private let endpoint: NWEndpoint
     private let session: String
@@ -244,19 +245,13 @@ actor PeerUploader {
     }
 
     private func reply(_ connection: NWConnection) async throws -> Status {
-        let lengthBytes = try await receive(connection, 4)
-        let length = lengthBytes.reduce(0) { $0 << 8 | Int($1) }               // 4-byte big-endian
-        guard length > 0, length < 1 << 20 else { throw Self.error("unexpected answer from the Mac") }
-        return try JSONDecoder().decode(Status.self, from: try await receive(connection, length))
+        let length = PeerProtocol.length(try await receive(connection, 4))      // 4-byte big-endian
+        guard length > 0, length < PeerProtocol.maxReplyLength else { throw Self.error("unexpected answer from the Mac") }
+        return try PeerProtocol.decodeReply(try await receive(connection, length))
     }
 
     /// 4-byte big-endian length followed by the JSON header.
-    private func header(name: String, size: Int) -> Data {
-        let json = try! JSONSerialization.data(withJSONObject: ["v": 1, "session": session, "name": name, "size": size])
-        var message = withUnsafeBytes(of: UInt32(json.count).bigEndian) { Data($0) }
-        message.append(json)
-        return message
-    }
+    private func header(name: String, size: Int) -> Data { PeerProtocol.header(session: session, name: name, size: size) }
 
     private static func error(_ message: String) -> NSError {
         NSError(domain: "Memorooms", code: 1, userInfo: [NSLocalizedDescriptionKey: message])

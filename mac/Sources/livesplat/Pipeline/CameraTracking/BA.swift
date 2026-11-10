@@ -143,7 +143,7 @@ enum BA {
         var colStart = [Int](), rowIdx = [Int32]()
 
         init(_ m: Model, minTrack: Int) throws {
-            try gpu.load(Paths.kernel("ba"))
+            try gpu.load(Paths.kernel("ba"), library: "ba")
             imgIds = m.images.keys.sorted(); nCam = imgIds.count
             let ci = Dictionary(uniqueKeysWithValues: imgIds.enumerated().map { ($1, $0) })
             for id in imgIds { let im = m.images[id]!; Rd += Mat3.quatToRot(im.q); td += im.t }

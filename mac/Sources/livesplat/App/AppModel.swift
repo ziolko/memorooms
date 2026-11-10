@@ -131,14 +131,22 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         while fileManager.fileExists(atPath: placeDir.path) { placeDir = Brand.places.appendingPathComponent("\(title) \(number)"); number += 1 }
         let files = PlaceFiles(placeDir.path)
         let captureDir = URL(fileURLWithPath: files.capture, isDirectory: true), local = captureDir.appendingPathComponent(video.lastPathComponent)
-        try? fileManager.createDirectory(at: captureDir, withIntermediateDirectories: true)
         let info = PlaceInfo(title: title, video: local.path, created: Date(), allFrames: Thumbs.isFolder(video) ? true : nil)
-        try? JSONEncoder().encode(info).write(to: URL(fileURLWithPath: files.placeJSON))
+        do {
+            try fileManager.createDirectory(at: captureDir, withIntermediateDirectories: true)
+            try JSONEncoder().encode(info).write(to: URL(fileURLWithPath: files.placeJSON))
+        } catch {
+            logError("could not create the place folder \(placeDir.path): \(error)")
+            notice = "Could not create a folder for “\(title)”: \(error.localizedDescription)"; return
+        }
         Thumbs.save(video, to: URL(fileURLWithPath: files.thumb))
         let p = place(placeDir); reload()
         screen = .working(p); copying = true
         Task.detached {
-            let ok = (try? FileManager.default.copyItem(at: video, to: local)) != nil
+            let ok: Bool
+            do { try FileManager.default.copyItem(at: video, to: local); ok = true } catch {
+                ok = false; logError("could not copy \(video.path) to \(local.path): \(error)")
+            }
             await MainActor.run {
                 self.copying = false
                 if ok { self.job.start(video: local, dir: placeDir) } else { self.job.failedStep = .step(.frames) }
@@ -159,9 +167,14 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         var placeDir = Brand.places.appendingPathComponent("sample-\(sample.id)"), number = 2
         while fileManager.fileExists(atPath: placeDir.path) { placeDir = Brand.places.appendingPathComponent("sample-\(sample.id) \(number)"); number += 1 }
         let files = PlaceFiles(placeDir.path), video = URL(fileURLWithPath: files.sampleVideo, isDirectory: false)
-        try? fileManager.createDirectory(atPath: files.capture, withIntermediateDirectories: true)
         let info = PlaceInfo(title: title, video: video.path, created: Date(), sample: sample.id, allFrames: true)
-        try? JSONEncoder().encode(info).write(to: URL(fileURLWithPath: files.placeJSON))
+        do {
+            try fileManager.createDirectory(atPath: files.capture, withIntermediateDirectories: true)
+            try JSONEncoder().encode(info).write(to: URL(fileURLWithPath: files.placeJSON))
+        } catch {
+            logError("could not create the place folder \(placeDir.path): \(error)")
+            notice = "Could not create a folder for “\(title)”: \(error.localizedDescription)"; return
+        }
         if let thumb = Samples.thumb(sample.id) { try? fileManager.copyItem(at: thumb, to: URL(fileURLWithPath: files.thumb)) }
         let p = place(placeDir); reload()
         screen = .working(p); job.start(video: video, dir: placeDir)
@@ -198,14 +211,19 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
             guard (try? fileManager.moveItem(at: file, to: newFile)) != nil else { notice = "Could not rename “\(p.title)”."; return }
             let isImported = p.dir.deletingLastPathComponent().standardizedFileURL == Brand.imported.standardizedFileURL
             if isImported, fileManager.fileExists(atPath: p.dir.path) {
-                try? fileManager.moveItem(at: p.dir, to: Brand.imported.appendingPathComponent(newFile.lastPathComponent))
+                do { try fileManager.moveItem(at: p.dir, to: Brand.imported.appendingPathComponent(newFile.lastPathComponent)) } catch {
+                    logError("could not move the state folder of “\(p.title)” (\(p.dir.path)): \(error)")   // the renamed file gets a new one
+                }
             }
         }
         if fileManager.fileExists(atPath: p.files.placeJSON) {
             let placeJSON = URL(fileURLWithPath: p.files.placeJSON)           // only the name; the rest (sample, allFrames) unchanged
             var info = PlaceInfo.load(p.dir) ?? PlaceInfo(title: newTitle, video: p.video ?? "", created: p.created)
             info.title = newTitle
-            try? JSONEncoder().encode(info).write(to: placeJSON)
+            do { try JSONEncoder().encode(info).write(to: placeJSON) } catch {
+                logError("could not save the new name in \(placeJSON.path): \(error)")
+                notice = "Could not save the new name of “\(p.title)”."
+            }
         }
         reload()
     }
@@ -213,8 +231,11 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
     /// To the Trash: the library file and the working folder (or a foreign splat's state folder).
     func trash(_ p: Place) {
         let fileManager = FileManager.default
-        if let file = p.file { try? fileManager.trashItem(at: file, resultingItemURL: nil) }
-        if fileManager.fileExists(atPath: p.dir.path) { try? fileManager.trashItem(at: p.dir, resultingItemURL: nil) }
+        var failed = false
+        for url in [p.file, fileManager.fileExists(atPath: p.dir.path) ? p.dir : nil].compactMap({ $0 }) {
+            do { try fileManager.trashItem(at: url, resultingItemURL: nil) } catch { failed = true; logError("could not move \(url.path) to the Trash: \(error)") }
+        }
+        if failed { notice = "Could not move “\(p.title)” to the Trash." }
         reload()
     }
 
