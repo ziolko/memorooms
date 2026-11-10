@@ -16,6 +16,8 @@ struct RecordingInfo: Codable {
     let exposure: Double, iso: Float, whiteBalance: [Float]   // zablokowane ustawienia
     let lidar: String                       // "recorded" albo powód braku
     let lidarToCamera: [Float]?             // macierz 4×3 (kolumnami) LiDAR -> kamera nagrania, jeśli iOS ją podaje
+    var lidarToCameraFrom: String? = nil    // skąd: "lidar" (wprost) albo "wide" (kamera 1×, do której iOS dopasowuje głębię LiDAR-u)
+    var intrinsics: String? = nil           // intrinsics klatek: "delivered" albo powód braku (diagnostyka)
     let depthFrames: Int
     let frames: [Frame]                     // t: czas klatki w zegarze hosta (ten sam co w depth.bin)
 }
@@ -68,6 +70,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     @Published var message = ""
     @Published var macName = ""
     @Published var badge = ""                                     // „0.5× · LiDAR” itp. na ekranie nagrywania
+    @Published var startError: String? = nil                      // aparat nie ruszył (komunikat na ekranie startowym)
 
     weak var finder: MacFinder?
     var preferredMac = ""
@@ -99,6 +102,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private var settings: (exposure: Double, iso: Float, wb: [Float]) = (0, 0, [])
     private var sessionId = ""
     private var width = 0, height = 0
+    private var intrinsicsNote = ""
 
     // MARK: przebieg
 
@@ -110,7 +114,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         info = nil; clock = "0:00"; progress = 0; message = ""
         locked = nil; offFrames = 0; relocks = 0; lastRelock = 0; lockTries = 0
         lock.withLock { frames = []; t0 = nil; depthCount = 0; writer = nil; input = nil; recording = false; motionSamples = []; }
-        do { try configure() } catch { hint = "Could not start the camera: \(error.localizedDescription)"; return }
+        do { try configure() } catch { startError = "Could not start the camera: \(error.localizedDescription)"; return }
         phase = .preparing
         hint = "Point at the room, about 2 m away, and hold still…"
         motion.deviceMotionUpdateInterval = 1 / 100
@@ -157,13 +161,23 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 }
             }
             let lid = self.lidar != nil
-            var ext: [Float]? = nil
-            if lid, let l = self.lidar, let c = self.camera, let d = AVCaptureDevice.extrinsicMatrix(from: l, to: c) {
-                ext = d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+            // LiDAR -> kamera nagrania: wprost (dla urządzenia LiDAR iOS zwykle zwraca nil) albo z kamery 1×, do której iOS
+            // dopasowuje mapy głębi (pole widzenia głębi = 1×)
+            var ext: [Float]? = nil, extFrom: String? = nil
+            if lid, let l = self.lidar, let c = self.camera {
+                let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+                for (name, from) in [("lidar", l), ("wide", wide)] {
+                    guard let from, from.uniqueID != c.uniqueID, let d = AVCaptureDevice.extrinsicMatrix(from: from, to: c) else { continue }
+                    ext = d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }; extFrom = name; break
+                }
+                if ext == nil { extFrom = "unavailable" }
             }
+            let withK = fr.filter { $0.fx != nil }.count
+            let kNote = withK > 0 ? "delivered (\(withK)/\(fr.count) frames)" : "missing (connection: \(self.intrinsicsNote))"
             self.info = RecordingInfo(camera: Self.ultraWide != nil ? "ultrawide" : "wide", width: self.width, height: self.height, rotation: rot,
                                       gravity: g, exposure: self.settings.exposure, iso: self.settings.iso, whiteBalance: self.settings.wb,
-                                      lidar: lid ? "recorded" : Self.lidarNote, lidarToCamera: ext, depthFrames: dc, frames: fr)
+                                      lidar: lid ? "recorded" : Self.lidarNote, lidarToCamera: ext, lidarToCameraFrom: extFrom,
+                                      intrinsics: kNote, depthFrames: dc, frames: fr)
             await self.send()
         }
     }
@@ -228,13 +242,16 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
         if let old = session {
             // wyjścia (videoOut, depthOut) są wspólne dla kolejnych nagrań: przypięte do starej sesji nie dają się dodać do nowej
-            // (canAddOutput false) - drugie nagranie bez klatek, zegar stał na 0:00 (9.11). Stara sesja rozbierana do końca.
-            if old.isRunning { old.stopRunning() }
-            old.beginConfiguration()
-            for c in old.connections { old.removeConnection(c) }
-            for i in old.inputs { old.removeInput(i) }
-            for o in old.outputs { old.removeOutput(o) }
-            old.commitConfiguration()
+            // (canAddOutput false) - drugie nagranie bez klatek, zegar stał na 0:00 (9.11). Stara sesja rozbierana do końca - na kolejce
+            // sesji, po wcześniejszym startRunning/stopRunning (10.11: wcześniej na wątku głównym równolegle z nimi; awaria z TestFlight)
+            sessionQ.sync {
+                if old.isRunning { old.stopRunning() }
+                old.beginConfiguration()
+                for c in old.connections { old.removeConnection(c) }
+                for i in old.inputs { old.removeInput(i) }
+                for o in old.outputs { old.removeOutput(o) }
+                old.commitConfiguration()
+            }
             session = nil
         }
         let useLidar = Self.lidarWithUltraWide
@@ -273,10 +290,12 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         s.addOutputWithNoConnections(videoOut)
         guard let vp = ci.ports(for: .video, sourceDeviceType: cam.deviceType, sourceDevicePosition: .back).first else { throw NSError(domain: "Memorooms", code: 3) }
         let vc = AVCaptureConnection(inputPorts: [vp], output: videoOut)
-        if vc.isCameraIntrinsicMatrixDeliverySupported { vc.isCameraIntrinsicMatrixDeliveryEnabled = true }
-        if vc.isVideoStabilizationSupported { vc.preferredVideoStabilizationMode = .off }    // stabilizacja przesuwa kadr: złe intrinsics
         guard s.canAddConnection(vc) else { throw NSError(domain: "Memorooms", code: 5, userInfo: [NSLocalizedDescriptionKey: "video connection refused"]) }
         s.addConnection(vc)
+        // dopiero po dodaniu do sesji: wcześniej połączenie zgłasza brak obsługi i intrinsics nie przychodziły wcale (do 10.11)
+        if vc.isVideoStabilizationSupported { vc.preferredVideoStabilizationMode = .off }    // stabilizacja przesuwa kadr: złe intrinsics
+        if vc.isCameraIntrinsicMatrixDeliverySupported { vc.isCameraIntrinsicMatrixDeliveryEnabled = true }
+        intrinsicsNote = vc.isCameraIntrinsicMatrixDeliveryEnabled ? "enabled" : "unsupported by the connection"
         preview.setSessionWithNoConnection(s); preview.videoGravity = .resizeAspectFill
         let pc = AVCaptureConnection(inputPort: vp, videoPreviewLayer: preview)
         if pc.isVideoRotationAngleSupported(90) { pc.videoRotationAngle = 90 }               // podgląd pionowo (aplikacja tylko pionowo)

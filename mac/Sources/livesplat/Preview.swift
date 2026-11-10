@@ -272,7 +272,7 @@ struct PlaceViewer: View {
         .background(InputCatcher(pm: pm, onInput: hideHint))
         .overlay(alignment: .top) {
             HStack(spacing: 12) {
-                Button { onBack() } label: { Label("My memories", systemImage: "chevron.left") }
+                BackToMemories { onBack() }
                 Spacer()
                 Text(place.title).font(.headline)
                 Spacer()

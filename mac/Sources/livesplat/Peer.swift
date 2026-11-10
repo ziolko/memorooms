@@ -5,6 +5,7 @@
 // celu. Nazwy specjalne: "status" (pytanie o stan, size 0) i "done" (koniec sesji). Pliki lądują w Places/<sesja>/capture/, po „done”
 // powstaje place.json z filmem (video.mov, back.mov albo pierwszy .mov/.mp4). Bez automatycznego startu przetwarzania: użytkownik
 // uruchamia miejsce w oknie (zasada: nic nie startuje samo). W oknie nasłuch włącza i wyłącza kafelek „+”; po uruchomieniu zawsze wyłączony.
+import AppKit
 import Foundation
 import Network
 
@@ -16,12 +17,51 @@ import Network
     @Published var ready = false                                              // usługa ogłoszona, iPhone może wysyłać
     @Published var problem: String? = nil                                     // nasłuch nieudany (tekst dla użytkownika)
     @Published var incoming: Incoming? = nil                                  // trwający odbiór albo nil
+    @Published var denied = false                                             // brak zgody na sieć lokalną (Ustawienia systemowe)
+    static let deniedText = "Your iPhone can't find this Mac because Memorooms doesn't have local network access. Turn on Memorooms in System Settings › Privacy & Security › Local Network."
+    /// Ustawienia systemowe › Prywatność i ochrona. Listy „Sieć lokalna” nie da się otworzyć wprost (10.11, macOS 26: kotwice
+    /// Privacy_LocalNetwork, LocalNetwork, privacy-localnetwork - sprawdzone, otwierają ogólny panel), więc komunikat mówi, gdzie dalej.
+    static func openSettings() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension") { NSWorkspace.shared.open(u) }
+    }
+    /// Odmowa zgody na sieć lokalną: błąd DNS-SD kDNSServiceErr_PolicyDenied (-65570).
+    nonisolated static func policyDenied(_ e: NWError) -> Bool { if case .dns(let c) = e, c == -65570 { return true }; return false }
     var onSession: ((URL, Bool) -> Void)? = nil                               // po „done”: folder miejsca, czy jest w nim film
     private var listener: NWListener? = nil
+    /// Sprawdzenie zgody na sieć lokalną (10.11): na macOS nasłuch przy odmowie bywa „gotowy”, a ogłoszenie Bonjour po cichu nie
+    /// działa - wyszukiwanie własnej usługi przy odmowie czeka z kDNSServiceErr_PolicyDenied (i wraca do „ready” po zgodzie).
+    private var check: NWBrowser? = nil
+    private var activeObserver: NSObjectProtocol? = nil
     private var sessions = [ObjectIdentifier: PeerSession]()                  // żywe połączenia
     private let q = DispatchQueue(label: "peer-receive")
 
-    func stop() { listener?.cancel(); listener = nil; on = false; ready = false; incoming = nil; problem = nil }
+    func stop() {
+        listener?.cancel(); listener = nil; check?.cancel(); check = nil
+        if let o = activeObserver { NotificationCenter.default.removeObserver(o); activeObserver = nil }
+        on = false; ready = false; incoming = nil; problem = nil; denied = false
+    }
+
+    /// Wyszukiwanie własnej usługi tylko po to, by poznać stan zgody; od nowa po powrocie do aplikacji (np. z Ustawień systemowych).
+    private func checkPermission() {
+        check?.cancel()
+        let p = NWParameters(); p.includePeerToPeer = true
+        let b = NWBrowser(for: .bonjour(type: Self.service, domain: nil), using: p)
+        b.stateUpdateHandler = { [weak self, weak b] st in
+            Task { @MainActor in
+                guard let self, let b, self.check === b else { return }
+                print("peer: zgoda na sieć lokalną - wyszukiwanie \(st)")              // okno: do logu; `livesplat receive`: na ekran
+                switch st {
+                case .waiting(let e), .failed(let e):
+                    if Self.policyDenied(e) { self.denied = true; self.problem = Self.deniedText }
+                case .ready:
+                    if self.denied { self.denied = false; self.problem = nil }
+                default: break
+                }
+            }
+        }
+        b.browseResultsChangedHandler = { _, _ in }
+        b.start(queue: q); check = b
+    }
 
     func start() {
         guard listener == nil else { return }
@@ -34,9 +74,13 @@ import Network
             Task { @MainActor in
                 switch st {
                 case .ready:
-                    self?.ready = true; self?.problem = nil
+                    self?.ready = true; if self?.denied == false { self?.problem = nil }   // odmowa: z wyszukiwania (checkPermission)
                     print("peer: nasłuch \(Self.service) „\(name)”, port \(l.port?.rawValue ?? 0)")   // okno: do logu; `livesplat receive`: na ekran
-                case .failed(let e): self?.ready = false; self?.problem = "Your iPhone cannot reach this Mac: \(e.localizedDescription)"
+                case .waiting(let e) where Self.policyDenied(e):                       // odmowa: nasłuch czeka, aż użytkownik zezwoli
+                    self?.ready = false; self?.denied = true; self?.problem = Self.deniedText
+                case .failed(let e):
+                    self?.ready = false; self?.denied = Self.policyDenied(e)
+                    self?.problem = Self.policyDenied(e) ? Self.deniedText : "Your iPhone cannot reach this Mac: \(e.localizedDescription)"
                 case .cancelled: self?.ready = false
                 default: break
                 }
@@ -58,6 +102,10 @@ import Network
             s.run()
         }
         l.start(queue: q); listener = l
+        checkPermission()
+        activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in if let self, self.on { self.checkPermission() } }
+        }
     }
 }
 

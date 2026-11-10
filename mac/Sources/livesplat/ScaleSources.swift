@@ -14,7 +14,8 @@ extension Scale {
     /// Klatki nagrania z recording.json obok filmu.
     static func capture(_ D: String) -> Capture? {
         guard let v = try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))) as? [String: Any],
-              let src = v["source"] as? String else { return nil }
+              let src0 = v["source"] as? String else { return nil }
+        let src = Paths.relocate(src0, D: D)
         var isDir: ObjCBool = false                                             // katalog zdjęć: bez nagrania z iPhone'a
         if FileManager.default.fileExists(atPath: src, isDirectory: &isDir), isDir.boolValue { return nil }
         let dir = (src as NSString).deletingLastPathComponent
@@ -88,9 +89,16 @@ extension Scale {
             Rlc = (0..<3).map { r in (0..<3).map { c in e[c * st + r] } }
         }
         let Rcl = tr(Rlc), r0 = Double(video.valid_rows[0]), r1 = Double(video.valid_rows[1]), W = Double(video.width)
-        var per = [Double]()
+        // klatki bez intrinsics (iOS ich nie dał): kalibracja COLMAP-a (f, cx, cy w pikselach klatek) przeliczona na piksele nagrania
+        var Kc: [Double]? = nil
+        if let c = (try? Colmap.load("\(D)/colmap/model"))?.cameras.values.first {
+            let f = c.params[0], cx = c.params[1], cy = c.params[2]
+            Kc = [f * cw / W, f * ch / (r1 - r0), cx * cw / W, (cy - r0) * ch / (r1 - r0)]
+        }
+        var per = [Double](), fromColmap = 0
         for im in ims {
-            guard let p = pts[im.name], p.count >= 30, let f = nearest(cap.frames, im.t), let K = f.K else { continue }
+            guard let p = pts[im.name], p.count >= 30, let f = nearest(cap.frames, im.t), let K = f.K ?? Kc else { continue }
+            if f.K == nil { fromColmap += 1 }
             guard let df = dfs.min(by: { abs($0.t - im.t) < abs($1.t - im.t) }), abs(df.t - im.t) < 0.04 else { continue }
             let sx = Double(df.w) / Double(df.K[9]), sy = Double(df.h) / Double(df.K[10])
             let fxl = Double(df.K[0]) * sx, fyl = Double(df.K[4]) * sy, cxl = Double(df.K[6]) * sx, cyl = Double(df.K[7]) * sy
@@ -111,7 +119,8 @@ extension Scale {
         guard per.count >= 10 else { return nil }
         let s = per.sorted(), med = median(per)
         return (med, String(format: "LiDAR: %d obrazów (%d klatek głębi), stosunek p10/p50/p90 %.4f/%.4f/%.4f", per.count, dfs.count,
-                            s[s.count / 10], med, s[s.count * 9 / 10]))
+                            s[s.count / 10], med, s[s.count * 9 / 10])
+                + (fromColmap > 0 ? ", kalibracja COLMAP-a" : "") + (cap.lidarToCam == nil ? ", bez obrotu LiDAR -> kamera" : ""))
     }
 
     // MARK: IMU
@@ -119,7 +128,8 @@ extension Scale {
     /// Skala z IMU. Obrót telefon -> kamera R_cd z żyroskopu (prędkości kątowe kamer COLMAP między sąsiednimi obrazami kontra średni
     /// odczyt żyroskopu, Kabsch, oba znaki). Potem trójki obrazów (i, j, k) odległe o ~T: druga różnica położeń COLMAP
     /// x = (C_k - C_j)/Δ₂ - (C_j - C_i)/Δ₁ [jedn./s] = (1/s)·∫ w(τ) a_świat(τ) dτ, w = (τ - t_i)/Δ₁ na lewo, (t_k - τ)/Δ₂ na prawo,
-    /// a_świat = R(τ)ᵀ R_cd (a_tel + b) · g. Niewiadome: s i stały błąd akcelerometru b (układ telefonu): najmniejsze kwadraty,
+    /// a_świat = R(τ)ᵀ R_cd (b - a_tel) · g (userAcceleration z CoreMotion ma znak przeciwny do przyspieszenia: sprawdzone 10.11
+    /// na nagraniu z LiDAR-em - z a_tel wprost skala wychodziła -0,996 skali z LiDAR-u, R² 0,92, i była po cichu odrzucana). Niewiadome: s i stały błąd akcelerometru b (układ telefonu): najmniejsze kwadraty,
     /// 2 przejścia z odrzuceniem odstających. Wynik tylko przy R² >= 0,5 i >= 30 trójkach.
     static func fromIMU(_ ims: [(t: Double, C: V3, R: M3, name: String)], _ cap: Capture) -> (Double, String)? {
         guard let d = FileManager.default.contents(atPath: "\(cap.dir)/motion.json"),
@@ -172,7 +182,7 @@ extension Scale {
                     while near + 1 <= k && abs(ims[near + 1].t - t) < abs(ims[near].t - t) { near += 1 }
                     let w = t < tj ? (t - ims[i].t) / d1 : (ims[k].t - t) / d2
                     let Rwd = mm(tr(ims[near].R), Rcd)                                    // telefon -> świat COLMAP
-                    y = add(y, scale(mv(Rwd, [sm[q][1], sm[q][2], sm[q][3]]), G * w * dt))
+                    y = add(y, scale(mv(Rwd, [sm[q][1], sm[q][2], sm[q][3]]), -G * w * dt))
                     for r in 0..<3 { for c in 0..<3 { M[r][c] += Rwd[r][c] * G * w * dt } }
                 }
                 nTrip += 1
@@ -201,7 +211,7 @@ extension Scale {
         let s = sol[0]
         let note = String(format: "IMU: %d trójek, R² %.2f, błąd żyroskop/COLMAP %.2f, stały błąd akcelerometru %.3f %.3f %.3f g",
                           nTrip, r2, gres, sol[1], sol[2], sol[3])
-        guard s > 0 else { return nil }
+        guard s > 0 else { print(String(format: "skala imu: ujemna (%.4f), pominięta; ", s) + note); return nil }
         return r2 >= 0.5 ? (s, note) : (-s, note)                              // ujemna: niepewna (tylko do logu)
     }
 

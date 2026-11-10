@@ -1,4 +1,4 @@
-// Biblioteka gotowych wspomnień (9.11): ~/Memorooms/<nazwa>.ply (nie w Dokumentach: folder chroniony, macOS pyta o zgodę) - jeden plik na wspomnienie, nazwa pliku = nazwa wspomnienia.
+// Biblioteka gotowych wspomnień (9.11; od 10.11 w ~/Movies, wcześniej ~/Memorooms): ~/Movies/Memorooms/<nazwa>.ply (nie w Dokumentach: folder chroniony, macOS pyta o zgodę) - jeden plik na wspomnienie, nazwa pliku = nazwa wspomnienia.
 // Użytkownik może je kopiować, zmieniać nazwy i dorzucać splaty z innych programów (aplikacja obserwuje katalog). Dane robocze (nagranie,
 // przebieg) zostają w ~/Library/Application Support/Memorooms/Places/<folder>; łączy je z plikiem komentarz w nagłówku PLY.
 // Metadane podglądu w nagłówku PLY (linie "comment memorooms.<klucz> <wartość>", inne programy je pomijają):
@@ -16,16 +16,18 @@ import Foundation
 import ImageIO
 
 enum Library {
-    /// ~/Memorooms (LIVESPLAT_LIBRARY=<katalog>: inny, np. do prób).
+    /// ~/Movies/Memorooms (LIVESPLAT_LIBRARY=<katalog>: inny, np. do prób). 10.11: z ~/Memorooms, bo aplikacja w piaskownicy
+    /// (Mac App Store) ma dostęp do ~/Movies przez uprawnienie, bez pytania użytkownika.
     static var dir: URL {
         let d = ProcessInfo.processInfo.environment["LIVESPLAT_LIBRARY"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Memorooms")
+            ?? Paths.home.appendingPathComponent("Movies/Memorooms")
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }
 
     struct Meta {
         var id: String? = nil; var start: [Double]? = nil; var fov: Double? = nil; var eye: Double? = nil; var created: Date? = nil; var recorded: Date? = nil
+        var credit: String? = nil                                             // przykład Zip-NeRF: skąd film (nie nasze nagranie)
         var ours: Bool { id != nil }
     }
 
@@ -51,6 +53,7 @@ enum Library {
             case "eye" where nums.count == 1: m.eye = nums[0]
             case "created": m.created = ISO8601DateFormatter().date(from: v)
             case "recorded": m.recorded = ISO8601DateFormatter().date(from: v)
+            case "credit": m.credit = v
             default: break
             }
         }
@@ -62,6 +65,7 @@ enum Library {
         let iso = ISO8601DateFormatter()
         var c = ["memorooms.id \(URL(fileURLWithPath: D).lastPathComponent)", "memorooms.created \(iso.string(from: created))"]
         if let r = recorded(D: D) { c.append("memorooms.recorded \(iso.string(from: r))") }
+        if Samples.of(D) != nil { c.append("memorooms.credit Sample, not recorded by Memorooms: \(Samples.credit), CC BY 4.0, \(Samples.projectURL.absoluteString)") }
         if let d = try? Data(contentsOf: URL(fileURLWithPath: "\(D)/session/index.json")), let idx = try? JSONDecoder().decode(Session.Index.self, from: d),
            let p = idx.images.first {
             c.append("memorooms.start " + p.c2w.prefix(12).map { String(format: "%.6f", $0) }.joined(separator: " "))
@@ -73,8 +77,9 @@ enum Library {
     /// Data nagrania wspomnienia z folderu roboczego D (kolejność: data w filmie, nazwa sesji iPhone'a, EXIF zdjęć, place.json).
     static func recorded(D: String) -> Date? {
         let place = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/place.json")))) as? [String: Any]
-        let video = place?["video"] as? String
-            ?? ((try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json")))) as? [String: Any])?["source"] as? String
+        let video = (place?["video"] as? String
+            ?? ((try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json")))) as? [String: Any])?["source"] as? String)
+            .map { Paths.relocate($0, D: D) }
         var isDir: ObjCBool = false
         if let v = video, FileManager.default.fileExists(atPath: v, isDirectory: &isDir) {
             if isDir.boolValue {                                                  // katalog zdjęć: EXIF pierwszego

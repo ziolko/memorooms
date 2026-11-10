@@ -50,6 +50,7 @@ do {
     case "cleanup" where args.count >= 3:                                     // sprzątanie miejsc (jak po krokach przebiegu; Pipeline.swift Cleanup)
         for D in args.dropFirst(2) { print(String(format: "%@: %.2f GB", D, Double(Cleanup.run(D)) / 1e9)) }
     case "models" where args.count == 2: try ModelStore.run()               // pobranie brakujących modeli CoreML
+    case "sample" where args.count == 3: try Samples.run(D: args[2])        // film przykładu Zip-NeRF do <D>/capture (Samples.swift)
     case "frames" where args.count == 4: try await Frames.run(src: args[2], D: args[3])
     case "masks" where args.count == 3: try Masks.run(D: args[2])
     case "colmap" where args.count == 3: try Colmap.run(D: args[2])

@@ -25,6 +25,9 @@ import Network
     /// Szukanie już raz uruchomione (system zapytał o sieć lokalną) - od tego czasu startuje samo przy otwarciu aplikacji.
     static var asked: Bool { UserDefaults.standard.bool(forKey: "peerAsked") }
     @Published private(set) var searching = false
+    /// Brak zgody na sieć lokalną (Ustawienia › Memorooms › Sieć lokalna): wyszukiwanie czeka z błędem kDNSServiceErr_PolicyDenied.
+    @Published private(set) var denied = false
+    nonisolated static func policyDenied(_ e: NWError) -> Bool { if case .dns(let c) = e, c == -65570 { return true }; return false }
 
     func start() {
         guard browser == nil else { return }
@@ -56,6 +59,13 @@ import Network
             Task { @MainActor in guard let self else { return }; self.found = list; self.publish(); await self.probe() }
         }
         b.stateUpdateHandler = { [weak self, weak b] st in                    // wyszukiwanie przerwane przez system: od nowa po chwili
+            switch st {                                                        // zgoda na sieć lokalną: odmowa / udzielona
+            case .waiting(let e), .failed(let e):
+                let d = Self.policyDenied(e)
+                Task { @MainActor in if self?.browser === b, self?.denied != d { self?.denied = d } }
+            case .ready: Task { @MainActor in if self?.browser === b, self?.denied == true { self?.denied = false } }
+            default: break
+            }
             guard case .failed = st else { return }
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1))

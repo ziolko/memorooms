@@ -1,13 +1,16 @@
 #!/bin/zsh
 # Pakiet „Memorooms.app” (okno po dwukliku, bez Terminala): kompilacja release, plik wykonywalny + Info.plist, podpis.
-# Podpis: certyfikat „Developer ID Application” z pęku kluczy (hardened runtime, znacznik czasu), bez niego - ad hoc (tylko ten Mac).
+# Podpis: z --notarize certyfikat „Developer ID Application” z pęku kluczy (hardened runtime, znacznik czasu), bez - ad hoc (tylko ten Mac);
+# zawsze z piaskownicą (Memorooms.entitlements; ta sama aplikacja co w Mac App Store - store_app.sh).
 #   ./make_app.sh              aplikacja
 #   ./make_app.sh --notarize   też Memorooms.dmg do rozesłania (aplikacja + skrót do Aplikacji), podpisany i notaryzowany u Apple
 #                              (profil pęku kluczy „memorooms”: xcrun notarytool store-credentials memorooms --apple-id <Apple ID>
 #                              --team-id 6J97B56MD7); bilet notaryzacji dołączony do dysku i do aplikacji - otwiera się bez ostrzeżeń
 set -e
 cd "$(dirname "$0")"
-ID=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
+# wersja deweloperska (bez --notarize): podpis ad hoc - certyfikat z pęku kluczy za każdym razem pyta o hasło
+ID=${SIGN_ID:-}                                                          # SIGN_ID: inny podpis (store_app.sh)
+[[ -z $ID && ${1:-} == --notarize ]] && ID=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
 if [[ ${1:-} == --notarize && -z $ID ]]; then echo "brak certyfikatu Developer ID Application w pęku kluczy"; exit 1; fi
 swift build -c release
 A="Memorooms.app"
@@ -15,19 +18,23 @@ rm -rf "$PWD/$A"
 mkdir -p "$A/Contents/MacOS" "$A/Contents/Resources"
 cp .build/release/livesplat "$A/Contents/MacOS/livesplat"
 cp Resources/AppIcon.icns "$A/Contents/Resources/AppIcon.icns"   # z ../ios/tools/make_icon.swift --mac (ta sama ikona co na iPhonie)
+cp -R Resources/Samples "$A/Contents/Resources/"                   # miniatury przykładów Zip-NeRF (Samples.swift)
+cp Resources/container-migration.plist "$A/Contents/Resources/"   # piaskownica: dane z Application Support do kontenera (raz)
 cat > "$A/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>Memorooms</string>
   <key>CFBundleDisplayName</key><string>Memorooms</string>
-  <key>CFBundleIdentifier</key><string>com.memorooms.mac</string>
+  <key>CFBundleIdentifier</key><string>com.memorooms.ios</string>   <!-- jak na iPhonie: jedna aplikacja w App Store na obie platformy (universal purchase) -->
   <key>CFBundleExecutable</key><string>livesplat</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
   <key>CFBundleVersion</key><string>$(date +%Y%m%d%H%M)</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
+  <key>ITSAppUsesNonExemptEncryption</key><false/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSLocalNetworkUsageDescription</key><string>Memorooms receives recordings from your iPhone, over Wi‑Fi or directly between the devices.</string>
@@ -35,10 +42,10 @@ cat > "$A/Contents/Info.plist" <<PL
 </dict></plist>
 PL
 if [[ -n $ID ]]; then
-  codesign --force --options runtime --timestamp --sign "$ID" "$A"
+  codesign --force --options runtime --timestamp --entitlements Memorooms.entitlements --sign "$ID" "$A"
   codesign --verify --strict "$A"
 else
-  codesign --force -s - "$A"
+  codesign --force --entitlements Memorooms.entitlements -s - "$A"
 fi
 if [[ ${1:-} == --notarize ]]; then
   # aplikacja: notaryzacja i bilet (także gdy ktoś skopiuje samą aplikację, np. AirDropem)

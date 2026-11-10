@@ -4,8 +4,22 @@
 import Foundation
 
 enum Pipeline {
+    /// Jedno przetwarzanie naraz (10.11): blokada flock na pliku obok folderu miejsc - wspólna dla wszystkich kopii aplikacji (deweloperska,
+    /// TestFlight: ten sam kontener) i okien; zwalniana przez system, gdy proces przebiegu się kończy (także przerwany).
+    static var lockPath: String { Brand.places.deletingLastPathComponent().appendingPathComponent("pipeline.lock").path }
+    /// Czy trwa jakieś przetwarzanie (blokada zajęta).
+    static func busy() -> Bool {
+        try? FileManager.default.createDirectory(at: Brand.places.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fd = open(lockPath, O_CREAT | O_RDWR, 0o644); guard fd >= 0 else { return false }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return false }
+        return true
+    }
+
     static func run(src: String, D: String) throws {
         try FileManager.default.createDirectory(atPath: D, withIntermediateDirectories: true)
+        let lock = open(lockPath, O_CREAT | O_RDWR, 0o644)                    // trzymana do końca procesu (deskryptor nie zamykany)
+        guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Fail("inne przetwarzanie jest w toku (\(lockPath))") }
         let logPath = "\(D)/run.log", outPath = "\(D)/output.log"              // run.log: znaczniki kroków; output.log: całe wyjście (dla okna: szczegóły)
         func append(_ path: String, _ d: Data) {
             if let h = FileHandle(forWritingAtPath: path) { h.seekToEndOfFile(); h.write(d); try? h.close() } else { FileManager.default.createFile(atPath: path, contents: d) }
@@ -16,10 +30,23 @@ enum Pipeline {
         }
         // (nazwa znacznika, argumenty polecenia kroku)
         let steps: [(String, [String])] = [
+            ("sample", ["sample", D]),                                          // film przykładu Zip-NeRF (tylko miejsca z "sample" w place.json; Samples.swift)
             ("models", ["models"]),                                             // pobranie modeli (tylko gdy ich brak; bez znacznika - modele wspólne dla miejsc)
             ("frames", ["frames", src, D]), ("masks", ["masks", D]), ("colmap", ["colmap", D]), ("scale", ["scale", D]), ("session", ["session", D]),
             ("depth", ["depth", D]), ("split", ["split", D]), ("depth_cons", ["depth-cons", D]), ("init", ["init", D]), ("train", ["train", D]),   // init: splat/init.ply, train: splat/splat.ply (init.ply usuwany)
         ]
+        // zatrzymanie (Pause, zamknięcie aplikacji: SIGTERM): bieżący krok też zatrzymany, wpis w logu, koniec; gotowe kroki zostają
+        // (znaczniki), więc ponowne uruchomienie zaczyna przerwany krok od nowa
+        var current: (Process, String)? = nil, stopping = false
+        let curLock = NSLock()
+        signal(SIGTERM, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+        term.setEventHandler {
+            let c = curLock.withLock { stopping = true; return current }
+            if let (p, name) = c { if p.isRunning { p.terminate(); p.waitUntilExit() }; log("PRZERWANE: krok \(name) (zatrzymane)") } else { log("PRZERWANE (zatrzymane)") }
+            exit(143)
+        }
+        term.resume()
         // proces kroku; jego wyjście przekazywane dalej (okno je czyta) i dopisywane do output.log (bez wierszy postępu "@@P")
         func sub(_ a: [String]) throws {
             let p = Process(); p.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0]); p.arguments = a
@@ -40,7 +67,9 @@ enum Pipeline {
                 if !carry.isEmpty { append(outPath, carry) }
                 done.signal()
             }
-            try p.run(); t.start(); p.waitUntilExit(); done.wait()
+            try p.run(); curLock.withLock { current = (p, a[0]) }; t.start(); p.waitUntilExit(); done.wait()
+            curLock.withLock { current = nil }
+            if curLock.withLock({ stopping }) { Thread.sleep(forTimeInterval: 60) }   // zatrzymanie: koniec robi obsługa SIGTERM (bez „BŁĄD”)
             if p.terminationReason == .uncaughtSignal { log("BŁĄD: krok \(a[0]) przerwany (sygnał \(p.terminationStatus))"); throw Fail("krok \(a[0]) przerwany (sygnał \(p.terminationStatus))") }
             if p.terminationStatus != 0 { log("BŁĄD: krok \(a[0]) zakończony z kodem \(p.terminationStatus)"); throw Fail("krok \(a[0]) zakończony z kodem \(p.terminationStatus)") }
         }
@@ -52,6 +81,7 @@ enum Pipeline {
         }
         for (name, a) in steps {
             let mark = "\(D)/.done_\(name)"
+            if name == "sample" && Samples.of(D) == nil { continue }            // zwykłe miejsce: bez kroku przykładu
             if name == "models" ? ModelStore.ready : FileManager.default.fileExists(atPath: mark) { log("pominięty (zrobiony): \(name)"); continue }
             log("START \(name)"); let t0 = Date()
             try sub(a)
@@ -80,7 +110,7 @@ enum Cleanup {
     /// Usuwa zbędne dane; zwraca liczbę zwolnionych bajtów. Także: wynik treningu (i dawne splat.ply, splat_10000.ply) do biblioteki.
     @discardableResult static func run(_ D: String) -> Int64 {
         let fm = FileManager.default
-        if fm.fileExists(atPath: "\(D)/.done_train"), Result.find(D) != nil {   // gotowy wynik -> biblioteka ~/Memorooms (Library.publish)
+        if fm.fileExists(atPath: "\(D)/.done_train"), Result.find(D) != nil {   // gotowy wynik -> biblioteka ~/Movies/Memorooms (Library.publish)
             do { if let u = try Library.publish(D: D) { print("w bibliotece: \(u.path)") } } catch { print("BŁĄD: przeniesienie do biblioteki: \(error)") }
         }
         if ProcessInfo.processInfo.environment["LIVESPLAT_KEEP"] == "1" { return 0 }

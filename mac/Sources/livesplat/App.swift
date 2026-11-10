@@ -59,6 +59,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
+
+    /// Zamknięcie w trakcie przetwarzania (10.11): pytanie; „Quit” zatrzymuje przebieg porządnie (jak Pause - gotowe kroki zostają,
+    /// „Continue” po ponownym uruchomieniu dokończy) i dopiero wtedy zamyka aplikację (najwyżej po 10 s).
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            guard let app, app.job.running else { return .terminateNow }
+            let a = NSAlert()
+            a.messageText = "A memory is being created"
+            a.informativeText = "If you quit now, “\(app.job.title)” stops. Everything finished so far is kept, and you can continue it the next time you open Memorooms."
+            a.addButton(withTitle: "Keep Working"); a.addButton(withTitle: "Quit")
+            guard a.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            var replied = false
+            func reply() { if !replied { replied = true; NSApp.reply(toApplicationShouldTerminate: true) } }
+            app.job.afterStop = { reply() }
+            app.job.stop()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { reply() }
+            return .terminateLater
+        }
+    }
     func applicationWillTerminate(_ n: Notification) { MainActor.assumeIsolated { app?.job.stop() } }
 }
 
@@ -76,7 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // MARK: - miejsca
 
-/// Wspomnienie: gotowy splat w bibliotece (file, ~/Memorooms; nazwa pliku = nazwa) i folder roboczy dir (nagranie, przebieg,
+/// Wspomnienie: gotowy splat w bibliotece (file, ~/Movies/Memorooms; nazwa pliku = nazwa) i folder roboczy dir (nagranie, przebieg,
 /// miniatura, ustawienia podglądu: Places/<folder>; splat spoza aplikacji: Imported/<plik>). W trakcie przetwarzania tylko folder.
 struct Place: Identifiable, Equatable {
     let dir: URL
@@ -86,10 +105,15 @@ struct Place: Identifiable, Equatable {
     var file: URL? = nil
     var generated: Date? = nil                                                // wygenerowanie splata (memorooms.created; kafelek: data nagrania)
     var supported = true                                                      // plik biblioteki z metadanymi Memorooms (splaty z innych programów: nie)
+    var credit: String? = nil                                                 // memorooms.credit z nagłówka (przykład, także kopia od kogoś)
     var done: Bool { file != nil || Result.find(dir.path) != nil }
     /// Splat: plik biblioteki; dawne miejsca jeszcze nieprzeniesione - splat/<nazwa>.ply w folderze (Result).
     var splat: String { file?.path ?? Result.find(dir.path) ?? Result.path(dir.path) }
     var thumb: URL { dir.appendingPathComponent("thumb.jpg") }
+    /// Przykład Zip-NeRF, z którego powstało wspomnienie (place.json "sample"), inaczej nil.
+    var sample: Samples.Item? { Samples.of(dir.path) }
+    /// Wspomnienie z przykładu (folder roboczy z "sample" albo plik z memorooms.credit) - nie własne nagranie.
+    var isSample: Bool { credit != nil || sample != nil }
     /// Poziomy kąt widzenia filmu (°) z obiektywu zmierzonego przez COLMAP (video.json po kroku 3); wcześniej nil (jest tylko założone 95°).
     var fieldOfView: Double? {
         guard FileManager.default.fileExists(atPath: dir.path + "/.done_colmap"),
@@ -102,12 +126,14 @@ struct Place: Identifiable, Equatable {
     static let narrowNote = "This video was filmed with the 1× camera. It will still work, but the 0.5× camera usually captures more of the room."
 
     var video: String? {
-        if let i = (try? Data(contentsOf: dir.appendingPathComponent("place.json"))).flatMap({ try? JSONDecoder().decode(PlaceInfo.self, from: $0) }) { return i.video }
-        return (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("video.json")))).flatMap { ($0 as? [String: Any])?["source"] as? String }
+        let v = (try? Data(contentsOf: dir.appendingPathComponent("place.json"))).flatMap({ try? JSONDecoder().decode(PlaceInfo.self, from: $0) })?.video
+            ?? (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("video.json")))).flatMap { ($0 as? [String: Any])?["source"] as? String }
+        return v.map { Paths.relocate($0, D: dir.path) }
     }
 }
 
-struct PlaceInfo: Codable { let title: String; let video: String; let created: Date }
+/// sample: id przykładu Zip-NeRF; allFrames: wszystkie klatki są kluczowe (przykłady, foldery zdjęć - bez wyboru najostrzejszej, Masks.allFrames).
+struct PlaceInfo: Codable { var title: String; let video: String; let created: Date; var sample: String? = nil; var allFrames: Bool? = nil }
 
 enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) }
 
@@ -115,6 +141,11 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
     @Published var screen = Screen.home
     @Published var places = [Place]()
     @Published var notice: String? = nil
+    /// Przykłady usunięte z siatki przez użytkownika (UserDefaults; nie wracają).
+    @Published var hiddenSamples = Set(UserDefaults.standard.stringArray(forKey: "hiddenSamples") ?? []) {
+        didSet { UserDefaults.standard.set(Array(hiddenSamples).sorted(), forKey: "hiddenSamples") }
+    }
+    @Published var copying = false                                         // kopiowanie wybranego filmu do folderu miejsca (start)
     let job = Job()
     let peer = PeerReceiver()                                                 // odbiór nagrań z iPhone'a (Peer.swift)
 
@@ -187,14 +218,14 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         for (f, m, fileMade) in files {
             let title = f.deletingPathExtension().lastPathComponent, made = m.recorded ?? m.created ?? fileMade   // na kafelku: data nagrania
             if let id = m.id, owner[id] == f {
-                claimed.insert(id); out.append(Place(dir: Brand.places.appendingPathComponent(id), title: title, created: made, file: f, generated: m.created))
+                claimed.insert(id); out.append(Place(dir: Brand.places.appendingPathComponent(id), title: title, created: made, file: f, generated: m.created, credit: m.credit))
             } else {                                                           // kopia, od kogoś innego (bez folderu roboczego) albo z innego programu
                 let d = Brand.imported.appendingPathComponent(f.lastPathComponent)
                 if let id = m.id, owner[id] != nil, !fm.fileExists(atPath: d.appendingPathComponent("thumb.jpg").path) {
                     try? fm.createDirectory(at: d, withIntermediateDirectories: true)
                     try? fm.copyItem(at: Brand.places.appendingPathComponent(id).appendingPathComponent("thumb.jpg"), to: d.appendingPathComponent("thumb.jpg"))
                 }
-                out.append(Place(dir: d, title: title, created: made, file: f, generated: m.created, supported: m.start != nil))
+                out.append(Place(dir: d, title: title, created: made, file: f, generated: m.created, supported: m.start != nil, credit: m.credit))
             }
         }
         for base in [Brand.places, Brand.legacy] {
@@ -218,21 +249,53 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         screen = .chosen(u)
     }
 
-    /// Nowe miejsce z filmu: folder, miniatura, opis; start przetwarzania.
+    /// Nowe miejsce z filmu: folder, miniatura, opis; start przetwarzania. Film (albo folder zdjęć) kopiowany do <miejsce>/capture
+    /// (10.11, piaskownica: dostęp do wybranego pliku wygasa z zamknięciem aplikacji, a kroki przebiegu to osobne procesy; na tym samym
+    /// dysku APFS kopia to klon - bez zajmowania miejsca). Zostaje jak nagrania z iPhone'a (ponowne przetworzenie).
     func start(_ video: URL) {
-        let title = Thumbs.title(video)
+        if busy("start this one") { return }
+        let title = Thumbs.title(video), fm = FileManager.default
         var d = Brand.places.appendingPathComponent(title), k = 2
-        while FileManager.default.fileExists(atPath: d.path) { d = Brand.places.appendingPathComponent("\(title) \(k)"); k += 1 }
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        try? JSONEncoder().encode(PlaceInfo(title: title, video: video.path, created: Date())).write(to: d.appendingPathComponent("place.json"))
+        while fm.fileExists(atPath: d.path) { d = Brand.places.appendingPathComponent("\(title) \(k)"); k += 1 }
+        let cap = d.appendingPathComponent("capture"), local = cap.appendingPathComponent(video.lastPathComponent)
+        try? fm.createDirectory(at: cap, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(PlaceInfo(title: title, video: local.path, created: Date(), allFrames: Thumbs.isFolder(video) ? true : nil)).write(to: d.appendingPathComponent("place.json"))
         Thumbs.save(video, to: d.appendingPathComponent("thumb.jpg"))
+        let p = place(d); reload()
+        screen = .working(p); copying = true
+        Task.detached {
+            let ok = (try? FileManager.default.copyItem(at: video, to: local)) != nil
+            await MainActor.run {
+                self.copying = false
+                if ok { self.job.start(video: local, dir: d) } else { self.job.failedStep = "frames" }
+            }
+        }
+    }
+
+    /// Nowe miejsce z przykładu Zip-NeRF: folder z place.json ("sample") i miniaturą; film pobiera pierwszy krok przebiegu (Samples.run).
+    /// Trwa przetwarzanie (tu albo w innej kopii aplikacji): komunikat zamiast drugiego naraz.
+    func busy(_ what: String) -> Bool {
+        guard job.running || Pipeline.busy() else { return false }
+        notice = "Another memory is being created right now. You can \(what) when it's done."; return true
+    }
+
+    func startSample(_ s: Samples.Item) {
+        if busy("try the sample") { return }
+        let fm = FileManager.default, title = "\(s.title) (sample)"
+        var d = Brand.places.appendingPathComponent("sample-\(s.id)"), k = 2
+        while fm.fileExists(atPath: d.path) { d = Brand.places.appendingPathComponent("sample-\(s.id) \(k)"); k += 1 }
+        let video = d.appendingPathComponent("capture/video.mov")
+        try? fm.createDirectory(at: video.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(PlaceInfo(title: title, video: video.path, created: Date(), sample: s.id, allFrames: true)).write(to: d.appendingPathComponent("place.json"))
+        if let t = Samples.thumb(s.id) { try? fm.copyItem(at: t, to: d.appendingPathComponent("thumb.jpg")) }
         let p = place(d); reload()
         screen = .working(p); job.start(video: video, dir: d)
     }
 
     /// Dokończenie przerwanego miejsca (gotowe kroki pomijane).
     func resume(_ p: Place) {
-        guard let v = p.video, FileManager.default.fileExists(atPath: v) else { job.failedStep = "frames"; screen = .working(p); return }
+        if busy("continue “\(p.title)”") { return }
+        guard let v = p.video, FileManager.default.fileExists(atPath: v) || p.sample != nil else { job.failedStep = "frames"; screen = .working(p); return }   // przykład: film pobiera krok "sample"
         screen = .working(p); job.start(video: URL(fileURLWithPath: v), dir: p.dir)
     }
 
@@ -256,7 +319,10 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
             }
         }
         if fm.fileExists(atPath: p.dir.appendingPathComponent("place.json").path) {
-            try? JSONEncoder().encode(PlaceInfo(title: t, video: p.video ?? "", created: p.created)).write(to: p.dir.appendingPathComponent("place.json"))
+            let pj = p.dir.appendingPathComponent("place.json")                // tylko nazwa; reszta (sample, allFrames) bez zmian
+            var info = (try? Data(contentsOf: pj)).flatMap { try? JSONDecoder().decode(PlaceInfo.self, from: $0) } ?? PlaceInfo(title: t, video: p.video ?? "", created: p.created)
+            info.title = t
+            try? JSONEncoder().encode(info).write(to: pj)
         }
         reload()
     }
@@ -328,7 +394,7 @@ enum Thumbs {
     /// Etap widoczny dla użytkownika: nazwa, opis, symbol, kroki pipeline'u.
     struct Stage { let title: String; let detail: String; let symbol: String; let steps: [String] }
     // wagi = typowy czas kroku (s, IMG_0912; colmap bez programu COLMAP od 6.11: SIFT GPU + nasz mapper) - do łącznego postępu i czasu do końca
-    static let plan: [(String, Double)] = [("models", 120), ("frames", 10), ("masks", 75), ("colmap", 250), ("scale", 3), ("session", 15), ("depth", 300), ("split", 9),
+    static let plan: [(String, Double)] = [("sample", 60), ("models", 120), ("frames", 10), ("masks", 75), ("colmap", 250), ("scale", 3), ("session", 15), ("depth", 300), ("split", 9),
                                           ("depth_cons", 20), ("init", 105), ("train", 790)]
     // skalowanie wag do nagrania (9.11, z przebiegów IMG_0912/0935, ios-1806, ios-1143): kroki poza treningiem ~ długość filmu (wagi planu dla
     // REF_SECONDS s filmu), trening ~ liczba kroków (Trainer.steps z liczby klatek; ~KEYS_PER_SECOND klatek kluczowych na sekundę filmu)
@@ -338,12 +404,12 @@ enum Thumbs {
         let n = frames ?? Int(seconds * KEYS_PER_SECOND)
         var w = [String: Double]()
         for (id, base) in plan {
-            w[id] = id == "models" ? base : id == "train" ? Double(Trainer.steps(frames: max(1, n))) * TRAIN_STEP_SECONDS : max(1, base * seconds / REF_SECONDS)
+            w[id] = id == "models" || id == "sample" ? base : id == "train" ? Double(Trainer.steps(frames: max(1, n))) * TRAIN_STEP_SECONDS : max(1, base * seconds / REF_SECONDS)
         }
         return w
     }
     /// Szacowany czas całego przebiegu (s, bez pobierania modeli).
-    static func estimate(seconds: Double, frames: Int? = nil) -> Double { weights(seconds: seconds, frames: frames).filter { $0.key != "models" }.values.reduce(0, +) }
+    static func estimate(seconds: Double, frames: Int? = nil) -> Double { weights(seconds: seconds, frames: frames).filter { $0.key != "models" && $0.key != "sample" }.values.reduce(0, +) }
     private var seconds: Double? = nil
     /// Wagi kroków do tego nagrania (postęp i czas do końca); frames: liczba klatek treningowych, gdy już znana (split.json).
     func rescale(seconds s: Double, frames: Int? = nil) {
@@ -357,6 +423,7 @@ enum Thumbs {
     }
     /// Etap "Getting ready" widoczny tylko, gdy modele trzeba pobrać (krok "models" pominięty = etap ukryty, WorkingView).
     static let stages = [
+        Stage(title: "Downloading the sample", detail: "A video made from the Zip-NeRF dataset by Google Research. Not recorded by Memorooms.", symbol: "arrow.down.circle", steps: ["sample"]),
         Stage(title: "Getting ready", detail: "Downloading the machine vision models. Only needed this once.", symbol: "arrow.down.circle", steps: ["models"]),
         Stage(title: "Watching your video", detail: "Picking the sharpest moments and leaving out people.", symbol: "film", steps: ["frames", "masks"]),
         Stage(title: "Retracing your steps", detail: "Working out where you stood and where you looked.", symbol: "figure.walk", steps: ["colmap", "scale", "session"]),
@@ -374,6 +441,12 @@ enum Thumbs {
     /// Czy przebieg dotyczy tego miejsca (porównanie ścieżek: URL folderu ma końcowe „/” albo nie, zależnie od tego, czy folder już istniał).
     func isFor(_ p: Place) -> Bool { dir.map { $0.standardizedFileURL.path == p.dir.standardizedFileURL.path } ?? false }
     var onFinish: ((Bool) -> Void)? = nil
+    var afterStop: (() -> Void)? = nil                                       // po zakończeniu procesu (zamykanie aplikacji w trakcie)
+    /// Nazwa wspomnienia w toku (place.json), do komunikatów.
+    var title: String {
+        guard let d = dir else { return "this memory" }
+        return (try? Data(contentsOf: d.appendingPathComponent("place.json"))).flatMap { try? JSONDecoder().decode(PlaceInfo.self, from: $0) }?.title ?? d.lastPathComponent
+    }
     var startFrac = 0.0
     private var proc: Process? = nil
     private var buf = Data()
@@ -390,7 +463,12 @@ enum Thumbs {
         return st.reduce(0) { $0 + $1.weight * ($1.state == .done || $1.state == .skipped ? 1 : $1.frac) } / w
     }
     /// Krok zrobiony: znacznik w folderze miejsca; modele - wspólne dla wszystkich miejsc.
-    static func finished(_ id: String, _ d: URL) -> Bool { id == "models" ? ModelStore.ready : FileManager.default.fileExists(atPath: d.path + "/.done_\(id)") }
+    static func finished(_ id: String, _ d: URL) -> Bool {
+        if id == "sample" && Samples.of(d.path) == nil { return true }        // zwykłe miejsce: krok przykładu nie dotyczy
+        return id == "models" ? ModelStore.ready : FileManager.default.fileExists(atPath: d.path + "/.done_\(id)")
+    }
+    /// Krok, który w tym miejscu nie występuje albo nie zostawia znacznika (modele, przykład w zwykłym miejscu): „pominięty”, nie „zrobiony”.
+    static func skippable(_ id: String, _ d: URL) -> Bool { id == "models" || (id == "sample" && Samples.of(d.path) == nil) }
 
     func stageState(_ s: Stage) -> State {
         let st = steps.filter { s.steps.contains($0.id) }
@@ -404,6 +482,7 @@ enum Thumbs {
     var problem: (String, String)? {
         guard let f = failedStep else { return nil }
         switch f {
+        case "sample": return ("We couldn't download the sample.", "Check your internet connection and try again. What's already downloaded is kept.")
         case "models": return ("We couldn't download what's needed.", "Memorooms downloads its machine vision models the first time it makes a memory. Check your internet connection and try again.")
         case "frames": return ("We couldn't open this video.", "Try another video file, or record a new one with your phone's camera app.")
         case "colmap", "scale", "session":
@@ -424,7 +503,7 @@ enum Thumbs {
     func show(_ d: URL) {
         guard !running else { return }
         dir = d; log = []; started = nil
-        for i in steps.indices { steps[i].state = Job.finished(steps[i].id, d) ? (steps[i].id == "models" ? .skipped : .done) : .pending; steps[i].frac = 0 }
+        for i in steps.indices { steps[i].state = Job.finished(steps[i].id, d) ? (Job.skippable(steps[i].id, d) ? .skipped : .done) : .pending; steps[i].frac = 0 }
         let run = (try? String(contentsOfFile: d.path + "/run.log", encoding: .utf8)) ?? ""
         var failed: String? = nil
         for l in run.split(separator: "\n") {
@@ -438,7 +517,8 @@ enum Thumbs {
         guard !running else { return }
         dir = d; log = []; failedStep = nil
         let known = Job.trainFrames(d)
-        Task { [weak self] in let s = await Thumbs.duration(video); self?.rescale(seconds: s, frames: known ?? Thumbs.frames(video, seconds: s)) }   // wagi do długości nagrania
+        if let smp = Samples.of(d.path), !FileManager.default.fileExists(atPath: video.path) { rescale(seconds: smp.seconds, frames: known ?? Int(smp.seconds * 5)) }   // przykład: film jeszcze niepobrany (5 kl./s)
+        else { Task { [weak self] in let s = await Thumbs.duration(video); self?.rescale(seconds: s, frames: known ?? Thumbs.frames(video, seconds: s)) } }   // wagi do długości nagrania
         for i in steps.indices {
             steps[i].state = Job.finished(steps[i].id, d) ? .skipped : .pending; steps[i].frac = 0
         }
@@ -465,15 +545,17 @@ enum Thumbs {
     /// Zatrzymanie całego drzewa procesów: przebieg -> proces kroku -> COLMAP (od liści, żeby nic nie zostało osierocone).
     func stop() {
         guard let p = proc, p.isRunning else { return }
-        func children(_ pid: Int32) -> [Int32] {
-            let k = Process(), o = Pipe(); k.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep"); k.arguments = ["-P", "\(pid)"]; k.standardOutput = o
-            guard (try? k.run()) != nil else { return [] }
-            k.waitUntilExit()
-            return String(decoding: o.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: "\n").compactMap { Int32($0) }
+        func children(_ pid: Int32) -> [Int32] {                             // libproc (bez /usr/bin/pgrep: piaskownica)
+            var buf = [pid_t](repeating: 0, count: 256)
+            let n = proc_listchildpids(pid, &buf, Int32(buf.count * MemoryLayout<pid_t>.size))
+            return n > 0 ? Array(buf.prefix(Int(n))) : []
         }
         func tree(_ pid: Int32) -> [Int32] { children(pid).flatMap { tree($0) } + [pid] }
         stopping = true
-        for pid in tree(p.processIdentifier) { kill(pid, SIGTERM) }
+        // przebieg sam zatrzymuje bieżący krok i zapisuje „PRZERWANE” (Pipeline.run, SIGTERM); po 5 s resztki drzewa siłą
+        let top = p.processIdentifier, all = tree(top)
+        kill(top, SIGTERM)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { for pid in all where kill(pid, 0) == 0 { kill(pid, SIGKILL) } }
     }
 
     private func feed(_ data: Data) {
@@ -512,6 +594,7 @@ enum Thumbs {
         }
         stopping = false
         onFinish?(ok)
+        afterStop?(); afterStop = nil
     }
 }
 
@@ -550,12 +633,11 @@ struct RootView: View {
 }
 
 /// Ekran główny (8.11, przeprojektowany): belka tytułowa okna („How to Record”),
-/// pasek stanu odbioru, siatka miejsc na całą szerokość albo pusty ekran przy pierwszym uruchomieniu; film można upuścić na całe okno.
+/// siatka miejsc na całą szerokość (na końcu przykłady Zip-NeRF, SampleCard); film można upuścić na całe okno.
 struct HomeView: View {
     @EnvironmentObject var app: AppModel
     @EnvironmentObject var peer: PeerReceiver
     @State var dropping = false
-    @State var showTips = false
     var scroll = true                                                         // false: bez przewijania (zrzut diagnostyczny)
 
     var body: some View {
@@ -584,32 +666,82 @@ struct HomeView: View {
             .popover(isPresented: show, arrowEdge: .bottom) { TipsView().padding(20).frame(width: 560) }
     }
 
-    @ViewBuilder var content: some View {
-        if app.places.isEmpty && peer.incoming == nil { EmptyHome(showTips: $showTips).frame(maxWidth: .infinity).padding(.top, 80) }
-        else { PlacesGrid().padding(.horizontal, 32).padding(.vertical, 28) }
+    /// Zawsze siatka kafelków (10.11: bez osobnego ekranu powitalnego; przykłady Zip-NeRF na końcu).
+    var content: some View { PlacesGrid().padding(.horizontal, 32).padding(.vertical, 28) }
+}
+
+/// Przykład Zip-NeRF do pobrania (10.11): miniatura z plakietką „Sample”, kliknięcie - okno z informacją, skąd film (nie nasze nagranie),
+/// rozmiarem i czasem, potem pobranie i zwykłe przetwarzanie (AppModel.startSample).
+struct SampleCard: View {
+    @EnvironmentObject var app: AppModel
+    let sample: Samples.Item
+    @State var hovered = false
+    @State var asking = false
+    @State var deleting = false
+    var body: some View {
+        Button { asking = true } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                Color.secondary.opacity(0.12).aspectRatio(4 / 3, contentMode: .fit)
+                    .overlay { if let u = Samples.thumb(sample.id), let im = NSImage(contentsOf: u) { Image(nsImage: im).resizable().scaledToFill() } }
+                    .overlay(alignment: .topLeading) { SampleBadge().padding(8) }
+                    .overlay(alignment: .bottomTrailing) {
+                        Label("Try it", systemImage: "arrow.down.circle.fill").font(.callout.weight(.semibold))
+                            .padding(.horizontal, 10).padding(.vertical, 5).background(.regularMaterial, in: Capsule()).padding(8).opacity(hovered ? 1 : 0)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(hovered ? 0.25 : 0.08), lineWidth: 1))
+                    .shadow(color: .black.opacity(hovered ? 0.18 : 0.08), radius: hovered ? 10 : 4, y: hovered ? 4 : 2)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(sample.title).font(.body.weight(.semibold)).lineLimit(1)
+                    Text("Sample from Zip-NeRF · Google Research").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help(Samples.notOurs)
+        .contextMenu { remove }
+        .overlay(alignment: .topTrailing) {                                    // jak „…” na kafelkach wspomnień
+            if hovered {
+                Menu { remove } label: { Image(systemName: "ellipsis").font(.body.weight(.bold)).frame(width: 26, height: 26) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .background(.regularMaterial, in: Circle()).padding(8)
+            }
+        }
+        .onHover { hovered = $0 }
+        .animation(.easeOut(duration: 0.15), value: hovered)
+        .popover(isPresented: $asking, arrowEdge: .bottom) { ask }
+        .confirmationDialog("Delete the “\(sample.title)” sample?", isPresented: $deleting) {
+            Button("Delete", role: .destructive) { app.hiddenSamples.insert(sample.id) }
+        } message: { Text("It won't be shown here again.") }
+    }
+
+    var remove: some View { Button("Delete…", role: .destructive) { deleting = true } }   // jak „Delete…” wspomnień: z potwierdzeniem
+
+    var ask: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Try the \(sample.title) sample").font(.headline)
+            Text(Samples.notOurs).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 14) {
+                Link("Zip-NeRF project", destination: Samples.projectURL)
+                Link("CC BY 4.0 license", destination: Samples.licenseURL)
+            }.font(.callout)
+            Text("Memorooms downloads the video (\(sample.sizeText)) and then makes a memory from it on your Mac."
+                 + (ModelStore.ready ? "" : " The first time, it also downloads its machine vision models (\(ModelStore.sizeText))."))
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel") { asking = false }.keyboardShortcut(.cancelAction)
+                Button("Download and Make Memory") { asking = false; app.startSample(sample) }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18).frame(width: 420)
     }
 }
 
-struct EmptyHome: View {
-    @EnvironmentObject var app: AppModel
-    @EnvironmentObject var peer: PeerReceiver
-    @Binding var showTips: Bool
+/// Plakietka „Sample” na kafelku przykładu i wspomnienia z niego (nie nasze nagranie).
+struct SampleBadge: View {
     var body: some View {
-        VStack(spacing: 18) {
-            Image(systemName: "iphone.and.arrow.forward").font(.system(size: 54, weight: .light)).foregroundStyle(.tint)
-            Text("Make your first memory").font(.title.weight(.semibold))
-            Text(Brand.tagline + "\nRecord a room with the Memorooms app on your iPhone and send it to this Mac.")
-                .font(.body).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460)
-            HStack(spacing: 12) {
-                if !peer.on {
-                    Button { app.receive(true) } label: { Label("Receive from iPhone", systemImage: "iphone.radiowaves.left.and.right") }.buttonStyle(.borderedProminent)
-                }
-                Button { if let u = pickVideo() { app.choose(u) } } label: { Label("Import…", systemImage: "square.and.arrow.down") }.help("A video of a room, or a folder of photos taken in order")
-            }.controlSize(.large)
-            if peer.on { ReadyForiPhone() }
-            Button("How to record a good video") { showTips = true }.buttonStyle(.link)
-                .popover(isPresented: $showTips, arrowEdge: .bottom) { TipsView().padding(20).frame(width: 560) }
-        }
+        Text("Sample").font(.caption.weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 3).background(.regularMaterial, in: Capsule())
     }
 }
 
@@ -653,16 +785,22 @@ struct PlacesGrid: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("Memories").font(.title2.weight(.semibold))
-                Text("\(app.places.count)").font(.title3).foregroundStyle(.tertiary)
+                if !app.places.isEmpty { Text("\(app.places.count)").font(.title3).foregroundStyle(.tertiary) }
                 Spacer()
                 HomeView.tipsButton($showTips)
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 230, maximum: 320), spacing: 22)], alignment: .leading, spacing: 26) {
                 // odbiór włączony: kafelek „+” czeka na iPhone'a, aż użytkownik kliknie go znowu (wtedy odbiór się wyłącza)
-                Button { if peer.on { if peer.incoming == nil { app.receive(false) } } else { adding = true } } label: {
-                    NewCard(hovered: hovered == NewCard.id, waiting: peer.on, problem: peer.problem)
-                }.buttonStyle(.plain).help(peer.on ? "Click to stop receiving from your iPhone" : "")
+                Button {
+                    if peer.denied { PeerReceiver.openSettings() }                     // brak zgody na sieć lokalną: do Ustawień
+                    else if peer.on { if peer.incoming == nil { app.receive(false) } } else { adding = true }
+                } label: {
+                    NewCard(hovered: hovered == NewCard.id, waiting: peer.on, problem: peer.problem, denied: peer.denied)
+                }.buttonStyle(.plain).help(peer.denied ? PeerReceiver.deniedText : peer.on ? "Click to stop receiving from your iPhone" : "")
                     .onHover { h in if h { hovered = NewCard.id } else if hovered == NewCard.id { hovered = nil } }
+                    .overlay(alignment: .topTrailing) {                                // brak zgody: rezygnacja z odbioru (kafelek wraca do „+”)
+                        if peer.denied { Button("Cancel") { app.receive(false) }.controlSize(.small).padding(8) }
+                    }
                     .popover(isPresented: $adding, arrowEdge: .bottom) { sources }
                 if let i = peer.incoming, !app.places.contains(where: { $0.dir.lastPathComponent == i.session }) { IncomingCard(incoming: i) }
                 ForEach(app.places) { p in
@@ -678,6 +816,10 @@ struct PlacesGrid: View {
                         }
                         .onHover { h in if h { hovered = p.id } else if hovered == p.id { hovered = nil } }
                 }
+                // na końcu: przykłady Zip-NeRF do pobrania - zawsze (także obok własnych wspomnień), poza dodanymi i usuniętymi przez użytkownika
+                // („Delete…” na kafelku przykładu)
+                let added = Set(app.places.compactMap { $0.sample?.id })
+                ForEach(Samples.all.filter { !added.contains($0.id) && !app.hiddenSamples.contains($0.id) }) { SampleCard(sample: $0) }
             }
         }
         .alert("Rename Memory", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -728,6 +870,7 @@ struct NewCard: View {
     var hovered = false
     var waiting = false                                                       // odbiór włączony: „Ready for your iPhone”
     var problem: String? = nil
+    var denied = false                                                        // brak zgody na sieć lokalną: kliknięcie otwiera Ustawienia
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Color.accentColor.opacity(hovered || waiting ? 0.10 : 0.05).aspectRatio(4 / 3, contentMode: .fit)
@@ -736,15 +879,16 @@ struct NewCard: View {
                         VStack(spacing: 10) {
                             Image(systemName: problem == nil ? "iphone.radiowaves.left.and.right" : "exclamationmark.triangle").font(.system(size: 34, weight: .light))
                                 .foregroundStyle(.tint).symbolEffect(.variableColor.iterative, isActive: problem == nil)
-                            Text(problem ?? "Open Memorooms on your iPhone\nand tap Send").font(.caption).multilineTextAlignment(.center).foregroundStyle(.secondary)
-                            Text("Click to stop").font(.caption2).foregroundStyle(.tertiary).opacity(hovered ? 1 : 0)
+                            Text(denied ? "Turn on Memorooms in\nPrivacy & Security › Local Network" : problem ?? "Open Memorooms on your iPhone\nand tap Send")
+                                .font(.caption).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                            Text(denied ? "Click to open Privacy & Security" : "Click to stop").font(.caption2).foregroundStyle(denied ? .secondary : .tertiary).opacity(hovered || denied ? 1 : 0)
                         }.padding(12)
                     } else { Image(systemName: "plus").font(.system(size: 40, weight: .light)).foregroundStyle(.tint) }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.accentColor.opacity(hovered ? 0.6 : 0.35), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
             VStack(alignment: .leading, spacing: 4) {
-                Text(waiting ? "Ready for your iPhone" : "New memory").font(.body.weight(.semibold))
+                Text(denied ? "Allow local network access" : waiting ? "Ready for your iPhone" : "New memory").font(.body.weight(.semibold))
                 Text(waiting ? "This Mac shows up as “\(Host.current().localizedName ?? "Mac")”" : "From your iPhone, a video or photos").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }
@@ -779,18 +923,6 @@ struct IncomingCard: View {
     }
 }
 
-/// Stan odbioru na pustym ekranie startowym (odbiór włączony).
-struct ReadyForiPhone: View {
-    @EnvironmentObject var peer: PeerReceiver
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: peer.problem == nil ? "iphone.radiowaves.left.and.right" : "exclamationmark.triangle").foregroundStyle(.tint)
-                .symbolEffect(.variableColor.iterative, isActive: peer.problem == nil)
-            Text(peer.problem ?? "Ready for your iPhone: open Memorooms on your iPhone and tap Send.").foregroundStyle(.secondary)
-        }.font(.callout)
-    }
-}
-
 struct PlaceCard: View {
     let place: Place
     let busy: Bool
@@ -802,6 +934,7 @@ struct PlaceCard: View {
                     if let im = NSImage(contentsOf: place.thumb) { Image(nsImage: im).resizable().scaledToFill() }
                     else { Image(systemName: place.supported ? "photo" : "questionmark.square.dashed").font(.largeTitle).foregroundStyle(.tertiary) }
                 }
+                .overlay(alignment: .topLeading) { if place.isSample { SampleBadge().padding(8).help(Samples.notOurs) } }
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(hovered ? 0.25 : 0.08), lineWidth: 1))
                 .shadow(color: .black.opacity(hovered ? 0.18 : 0.08), radius: hovered ? 10 : 4, y: hovered ? 4 : 2)
@@ -853,10 +986,11 @@ struct ChosenView: View {
                 Button { app.start(video) } label: { Label("Start", systemImage: "play.fill").padding(.horizontal, 18).padding(.vertical, 4) }
                     .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
             }
-            Button("Back") { app.screen = .home }.buttonStyle(.link)
             Spacer()
         }
         .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topLeading) { BackToMemories { app.screen = .home }.keyboardShortcut(.cancelAction).padding(.leading, 16).padding(.top, 34) }
         .task(id: video) {
             seconds = await Thumbs.duration(video)
             if Thumbs.isFolder(video) {
@@ -872,6 +1006,12 @@ struct ChosenView: View {
     }
 }
 
+/// Powrót do siatki wspomnień: zawsze ten sam przycisk w lewym górnym rogu (podgląd, tworzenie, wybrany film).
+struct BackToMemories: View {
+    let action: () -> Void
+    var body: some View { Button(action: action) { Label("My memories", systemImage: "chevron.left") }.buttonStyle(.borderless) }
+}
+
 struct WorkingView: View {
     @EnvironmentObject var app: AppModel
     @EnvironmentObject var job: Job
@@ -880,6 +1020,12 @@ struct WorkingView: View {
     var body: some View {
         HStack(spacing: 0) {
             FramesShow(place: place).frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                .overlay(alignment: .top) {                                    // „‹ My memories” jak w podglądzie wspomnienia (Preview.swift)
+                    HStack { BackToMemories { app.reload(); app.screen = .home }; Spacer() }
+                        .padding(.horizontal, 16).padding(.top, 34).padding(.bottom, 10)
+                        .background(LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .top, endPoint: .bottom))
+                        .foregroundStyle(.white)
+                }
             // panel przewijany: rozwinięte szczegóły nie powiększają okna
             GeometryReader { g in ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 22) {
@@ -888,7 +1034,7 @@ struct WorkingView: View {
                     Text(place.title).foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 18) {
-                    ForEach(Job.stages.filter { s in s.steps != ["models"] || job.steps.first { $0.id == "models" }?.state != .skipped }, id: \.title) { s in StageRow(stage: s) }
+                    ForEach(Job.stages.filter { s in !s.steps.allSatisfy { id in ["models", "sample"].contains(id) && job.steps.first { $0.id == id }?.state == .skipped } }, id: \.title) { s in StageRow(stage: s) }
                 }
                 if place.narrowLens { LensNote() }
                 if !job.running && !ModelStore.ready { ModelsNote() }               // przed pierwszym przebiegiem (nagranie z iPhone'a nie przechodzi przez ChosenView)
@@ -896,7 +1042,6 @@ struct WorkingView: View {
                     Text(pr.1).fixedSize(horizontal: false, vertical: true)
                     HStack {
                         Button(job.failedStep == "stopped" ? "Continue" : "Try again") { app.resume(place) }.buttonStyle(.borderedProminent)
-                        Button("Back to my memories") { app.reload(); app.screen = .home }
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
@@ -908,7 +1053,6 @@ struct WorkingView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
                         Button("Pause") { job.stop() }
-                        Button("Back to my memories") { app.reload(); app.screen = .home }.buttonStyle(.link)
                     }
                 }
                 Spacer()
@@ -981,7 +1125,7 @@ struct DetailsView: View {
 
 /// Raport przebiegu miejsca: kroki (nazwa po angielsku, czas albo stan) z run.log, błąd, końcówka dziennika, tekst do skopiowania.
 struct RunReport {
-    static let names = ["models": "Downloading tools", "frames": "Reading the video", "masks": "Leaving out people", "colmap": "Retracing camera movement", "scale": "Working out the size",
+    static let names = ["sample": "Downloading the sample", "models": "Downloading tools", "frames": "Reading the video", "masks": "Leaving out people", "colmap": "Retracing camera movement", "scale": "Working out the size",
                         "session": "Preparing frames", "depth": "Measuring distances", "split": "Checking frame quality", "depth_cons": "Making distances agree",
                         "init": "Building a first draft", "train": "Refining the room"]
     var steps = [(String, String, String)]()                                  // (krok, nazwa, czas / stan)

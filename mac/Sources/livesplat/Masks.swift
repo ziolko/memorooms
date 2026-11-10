@@ -17,6 +17,14 @@ enum Masks {
         return (max(1, Int((rate / KEY_RATE).rounded())), max(1, Int((rate * WIN_S).rounded())))
     }
     static let THR = 0.5, DIL = 19
+    /// Wszystkie klatki kluczowe, bez wyboru (10.11): jawnie w place.json ("allFrames": przykłady Zip-NeRF, foldery zdjęć) albo źródło
+    /// to folder zdjęć - zamiast polegać na tempie (5 kl./s daje krok 1 tylko przypadkiem; film ze zdjęć w 8 kl./s straciłby połowę).
+    static func allFrames(_ D: String, _ video: Frames.Video) -> Bool {
+        let j = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/place.json")))) as? [String: Any]
+        if j?["allFrames"] as? Bool == true { return true }
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: Paths.relocate(video.source, D: D), isDirectory: &isDir) && isDir.boolValue
+    }
 
     struct Keyframes: Codable { let key: [Int] }
 
@@ -78,9 +86,9 @@ enum Masks {
     static func run(D: String) throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))
         let video = try JSONDecoder().decode(Frames.Video.self, from: data); let fr = video.frames
-        let (step, win) = steps(fr), key = select(fr.map { $0.sharp }, step: step, win: win)
+        let all = allFrames(D, video), (step, win) = all ? (1, 1) : steps(fr), key = select(fr.map { $0.sharp }, step: step, win: win)
         try JSONEncoder().encode(Keyframes(key: key)).write(to: URL(fileURLWithPath: "\(D)/keyframes.json"))
-        print("klatki kluczowe: \(key.count) z \(fr.count)")
+        print("klatki kluczowe: \(key.count) z \(fr.count)" + (all ? " (wszystkie: przykład albo zdjęcia)" : ""))
         try FileManager.default.createDirectory(atPath: "\(D)/masks", withIntermediateDirectories: true)
         let valid = try Image8.read("\(D)/valid.png", channels: 1)
         var padN = [Bool](repeating: false, count: 640 * 480)                   // cv2.INTER_NEAREST: piksel (3x, 3y)

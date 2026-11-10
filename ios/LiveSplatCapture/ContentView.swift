@@ -16,12 +16,16 @@ struct ContentView: View {
     @State private var picking = false
     @Environment(\.scenePhase) private var phase
     @State private var confirmCancel = false                       // „Cancel” w trakcie nagrywania: potwierdzenie (nagranie przepada)
+    @State private var cameraDenied = false                        // brak zgody na aparat: prośba o włączenie w Ustawieniach
 
     /// Cel wysyłki: wybrany komputer (tylko on, także gdy go chwilowo nie widać); bez wyboru - pierwszy znaleziony.
     private var mac: MacFinder.Mac? { chosen.isEmpty ? finder.macs.first : finder.macs.first { $0.name == chosen } }
 
     var body: some View {
         ZStack {
+            // podgląd aparatu stale w drzewie, ukryty poza nagrywaniem (10.11, awaria z TestFlight: SwiftUI zdejmował warstwę podglądu
+            // przy zmianie ekranu, gdy sesja na swojej kolejce ją podłączała - asercja w AVCaptureVideoPreviewLayer attachToFigCaptureSession)
+            CameraView(layer: rec.preview).ignoresSafeArea().opacity(rec.phase == .preparing || rec.phase == .recording ? 1 : 0).allowsHitTesting(false)
             switch rec.phase {
             case .idle where !welcomed: WelcomeView(finder: finder, chosen: $chosen, done: $welcomed)
             case .idle: startScreen
@@ -38,6 +42,24 @@ struct ContentView: View {
         .onChange(of: phase) { if phase == .active { finder.refresh() } }       // po powrocie z tła: stan Maca od nowa
         .sheet(isPresented: $tips) { TipsSheet() }
         .sheet(isPresented: $picking) { MacPicker(finder: finder, chosen: $chosen) }
+        .alert("Camera access is off", isPresented: $cameraDenied) {
+            Button("Open Settings") { openSettings() }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Memorooms needs the camera to record rooms. Turn on Camera for Memorooms in Settings.") }
+        .alert("Could not start the camera", isPresented: Binding(get: { rec.startError != nil }, set: { if !$0 { rec.startError = nil } })) {
+            Button("OK") {}
+        } message: { Text(rec.startError ?? "") }
+    }
+
+    /// Nagrywanie po sprawdzeniu zgody na aparat (pierwszy raz: systemowe pytanie; odmowa: komunikat z drogą do Ustawień).
+    private func record() {
+        rec.preferredMac = chosen
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: rec.start()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { ok in DispatchQueue.main.async { if ok { rec.start() } else { cameraDenied = true } } }
+        default: cameraDenied = true                                           // odmowa albo ograniczenie (Czas przed ekranem)
+        }
     }
 
     // MARK: start
@@ -61,7 +83,7 @@ struct ContentView: View {
                     Label("LiDAR depth is recorded too.", systemImage: "dot.radiowaves.forward").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Button { rec.preferredMac = chosen; rec.start() } label: {
+            Button { record() } label: {
                 Label("Record a room", systemImage: "record.circle").font(.title3.bold()).frame(maxWidth: .infinity).padding(.vertical, 10)
             }
             .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
@@ -73,16 +95,20 @@ struct ContentView: View {
 
     /// Komputer docelowy; stuknięcie otwiera listę komputerów w pobliżu (zmiana przed nagraniem).
     @ViewBuilder private var macRow: some View {
-        Button { finder.start(); picking = true } label: {
+        Button { if finder.denied { openSettings() } else { finder.start(); picking = true } } label: {
             VStack(spacing: 6) {
                 HStack(spacing: 8) {
-                    if !finder.searching { Image(systemName: "laptopcomputer"); Text("Connect to your Mac") }
+                    if finder.denied { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow); Text("Can't look for your Mac") }
+                    else if !finder.searching { Image(systemName: "laptopcomputer"); Text("Connect to your Mac") }
                     else if let mac { Image(systemName: "laptopcomputer"); Text("Sends to \(mac.name)") }
                     else if !chosen.isEmpty { ProgressView(); Text("Waiting for \(chosen)…") }
                     else { ProgressView(); Text("Looking for your Mac…") }
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 }
-                if mac == nil {
+                if finder.denied {
+                    Text(NetworkDenied.text + " You can also record now and send later.")
+                        .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                } else if mac == nil {
                     Text("On the Mac, open Memorooms and click “Receive from iPhone”. You can also record now and send later.")
                         .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
@@ -97,7 +123,6 @@ struct ContentView: View {
 
     private var recordingScreen: some View {
         ZStack {
-            CameraView(layer: rec.preview).ignoresSafeArea()
             VStack {
                 HStack(spacing: 8) {
                     if rec.phase == .recording { Circle().fill(.red).frame(width: 10, height: 10); Text(rec.clock).monospacedDigit() }
@@ -133,6 +158,9 @@ struct ContentView: View {
         VStack(spacing: 22) {
             Spacer()
             switch rec.phase {
+            case .waitingForMac where finder.denied:
+                NetworkDenied(detail: "The recording is kept on this iPhone and is sent as soon as access is on.")
+                Button("Discard recording", role: .destructive) { rec.discard() }
             case .waitingForMac:
                 ProgressView().controlSize(.large)
                 Text("Waiting for your Mac").font(.title2.bold())
@@ -189,6 +217,9 @@ struct WelcomeView: View {
                     Label("Connect to my Mac", systemImage: "laptopcomputer").font(.title3.bold()).frame(maxWidth: .infinity).padding(.vertical, 10)
                 }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+            } else if finder.denied {
+                NetworkDenied(detail: nil).padding(16).frame(maxWidth: .infinity)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
             } else if finder.macs.isEmpty {
                 VStack(spacing: 10) {
                     ProgressView()
@@ -245,7 +276,8 @@ struct MacPicker: View {
                 } footer: {
                     Text("A computer shows up here when Memorooms is open on it and “Receive from iPhone” is clicked. Wi‑Fi and Bluetooth must be on; the same Wi‑Fi network is not needed.")
                 }
-                if finder.macs.isEmpty { HStack { ProgressView(); Text("Looking…").foregroundStyle(.secondary) } }
+                if finder.denied { NetworkDenied(detail: nil).frame(maxWidth: .infinity).padding(.vertical, 8) }
+                else if finder.macs.isEmpty { HStack { ProgressView(); Text("Looking…").foregroundStyle(.secondary) } }
             }
             .navigationTitle("Send to")
             .toolbar { Button("Done") { dismiss() } }
@@ -258,6 +290,23 @@ struct MacPicker: View {
                 Spacer()
                 if selected { Image(systemName: "checkmark").foregroundStyle(.tint) }
             }
+        }
+    }
+}
+
+/// Ustawienia tej aplikacji (aparat, sieć lokalna).
+@MainActor func openSettings() { if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) } }
+
+/// Brak zgody na sieć lokalną: iPhone nie może szukać Maca. Po włączeniu w Ustawieniach wyszukiwanie rusza samo (powrót do aplikacji).
+struct NetworkDenied: View {
+    static let text = "Memorooms needs access to your local network to find your Mac. Turn on Local Network for Memorooms in Settings."
+    let detail: String?
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "wifi.exclamationmark").font(.system(size: 40)).foregroundStyle(.yellow)
+            Text("Local network access is off").font(.title3.bold())
+            Text(Self.text + (detail.map { " " + $0 } ?? "")).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Button("Open Settings") { openSettings() }.buttonStyle(.borderedProminent)
         }
     }
 }
