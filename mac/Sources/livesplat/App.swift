@@ -1,7 +1,7 @@
 // Okno programu (livesplat bez argumentów) dla osób nietechnicznych, po angielsku, bez żargonu: ekran startowy (wybór filmu, wskazówki
 // nagrywania, zapisane miejsca), film wybrany (miniatura, szacowany czas), praca (4 etapy zamiast 10 kroków, klatki filmu na ekranie,
 // czas do końca, szczegóły schowane), gotowe (spacer po miejscu, Preview.swift). Przetwarzanie: `livesplat run` jako proces potomny
-// (ten sam plik wykonywalny; postęp z wierszy "@@P" i znaczników kroków Pipeline). Okno tworzone przez AppKit (WindowGroup SwiftUI
+// (ten sam plik wykonywalny; stan i postęp z <miejsce>/status.json - RunStatus, Progress.swift; wyjście procesu tylko do podglądu dziennika). Okno tworzone przez AppKit (WindowGroup SwiftUI
 // w programie spoza pakietu .app czasem nie otwiera okna).
 import AVFoundation
 import AppKit
@@ -499,17 +499,12 @@ enum Thumbs {
         running = true; started = Date().addingTimeInterval(-1500); now = Date()
     }
 
-    /// Stan miejsca bez uruchamiania: kroki ze znaczników, ostatni błąd z run.log (krok przerwany), inaczej wstrzymane.
+    /// Stan miejsca bez uruchamiania: kroki ze znaczników, nieudany krok z status.json; inaczej (zatrzymane, przerwane, brak pliku) - wstrzymane.
     func show(_ d: URL) {
         guard !running else { return }
         dir = d; log = []; started = nil
         for i in steps.indices { steps[i].state = Job.finished(steps[i].id, d) ? (Job.skippable(steps[i].id, d) ? .skipped : .done) : .pending; steps[i].frac = 0 }
-        let run = (try? String(contentsOfFile: d.path + "/run.log", encoding: .utf8)) ?? ""
-        var failed: String? = nil
-        for l in run.split(separator: "\n") {
-            if l.contains("== livesplat") { failed = nil }
-            if let r = l.range(of: "BŁĄD: krok ") { failed = String(l[r.upperBound...].prefix { $0 != " " }).replacingOccurrences(of: "-", with: "_") }
-        }
+        let st = RunStatus.load(d.path), failed = st?.state == .failed ? st?.step : nil
         if let f = failed, let i = steps.firstIndex(where: { $0.id == f }) { steps[i].state = .failed; failedStep = f } else { failedStep = "stopped" }
     }
 
@@ -526,7 +521,7 @@ enum Thumbs {
         p.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
         p.arguments = ["run", video.path, d.path]
         var env = ProcessInfo.processInfo.environment
-        env["LIVESPLAT_PROGRESS"] = "1"; env["LIVESPLAT_MODELS"] = Paths.models
+        env["LIVESPLAT_MODELS"] = Paths.models
         p.environment = env; p.currentDirectoryURL = d
         let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
         pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
@@ -539,7 +534,7 @@ enum Thumbs {
         }
         do { try p.run() } catch { failedStep = "unknown"; return }
         proc = p; running = true; started = Date(); now = Date(); startFrac = overall
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.now = Date() } }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in Task { @MainActor in self?.now = Date(); self?.poll() } }
     }
 
     /// Zatrzymanie całego drzewa procesów: przebieg -> proces kroku -> COLMAP (od liści, żeby nic nie zostało osierocone).
@@ -567,30 +562,37 @@ enum Thumbs {
         }
     }
 
+    /// Wiersz wyjścia procesu: tylko do podglądu dziennika (Details), bez znaczenia dla stanu.
     private func handle(_ line: String) {
-        if line.hasPrefix("@@P ") {
-            if let f = Double(line.dropFirst(4)), let i = steps.firstIndex(where: { $0.state == .running }) { steps[i].frac = f }
-            return
-        }
         log.append(line); if log.count > 400 { log.removeFirst(log.count - 400) }
-        // znaczniki Pipeline: "HH:mm:ss START x", "HH:mm:ss OK x (N s)", "pominięty (zrobiony): x"
-        let body = line.count > 9 && line.dropFirst(2).hasPrefix(":") ? String(line.dropFirst(9)) : line
-        if body.hasPrefix("START "), let i = steps.firstIndex(where: { $0.id == String(body.dropFirst(6)) }) {
-            steps[i].state = .running; steps[i].frac = 0
-            if steps[i].id == "train", let s = seconds, let d = dir, let n = Job.trainFrames(d) { rescale(seconds: s, frames: n) }   // dokładna liczba kroków treningu
+    }
+
+    /// Stan kroków z status.json bieżącego przebiegu (plik z poprzedniego przebiegu - inny pid - pomijany).
+    @discardableResult private func poll() -> RunStatus? {
+        guard let d = dir, let p = proc, let st = RunStatus.load(d.path), st.pid == p.processIdentifier else { return nil }
+        for i in steps.indices {
+            guard let s = st.steps[steps[i].id] else { continue }
+            switch s.state {
+            case .running:
+                if steps[i].state != .running, steps[i].id == "train", let sec = seconds, let n = Job.trainFrames(d) { rescale(seconds: sec, frames: n) }   // dokładna liczba kroków treningu
+                steps[i].state = .running; steps[i].frac = st.progress
+            case .done: if steps[i].state != .skipped { steps[i].state = .done; steps[i].frac = 1 }   // zrobione wcześniej: zostaje „pominięty”
+            case .skipped: steps[i].state = .skipped
+            case .failed, .stopped: steps[i].state = .failed
+            }
         }
-        else if body.hasPrefix("OK "), let n = body.dropFirst(3).split(separator: " ").first, let i = steps.firstIndex(where: { $0.id == n }) { steps[i].state = .done; steps[i].frac = 1 }
-        else if body.hasPrefix("pominięty (zrobiony): "), let i = steps.firstIndex(where: { $0.id == String(body.dropFirst(22)) }) { steps[i].state = .skipped }
+        return st
     }
 
     private func ended(_ code: Int32) {
         if !buf.isEmpty { handle(String(decoding: buf, as: UTF8.self)); buf = Data() }
+        let st = poll()
         running = false; timer?.invalidate(); timer = nil; now = Date(); proc = nil
-        let ok = code == 0 && steps.allSatisfy { $0.state == .done || $0.state == .skipped }
+        let ok = code == 0 && st?.state == .done
         if !ok {
-            let f = steps.first { $0.state == .running }
-            for i in steps.indices where steps[i].state == .running { steps[i].state = .failed }
-            failedStep = stopping ? "stopped" : f?.id ?? "unknown"
+            let f = st?.step ?? steps.first { $0.state == .running }?.id
+            for i in steps.indices where steps[i].state == .running || steps[i].id == f && !ok { if steps[i].state != .done && steps[i].state != .skipped { steps[i].state = .failed } }
+            failedStep = stopping || st?.state == .stopped || st == nil ? "stopped" : f ?? "unknown"
         }
         stopping = false
         onFinish?(ok)
@@ -1135,38 +1137,29 @@ struct RunReport {
     var text = ""
 
     @MainActor init(place: Place, job: Job) {
-        let d = place.dir.path, run = (try? String(contentsOfFile: d + "/run.log", encoding: .utf8)) ?? ""
-        // ostatnia próba: od ostatniego nagłówka "== livesplat"; czasy kroków z całego pliku (kroki z wcześniejszych prób są pominięte w kolejnych)
-        var secs = [String: String](), lastErr: String? = nil
-        for l in run.split(separator: "\n") {
-            let b = l.count > 9 && l.dropFirst(2).hasPrefix(":") ? l.dropFirst(9) : l[...]
-            if b.hasPrefix("== livesplat") { lastErr = nil }
-            if b.hasPrefix("OK "), let p = b.dropFirst(3).split(separator: " ").first {
-                let n = b.split(separator: "(").last.map { $0.dropLast(3) } ?? ""; secs[String(p)] = n.isEmpty ? "done" : fmtSecs(Double(n) ?? 0)
-            }
-            if b.hasPrefix("BŁĄD: krok ") { lastErr = String(b) }
-        }
+        // stan i czasy kroków z status.json (RunStatus; czasy zrobionych kroków z wcześniejszych przebiegów zostają)
+        let d = place.dir.path, st = RunStatus.load(d)
         let running = job.running && job.isFor(place)
         for (id, _) in Job.plan {
-            let st = running ? job.steps.first { $0.id == id }?.state : nil
-            let v = st == .running ? "working…" : secs[id] ?? (lastErr?.contains("krok \(id == "depth_cons" ? "depth-cons" : id) ") == true ? "failed" : "–")
+            let live = running ? job.steps.first { $0.id == id }?.state : nil, s = st?.steps[id]
+            let v = live == .running ? "working…" : s?.state == .done ? (s?.seconds.map(fmtSecs) ?? "done")
+                : s?.state == .failed ? "failed" : s?.state == .stopped ? "stopped" : "–"
             steps.append((id, RunReport.names[id] ?? id, v))
         }
-        if let e = lastErr {
-            let id = Job.plan.map { $0.0 }.first { e.contains("krok \($0 == "depth_cons" ? "depth-cons" : $0) ") } ?? "", name = RunReport.names[id] ?? "A step"
-            if let sig = e.range(of: "sygnał ") { problem = "\(name) stopped unexpectedly (crash, signal \(e[sig.upperBound...].prefix { $0.isNumber }))." }
-            else if let c = e.range(of: "kodem ") { problem = "\(name) ended with an error (code \(e[c.upperBound...].prefix { $0.isNumber || $0 == "-" }))." }
+        if let st, st.state == .failed {
+            let name = st.step.flatMap { RunReport.names[$0] } ?? "A step"
+            if let sig = st.signal { problem = "\(name) stopped unexpectedly (crash, signal \(sig))." }
+            else if let c = st.code { problem = "\(name) ended with an error (code \(c))." }
             else { problem = "\(name) failed." }
+            if let m = st.message { problem! += " Message: " + m }
         }
         // dziennik: na żywo (ten przebieg), inaczej końcówka output.log (dawne przebiegi: run.log)
         if running || (job.isFor(place) && !job.log.isEmpty) { lines = job.log }
         else {
             if !FileManager.default.fileExists(atPath: d + "/output.log") { logFile = "run.log" }
             let s = (try? String(contentsOfFile: d + "/" + logFile, encoding: .utf8)) ?? ""
-            lines = Array(s.split(separator: "\n", omittingEmptySubsequences: false).map(String.init).filter { !$0.hasPrefix("@@P") }.suffix(300))
+            lines = Array(s.split(separator: "\n", omittingEmptySubsequences: false).map(String.init).suffix(300))
         }
-        let msg = lines.last { $0.hasPrefix("BŁĄD:") && !$0.hasPrefix("BŁĄD: krok ") }   // komunikat samego kroku
-        if let msg, problem != nil { problem! += " Message: " + msg.dropFirst(6) }
         let os = ProcessInfo.processInfo.operatingSystemVersionString
         let fov = place.fieldOfView.map { String(format: "%.0f° (%@)", $0, $0 < 80 ? "not 0.5× camera" : "0.5× camera") } ?? "not measured yet"
         text = "\(Brand.name) report\nMemory: \(place.title)\nVideo: \(place.video ?? "-")\nField of view: \(fov)\nmacOS: \(os)\n\nSteps:\n"

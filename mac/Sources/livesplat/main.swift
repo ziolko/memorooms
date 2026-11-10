@@ -143,7 +143,8 @@ do {
         try Resample.resize(Resample.resize(im, 640, 480, .bicubic), 384, 384, .bilinear).write(args[3])
     default: usage()
     }
+    Progress.report(1)                                                         // krok udany: plik kroku kończy się na 1 (pośrednie zapisy są rzadsze)
     print(String(format: "czas: %.0f s", Date().timeIntervalSince(t0)))
 } catch {
-    print("BŁĄD: \(error)"); exit(1)
+    print("BŁĄD: \(error)"); Progress.fail("\(error)"); exit(1)       // komunikat dla okna: plik kroku (Progress.swift), nie z wyjścia
 }

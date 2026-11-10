@@ -328,11 +328,14 @@ enum Mapper {
 
     /// Z cech, dopasowań i kamery (bez znanej ogniskowej) do modelu z obrotami i śladami; pary po weryfikacji i kalibracji
     /// (do zapisu w bazie i grafu retriangulacji).
-    static func front(kp: [UInt32: [P2]], names: [UInt32: String], matches: [(UInt32, UInt32, [(UInt32, UInt32)])], lens: Geom.Lens, log: (String) -> Void) throws -> (BA.Model, [Pair], Geom.Lens) {
+    /// verified: po weryfikacji par (postęp kroku u wywołującego; log służy tylko ludziom).
+    static func front(kp: [UInt32: [P2]], names: [UInt32: String], matches: [(UInt32, UInt32, [(UInt32, UInt32)])], lens: Geom.Lens, log: (String) -> Void,
+                      verified: () -> Void = {}) throws -> (BA.Model, [Pair], Geom.Lens) {
         var t = Date()
         var pairs = verify(matches.filter { $0.2.count >= MIN_INLIERS }, kp: kp, lens: lens, calibrated: false)
+        verified()
         var cfg = [Geom.Config: Int](); for p in pairs { cfg[p.g.config, default: 0] += 1 }
-        log(String(format: "weryfikacja: %d par: nieskalibrowane %d, płaskie/panoramiczne %d, znak wodny %d, zdegenerowane %d; %.0f s", pairs.count,
+        log(String(format: "verification: %d pairs: uncalibrated %d, planar/panoramic %d, watermark %d, degenerate %d; %.0f s", pairs.count,
                    cfg[.uncalibrated] ?? 0, cfg[.planarOrPanoramic] ?? 0, cfg[.watermark] ?? 0, cfg[.degenerate] ?? 0, Date().timeIntervalSince(t)))
         t = Date()
         let newLens = calibrate(&pairs, kp: kp, lens: lens, log: log)

@@ -1,6 +1,6 @@
 // Cały pipeline (stage3/run.sh) w jednym programie: kroki po kolei, każdy jako osobny proces potomny (ten sam plik wykonywalny z nazwą
 // kroku - po kroku cała jego pamięć, także modele CoreML, wraca do systemu), znacznik <D>/.done_<krok> po udanym kroku (ponowne
-// uruchomienie pomija skończone), log <D>/run.log.
+// uruchomienie pomija skończone), log <D>/run.log (dla ludzi). Stan dla okna: <D>/status.json (RunStatus, Progress.swift).
 import Foundation
 
 enum Pipeline {
@@ -20,6 +20,9 @@ enum Pipeline {
         try FileManager.default.createDirectory(atPath: D, withIntermediateDirectories: true)
         let lock = open(lockPath, O_CREAT | O_RDWR, 0o644)                    // trzymana do końca procesu (deskryptor nie zamykany)
         guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Fail("inne przetwarzanie jest w toku (\(lockPath))") }
+        // druga blokada w folderze miejsca: jeden przebieg na folder także między aplikacją (kontener) a wierszem poleceń (inna blokada globalna)
+        let placeLock = open("\(D)/.pipeline.lock", O_CREAT | O_RDWR, 0o644)
+        guard placeLock >= 0, flock(placeLock, LOCK_EX | LOCK_NB) == 0 else { throw Fail("to miejsce jest już przetwarzane (\(D))") }
         let logPath = "\(D)/run.log", outPath = "\(D)/output.log"              // run.log: znaczniki kroków; output.log: całe wyjście (dla okna: szczegóły)
         func append(_ path: String, _ d: Data) {
             if let h = FileHandle(forWritingAtPath: path) { h.seekToEndOfFile(); h.write(d); try? h.close() } else { FileManager.default.createFile(atPath: path, contents: d) }
@@ -35,21 +38,35 @@ enum Pipeline {
             ("frames", ["frames", src, D]), ("masks", ["masks", D]), ("colmap", ["colmap", D]), ("scale", ["scale", D]), ("session", ["session", D]),
             ("depth", ["depth", D]), ("split", ["split", D]), ("depth_cons", ["depth-cons", D]), ("init", ["init", D]), ("train", ["train", D]),   // init: splat/init.ply, train: splat/splat.ply (init.ply usuwany)
         ]
+        // stan dla okna: czasy zrobionych kroków z poprzednich przebiegów zostają, reszta od nowa
+        var st = RunStatus.load(D) ?? RunStatus()
+        st.steps = st.steps.filter { $0.value.state == .done }
+        st.pid = getpid(); st.state = .running; st.step = nil; st.progress = 0; st.code = nil; st.signal = nil; st.message = nil
+        st.save(D)
+        let stepsDir = "\(D)/.steps"                                          // plik każdego kroku: <D>/.steps/<krok>.json (Progress.swift)
+        try? FileManager.default.createDirectory(atPath: stepsDir, withIntermediateDirectories: true)
         // zatrzymanie (Pause, zamknięcie aplikacji: SIGTERM): bieżący krok też zatrzymany, wpis w logu, koniec; gotowe kroki zostają
         // (znaczniki), więc ponowne uruchomienie zaczyna przerwany krok od nowa
         var current: (Process, String)? = nil, stopping = false
-        let curLock = NSLock()
+        let curLock = NSLock()                                                // chroni current, stopping i st (wątek sygnału, wątek postępu)
+        func update(_ f: (inout RunStatus) -> Void) { curLock.withLock { f(&st); st.save(D) } }
         signal(SIGTERM, SIG_IGN)
         let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
         term.setEventHandler {
             let c = curLock.withLock { stopping = true; return current }
             if let (p, name) = c { if p.isRunning { p.terminate(); p.waitUntilExit() }; log("PRZERWANE: krok \(name) (zatrzymane)") } else { log("PRZERWANE (zatrzymane)") }
+            update { s in s.state = .stopped; if let n = c?.1 { s.step = n; s.steps[n] = .init(state: .stopped) } }
             exit(143)
         }
         term.resume()
-        // proces kroku; jego wyjście przekazywane dalej (okno je czyta) i dopisywane do output.log (bez wierszy postępu "@@P")
-        func sub(_ a: [String]) throws {
+        // proces kroku (name: krok w status.json); jego wyjście (dla ludzi) przekazywane dalej i dopisywane do output.log; postęp i błąd
+        // kroku z jego własnego pliku .steps/<krok>.json do status.json. Jeden proces - jeden plik: każdy krok pisze tylko swój, przebieg
+        // tylko status.json; plik z poprzedniej próby tego kroku (proces już nie żyje - blokady) usuwany przed startem
+        func sub(_ name: String, _ a: [String]) throws {
             let p = Process(); p.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0]); p.arguments = a
+            let stepFile = "\(stepsDir)/\(name).json"
+            try? FileManager.default.removeItem(atPath: stepFile)
+            var env = ProcessInfo.processInfo.environment; env["LIVESPLAT_STEP_FILE"] = stepFile; p.environment = env
             let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
             let done = DispatchSemaphore(value: 0), rd = pipe.fileHandleForReading
             let t = Thread {
@@ -57,21 +74,31 @@ enum Pipeline {
                 while true {
                     let d = rd.availableData; if d.isEmpty { break }
                     FileHandle.standardOutput.write(d); carry.append(d)
-                    var keep = Data()
-                    while let nl = carry.firstIndex(of: 10) {
-                        let line = carry[carry.startIndex...nl]; carry.removeSubrange(carry.startIndex...nl)
-                        if !line.starts(with: Data("@@P ".utf8)) { keep.append(line) }
-                    }
-                    if !keep.isEmpty { append(outPath, keep) }
+                    if let nl = carry.lastIndex(of: 10) { append(outPath, Data(carry[carry.startIndex...nl])); carry.removeSubrange(carry.startIndex...nl) }
                 }
                 if !carry.isEmpty { append(outPath, carry) }
                 done.signal()
             }
-            try p.run(); curLock.withLock { current = (p, a[0]) }; t.start(); p.waitUntilExit(); done.wait()
+            try p.run(); curLock.withLock { current = (p, name) }; t.start()
+            let polled = DispatchSemaphore(value: 0)
+            let poll = Thread {                                                // postęp kroku: .steps/<krok>.json -> status.json (co 0,5 s)
+                while p.isRunning {
+                    if let f = Progress.read(stepFile)?.progress { update { s in if s.step == name && s.progress != f { s.progress = f } } }   // tylko ten krok
+                    Thread.sleep(forTimeInterval: 0.5)
+                }
+                polled.signal()
+            }
+            poll.start()
+            p.waitUntilExit(); done.wait(); polled.wait()                     // wątek postępu skończony, zanim ruszy następny krok
             curLock.withLock { current = nil }
             if curLock.withLock({ stopping }) { Thread.sleep(forTimeInterval: 60) }   // zatrzymanie: koniec robi obsługa SIGTERM (bez „BŁĄD”)
-            if p.terminationReason == .uncaughtSignal { log("BŁĄD: krok \(a[0]) przerwany (sygnał \(p.terminationStatus))"); throw Fail("krok \(a[0]) przerwany (sygnał \(p.terminationStatus))") }
-            if p.terminationStatus != 0 { log("BŁĄD: krok \(a[0]) zakończony z kodem \(p.terminationStatus)"); throw Fail("krok \(a[0]) zakończony z kodem \(p.terminationStatus)") }
+            if p.terminationReason == .uncaughtSignal || p.terminationStatus != 0 {
+                let sig = p.terminationReason == .uncaughtSignal, msg = Progress.read(stepFile)?.error
+                update { s in s.state = .failed; s.step = name; s.steps[name] = .init(state: .failed); s.message = msg
+                              if sig { s.signal = p.terminationStatus } else { s.code = p.terminationStatus } }
+                if sig { log("BŁĄD: krok \(a[0]) przerwany (sygnał \(p.terminationStatus))"); throw Fail("krok \(a[0]) przerwany (sygnał \(p.terminationStatus))") }
+                log("BŁĄD: krok \(a[0]) zakończony z kodem \(p.terminationStatus)"); throw Fail("krok \(a[0]) zakończony z kodem \(p.terminationStatus)")
+            }
         }
         log("== livesplat \(src) -> \(D)")
         // miejsca sprzed 9.11 (splat startowy w session/init, już nieczytany): init od nowa, jeśli trening jeszcze nie skończony
@@ -82,14 +109,22 @@ enum Pipeline {
         for (name, a) in steps {
             let mark = "\(D)/.done_\(name)"
             if name == "sample" && Samples.of(D) == nil { continue }            // zwykłe miejsce: bez kroku przykładu
-            if name == "models" ? ModelStore.ready : FileManager.default.fileExists(atPath: mark) { log("pominięty (zrobiony): \(name)"); continue }
+            if name == "models" ? ModelStore.ready : FileManager.default.fileExists(atPath: mark) {
+                log("pominięty (zrobiony): \(name)")
+                update { s in if s.steps[name]?.state != .done { s.steps[name] = .init(state: .skipped) } }   // zrobione wcześniej: czas zostaje
+                continue
+            }
             log("START \(name)"); let t0 = Date()
-            try sub(a)
+            update { s in s.step = name; s.progress = 0; s.steps[name] = .init(state: .running) }
+            try sub(name, a)
             if name != "models" { FileManager.default.createFile(atPath: mark, contents: nil) }
-            log(String(format: "OK %@ (%.0f s)", name, Date().timeIntervalSince(t0)))
+            let secs = Date().timeIntervalSince(t0)
+            update { s in s.progress = 1; s.steps[name] = .init(state: .done, seconds: secs) }
+            log(String(format: "OK %@ (%.0f s)", name, secs))
             let freed = Cleanup.run(D)
             if freed > 0 { log(String(format: "sprzątanie: %.2f GB", Double(freed) / 1e9)) }
         }
+        update { s in s.state = .done; s.step = nil }
         log("KONIEC: \(Library.file(for: D)?.path ?? Result.path(D))")
     }
 }

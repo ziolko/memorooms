@@ -1,10 +1,49 @@
-// Postęp kroku dla okna (GUI uruchamia `livesplat run` jako proces potomny i czyta wiersze "@@P <ułamek 0..1>" z wyjścia);
-// w trybie wiersza poleceń nic nie wypisuje.
+// Komunikacja między procesami (10.11): wyłącznie przez dedykowane pliki, nigdy przez logi ani standardowe wyjście (te są tylko dla ludzi
+// i mogą mieć dowolną treść):
+// - proces kroku -> przebieg: <D>/.steps/<krok>.json - osobny plik każdego kroku (ścieżka w LIVESPLAT_STEP_FILE, ustawia Pipeline): postęp
+//   kroku i komunikat błędu (Progress); zostaje po przebiegu (ostatni stan kroku);
+// - przebieg -> okno: <D>/status.json (RunStatus): stan przebiegu, stany i czasy kroków, postęp bieżącego kroku, błąd.
+// Każdy plik ma dokładnie jeden proces piszący; zapis zawsze atomowy (plik tymczasowy + zamiana), więc czytający nie widzi połowy pliku.
 import Foundation
 
+/// Postęp i błąd kroku (proces kroku). Bez LIVESPLAT_STEP_FILE (wiersz poleceń) nic nie robi.
 enum Progress {
-    static let on = ProcessInfo.processInfo.environment["LIVESPLAT_PROGRESS"] == "1"
-    static func report(_ f: Double) { if on { print(String(format: "@@P %.4f", min(max(f, 0), 1))) } }
+    struct Step: Codable { var progress: Double? = nil; var error: String? = nil }
+    static let file = ProcessInfo.processInfo.environment["LIVESPLAT_STEP_FILE"]
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var state = Step(), last = Date.distantPast
+    /// Ułamek 0...1 bieżącego kroku (zapis najwyżej co 0,25 s, koniec zawsze).
+    static func report(_ f: Double) {
+        guard let file else { return }
+        lock.withLock {
+            state.progress = min(max(f, 0), 1)
+            guard state.progress == 1 || Date().timeIntervalSince(last) > 0.25 else { return }
+            last = Date(); write(state, file)
+        }
+    }
+    /// Komunikat błędu kroku (main.swift przy wyjątku), dla okna: Details › Problem.
+    static func fail(_ message: String) {
+        guard let file else { return }
+        lock.withLock { state.error = message; write(state, file) }
+    }
+    static func read(_ path: String) -> Step? { (try? Data(contentsOf: URL(fileURLWithPath: path))).flatMap { try? JSONDecoder().decode(Step.self, from: $0) } }
+    private static func write(_ s: Step, _ path: String) { try? JSONEncoder().encode(s).write(to: URL(fileURLWithPath: path), options: .atomic) }
+}
+
+/// Stan przebiegu w <D>/status.json: pisze tylko Pipeline.run, czyta okno (Job, RunReport). Czasy zrobionych kroków przechodzą do kolejnych
+/// przebiegów (dokończenie pomija je). pid: proces przebiegu - okno pomija plik z poprzedniego przebiegu, zanim nowy go nadpisze.
+struct RunStatus: Codable {
+    enum State: String, Codable { case running, done, skipped, failed, stopped }
+    struct Step: Codable { var state: State; var seconds: Double? = nil }
+    var pid: Int32 = 0
+    var state = State.running
+    var step: String? = nil                                                   // bieżący, przerwany albo nieudany krok
+    var progress = 0.0                                                        // ułamek bieżącego kroku
+    var steps = [String: Step]()
+    var code: Int32? = nil, signal: Int32? = nil, message: String? = nil       // nieudany krok: kod wyjścia albo sygnał, komunikat kroku
+    static func path(_ D: String) -> String { "\(D)/status.json" }
+    static func load(_ D: String) -> RunStatus? { (try? Data(contentsOf: URL(fileURLWithPath: path(D)))).flatMap { try? JSONDecoder().decode(RunStatus.self, from: $0) } }
+    func save(_ D: String) { try? JSONEncoder().encode(self).write(to: URL(fileURLWithPath: RunStatus.path(D)), options: .atomic) }
 }
 
 /// Zasoby: kernele wbudowane (wtyczka EmbedKernels); modele na razie poza programem: zmienna środowiska, potem bieżący katalog (korzeń projektu), potem drzewo źródeł

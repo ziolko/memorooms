@@ -171,7 +171,7 @@ enum Colmap {
         let (kp, names) = try d.keypoints(), cam = try d.camera()
         let lens = Geom.Lens(K: [f0, f0, cx0, cy0, 0, 0, 0, 0], w: Double(cam.w), h: Double(cam.h))
         let matches = try d.matches()
-        var m = try Mapper.front(kp: kp, names: names, matches: matches, lens: lens) { msg in log(msg); if msg.hasPrefix("weryfikacja") { Progress.report(0.7) } }
+        var m = try Mapper.front(kp: kp, names: names, matches: matches, lens: lens, log: log, verified: { Progress.report(0.7) })
         try d.writeGeometries(m.1); try d.updateCamera(m.2)
         log(String(format: "ogniskowa z grafu widoków: %.0f px (start %.0f)", m.2.f, f0)); Progress.report(0.72)
         try fm.createDirectory(atPath: "\(O)/sparse/0", withIntermediateDirectories: true)
