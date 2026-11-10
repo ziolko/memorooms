@@ -20,20 +20,24 @@ import Network
     private var alive = Set<String>()
     private var fails = [String: Int]()                                       // failed checks in a row
     private var browser: NWBrowser? = nil
-    private var probing = false, probeAgain = false, loop: Task<Void, Never>? = nil
+    private var probing = false, probeAgain = false, probeLoop: Task<Void, Never>? = nil
 
     /// Browsing has been started once (the system asked about the local network) - from then on it starts by itself when the app opens.
     static var asked: Bool { UserDefaults.standard.bool(forKey: "peerAsked") }
     @Published private(set) var searching = false
     /// No local network permission (Settings › Memorooms › Local Network): browsing waits with error kDNSServiceErr_PolicyDenied.
     @Published private(set) var denied = false
-    nonisolated static func policyDenied(_ e: NWError) -> Bool { if case .dns(let c) = e, c == -65570 { return true }; return false }
+    nonisolated static func policyDenied(_ error: NWError) -> Bool {
+        let kDNSServiceErr_PolicyDenied: Int32 = -65570
+        if case .dns(let code) = error, code == kDNSServiceErr_PolicyDenied { return true }
+        return false
+    }
 
     func start() {
         guard browser == nil else { return }
         UserDefaults.standard.set(true, forKey: "peerAsked"); searching = true
         browse()
-        loop = Task { [weak self] in
+        probeLoop = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(Self.PROBE_EVERY))
                 await self?.probe()
@@ -49,36 +53,43 @@ import Network
     }
 
     private func browse() {
-        let p = NWParameters(); p.includePeerToPeer = true
-        let b = NWBrowser(for: .bonjour(type: PeerUploader.service, domain: nil), using: p)
-        b.browseResultsChangedHandler = { [weak self] results, _ in
-            let list = results.compactMap { r -> Mac? in
-                if case .service(let name, _, _, _) = r.endpoint { return Mac(name: name, endpoint: r.endpoint) }
+        let params = NWParameters(); params.includePeerToPeer = true
+        let newBrowser = NWBrowser(for: .bonjour(type: PeerUploader.service, domain: nil), using: params)
+        newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
+            let list = results.compactMap { result -> Mac? in
+                if case .service(let name, _, _, _) = result.endpoint { return Mac(name: name, endpoint: result.endpoint) }
                 return nil
             }.sorted { $0.name < $1.name }
-            Task { @MainActor in guard let self else { return }; self.found = list; self.publish(); await self.probe() }
+            Task { @MainActor in
+                guard let self else { return }
+                self.found = list; self.publish(); await self.probe()
+            }
         }
-        b.stateUpdateHandler = { [weak self, weak b] st in                    // browsing interrupted by the system: restart after a moment
-            switch st {                                                        // local network permission: denied / granted
-            case .waiting(let e), .failed(let e):
-                let d = Self.policyDenied(e)
-                Task { @MainActor in if self?.browser === b, self?.denied != d { self?.denied = d } }
-            case .ready: Task { @MainActor in if self?.browser === b, self?.denied == true { self?.denied = false } }
+        // `self.browser === newBrowser` below: ignore events from a browser that has already been replaced
+        newBrowser.stateUpdateHandler = { [weak self, weak newBrowser] state in
+            // track the local network permission: denied / granted
+            switch state {
+            case .waiting(let error), .failed(let error):
+                let isDenied = Self.policyDenied(error)
+                Task { @MainActor in if self?.browser === newBrowser, self?.denied != isDenied { self?.denied = isDenied } }
+            case .ready:
+                Task { @MainActor in if self?.browser === newBrowser, self?.denied == true { self?.denied = false } }
             default: break
             }
-            guard case .failed = st else { return }
+            // browsing interrupted by the system: restart after a moment
+            guard case .failed = state else { return }
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1))
-                guard let self, self.browser === b else { return }
+                guard let self, self.browser === newBrowser else { return }
                 self.browser?.cancel(); self.browser = nil; self.browse()
             }
         }
-        b.start(queue: .global(qos: .utility)); browser = b
+        newBrowser.start(queue: .global(qos: .utility)); browser = newBrowser
     }
 
     private func publish() {
-        let now = found.filter { alive.contains($0.name) }
-        if now != macs { macs = now }
+        let responding = found.filter { alive.contains($0.name) }
+        if responding != macs { macs = responding }
     }
 
     /// Checks all found Macs at once; results go straight to the list. One at a time (a request during a check: run again after it).
@@ -89,13 +100,20 @@ import Network
         repeat {
             probeAgain = false
             let list = found
-            let ok = await withTaskGroup(of: (String, Bool).self) { g in
-                for m in list { g.addTask { (m.name, await Self.reachable(m.endpoint)) } }
-                var r = [String: Bool](); for await (n, v) in g { r[n] = v }; return r
+            let reachableByName = await withTaskGroup(of: (String, Bool).self) { group in
+                for mac in list { group.addTask { (mac.name, await Self.reachable(mac.endpoint)) } }
+                var results = [String: Bool]()
+                for await (name, isReachable) in group { results[name] = isReachable }
+                return results
             }
-            for (n, v) in ok {
-                if v { alive.insert(n); fails[n] = 0 }
-                else { fails[n, default: 0] += 1; if fails[n]! >= Self.PROBE_FAILS { alive.remove(n) } }
+            for (name, isReachable) in reachableByName {
+                if isReachable {
+                    alive.insert(name); fails[name] = 0
+                } else {
+                    let failCount = fails[name, default: 0] + 1
+                    fails[name] = failCount
+                    if failCount >= Self.PROBE_FAILS { alive.remove(name) }
+                }
             }
             let names = Set(found.map(\.name))
             alive.formIntersection(names); fails = fails.filter { names.contains($0.key) }
@@ -104,31 +122,37 @@ import Network
     }
 
     /// Whether the Mac accepts a connection (just a TCP connection, no message - the Mac closes it silently).
-    nonisolated static func reachable(_ e: NWEndpoint) async -> Bool {
-        let p = NWParameters.tcp; p.includePeerToPeer = true
-        let c = NWConnection(to: e, using: p)
-        let r: Bool = await withCheckedContinuation { k in
+    nonisolated static func reachable(_ endpoint: NWEndpoint) async -> Bool {
+        let params = NWParameters.tcp; params.includePeerToPeer = true
+        let connection = NWConnection(to: endpoint, using: params)
+        let isReachable: Bool = await withCheckedContinuation { continuation in
             let once = Once()
-            func finish(_ v: Bool) { if once.take() { k.resume(returning: v) } }
-            c.stateUpdateHandler = { st in
-                switch st {
+            func finish(_ result: Bool) { if once.take() { continuation.resume(returning: result) } }
+            connection.stateUpdateHandler = { state in
+                switch state {
                 case .ready: finish(true)
                 case .failed, .cancelled: finish(false)
-                case .waiting(let e):                                                // connection refused - immediately; others (link setup) - we wait
-                    if case .posix(let c) = e, c == .ECONNREFUSED { finish(false) }
+                case .waiting(let error):                                            // connection refused - immediately; others (link setup) - we wait
+                    if case .posix(let code) = error, code == .ECONNREFUSED { finish(false) }
                 default: break
                 }
             }
-            c.start(queue: .global(qos: .utility))
+            connection.start(queue: .global(qos: .utility))
             DispatchQueue.global().asyncAfter(deadline: .now() + PROBE_TIMEOUT) { finish(false) }
         }
-        c.cancel()
-        return r
+        connection.cancel()
+        return isReachable
     }
 
+    /// Thread-safe "first caller wins" flag: take() returns true exactly once.
     private final class Once: @unchecked Sendable {
-        private let l = NSLock(); private var done = false
-        func take() -> Bool { l.lock(); defer { l.unlock() }; if done { return false }; done = true; return true }
+        private let lock = NSLock(); private var done = false
+        func take() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
     }
 }
 
@@ -142,87 +166,99 @@ actor PeerUploader {
     private let endpoint: NWEndpoint
     private let session: String
     private var conn: NWConnection? = nil
-    private let q = DispatchQueue(label: "peer-send")
+    private let queue = DispatchQueue(label: "peer-send")
 
     init(endpoint: NWEndpoint, session: String) { self.endpoint = endpoint; self.session = session }
 
     @discardableResult
     func post(path: String, body: Data) async throws -> Status {
-        let c = try await connection()
-        try await send(c, header(name: path, size: body.count))
-        if !body.isEmpty { try await send(c, body) }
-        return try await reply(c)
+        let connection = try await self.connection()
+        try await send(connection, header(name: path, size: body.count))
+        if !body.isEmpty { try await send(connection, body) }
+        return try await reply(connection)
     }
 
     func postFile(path: String, file: URL, progress: @Sendable (Double) -> Void) async throws {
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int) ?? 0
-        let c = try await connection()
-        try await send(c, header(name: path, size: size))
-        let fh = try FileHandle(forReadingFrom: file); defer { try? fh.close() }
+        let connection = try await self.connection()
+        try await send(connection, header(name: path, size: size))
+        let fileHandle = try FileHandle(forReadingFrom: file); defer { try? fileHandle.close() }
         var sent = 0
         while sent < size {
-            let d = fh.readData(ofLength: min(Self.chunk, size - sent))
-            guard !d.isEmpty else { break }
-            try await send(c, d); sent += d.count
+            let chunk = fileHandle.readData(ofLength: min(Self.chunk, size - sent))
+            guard !chunk.isEmpty else { break }
+            try await send(connection, chunk); sent += chunk.count
             progress(Double(sent) / Double(max(size, 1)))
         }
         guard sent == size else { close(); throw Self.error("the recording got shorter while sending") }
-        _ = try await reply(c)
+        _ = try await reply(connection)
     }
 
     func close() { conn?.cancel(); conn = nil }
 
     // MARK: connection
 
+    /// The open connection, or a new one (waits until it is ready).
     private func connection() async throws -> NWConnection {
-        if let c = conn, c.state == .ready { return c }
+        if let existing = conn, existing.state == .ready { return existing }
         conn?.cancel()
-        let p = NWParameters.tcp; p.includePeerToPeer = true
-        let c = NWConnection(to: endpoint, using: p); conn = c
-        try await withCheckedThrowingContinuation { (k: CheckedContinuation<Void, Error>) in
+        let params = NWParameters.tcp; params.includePeerToPeer = true
+        let connection = NWConnection(to: endpoint, using: params); conn = connection
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let once = Once()                                                  // continuation resumed once (states keep arriving)
-            c.stateUpdateHandler = { st in
+            connection.stateUpdateHandler = { state in
                 guard !once.done else { return }
-                switch st {
-                case .ready: once.done = true; k.resume()
-                case .failed(let e): once.done = true; k.resume(throwing: e)
-                case .cancelled: once.done = true; k.resume(throwing: Self.error("the connection was closed"))
+                switch state {
+                case .ready: once.done = true; continuation.resume()
+                case .failed(let error): once.done = true; continuation.resume(throwing: error)
+                case .cancelled: once.done = true; continuation.resume(throwing: Self.error("the connection was closed"))
                 default: break
                 }
             }
-            c.start(queue: q)
+            connection.start(queue: queue)
         }
-        return c
+        return connection
     }
 
     private final class Once: @unchecked Sendable { var done = false }
 
-    private func send(_ c: NWConnection, _ d: Data) async throws {
-        try await withCheckedThrowingContinuation { (k: CheckedContinuation<Void, Error>) in
-            c.send(content: d, completion: .contentProcessed { e in if let e { k.resume(throwing: e) } else { k.resume() } })
+    private func send(_ connection: NWConnection, _ data: Data) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: data, completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+            })
         }
     }
 
-    private func receive(_ c: NWConnection, _ n: Int) async throws -> Data {
-        try await withCheckedThrowingContinuation { (k: CheckedContinuation<Data, Error>) in
-            c.receive(minimumIncompleteLength: n, maximumLength: n) { d, _, _, e in
-                if let d, d.count == n { k.resume(returning: d) } else { k.resume(throwing: e ?? Self.error("the Mac closed the connection")) }
+    /// Exactly `count` bytes (fails if the connection ends sooner).
+    private func receive(_ connection: NWConnection, _ count: Int) async throws -> Data {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+            connection.receive(minimumIncompleteLength: count, maximumLength: count) { data, _, _, error in
+                if let data, data.count == count {
+                    continuation.resume(returning: data)
+                } else {
+                    continuation.resume(throwing: error ?? Self.error("the Mac closed the connection"))
+                }
             }
         }
     }
 
-    private func reply(_ c: NWConnection) async throws -> Status {
-        let l = try await receive(c, 4)
-        let n = Int(l[l.startIndex]) << 24 | Int(l[l.startIndex + 1]) << 16 | Int(l[l.startIndex + 2]) << 8 | Int(l[l.startIndex + 3])
-        guard n > 0, n < 1 << 20 else { throw Self.error("unexpected answer from the Mac") }
-        return try JSONDecoder().decode(Status.self, from: try await receive(c, n))
+    private func reply(_ connection: NWConnection) async throws -> Status {
+        let lengthBytes = try await receive(connection, 4)
+        let length = lengthBytes.reduce(0) { $0 << 8 | Int($1) }               // 4-byte big-endian
+        guard length > 0, length < 1 << 20 else { throw Self.error("unexpected answer from the Mac") }
+        return try JSONDecoder().decode(Status.self, from: try await receive(connection, length))
     }
 
+    /// 4-byte big-endian length followed by the JSON header.
     private func header(name: String, size: Int) -> Data {
-        let j = try! JSONSerialization.data(withJSONObject: ["v": 1, "session": session, "name": name, "size": size])
-        var d = Data([UInt8(j.count >> 24 & 255), UInt8(j.count >> 16 & 255), UInt8(j.count >> 8 & 255), UInt8(j.count & 255)]); d.append(j)
-        return d
+        let json = try! JSONSerialization.data(withJSONObject: ["v": 1, "session": session, "name": name, "size": size])
+        var message = withUnsafeBytes(of: UInt32(json.count).bigEndian) { Data($0) }
+        message.append(json)
+        return message
     }
 
-    private static func error(_ s: String) -> NSError { NSError(domain: "Memorooms", code: 1, userInfo: [NSLocalizedDescriptionKey: s]) }
+    private static func error(_ message: String) -> NSError {
+        NSError(domain: "Memorooms", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
 }

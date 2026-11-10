@@ -66,27 +66,28 @@ enum Sift {
     }
     // DoG extrema (levels d = 1..nd-2) and quadratic refinement like vl_sift_detect; result appended atomically
     kernel void sift_detect(device const float* dog [[buffer(0)]], constant int& w [[buffer(1)]], constant int& h [[buffer(2)]],
-                            constant int& nd [[buffer(3)]], constant float& tp [[buffer(4)]], constant float& te [[buffer(5)]],
+                            constant int& nd [[buffer(3)]], constant float& peakThr [[buffer(4)]], constant float& edgeThr [[buffer(5)]],
                             constant float& sigma0 [[buffer(6)]], constant int& S [[buffer(7)]], constant int& o [[buffer(8)]],
-                            device atomic_uint* count [[buffer(9)]], device Cand* out [[buffer(10)]], constant uint& cap [[buffer(11)]],
+                            device atomic_uint* count [[buffer(9)]], device Cand* out [[buffer(10)]], constant uint& capacity [[buffer(11)]],
                             uint id [[thread_position_in_grid]]) {
-        int so = w * h; if ((int)id >= (nd - 2) * so) return;
-        int d = 1 + id / so, y = (id % so) / w, x = id % w;
+        int planeSize = w * h; if ((int)id >= (nd - 2) * planeSize) return;
+        int d = 1 + id / planeSize, y = (id % planeSize) / w, x = id % w;
         if (x < 1 || x > w - 2 || y < 1 || y > h - 2) return;
-        device const float* pt = dog + d * so + y * w + x;
+        device const float* pt = dog + d * planeSize + y * w + x;
         float v = pt[0];
-        bool mx = v >= 0.8f * tp, mn = v <= -0.8f * tp;
-        for (int ds = -1; ds <= 1 && (mx || mn); ds++) for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+        bool isMax = v >= 0.8f * peakThr, isMin = v <= -0.8f * peakThr;
+        for (int ds = -1; ds <= 1 && (isMax || isMin); ds++) for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
             if (ds == 0 && dy == 0 && dx == 0) continue;
-            float u = pt[ds * so + dy * w + dx]; mx = mx && v > u; mn = mn && v < u;
+            float u = pt[ds * planeSize + dy * w + dx]; isMax = isMax && v > u; isMin = isMin && v < u;
         }
-        if (!mx && !mn) return;
+        if (!isMax && !isMin) return;
+        // quadratic refinement: solve Hessian · b = -gradient; move to a neighbor pixel while the offset is > 0.6 (up to 5 times)
         float Dx = 0, Dy = 0, Ds = 0, Dxx = 0, Dyy = 0, Dss = 0, Dxy = 0, Dxs = 0, Dys = 0, b[3] = {0, 0, 0};
         int dx = 0, dy = 0;
         for (int iter = 0; iter < 5; iter++) {
             x += dx; y += dy;
-            pt = dog + d * so + y * w + x;
-            #define AT(a, b, c) pt[(a) + (b) * w + (c) * so]
+            pt = dog + d * planeSize + y * w + x;
+            #define AT(a, b, c) pt[(a) + (b) * w + (c) * planeSize]
             Dx = 0.5f * (AT(1, 0, 0) - AT(-1, 0, 0)); Dy = 0.5f * (AT(0, 1, 0) - AT(0, -1, 0)); Ds = 0.5f * (AT(0, 0, 1) - AT(0, 0, -1));
             Dxx = AT(1, 0, 0) + AT(-1, 0, 0) - 2 * AT(0, 0, 0); Dyy = AT(0, 1, 0) + AT(0, -1, 0) - 2 * AT(0, 0, 0); Dss = AT(0, 0, 1) + AT(0, 0, -1) - 2 * AT(0, 0, 0);
             Dxy = 0.25f * (AT(1, 1, 0) + AT(-1, -1, 0) - AT(-1, 1, 0) - AT(1, -1, 0));
@@ -94,31 +95,34 @@ enum Sift {
             Dys = 0.25f * (AT(0, 1, 1) + AT(0, -1, -1) - AT(0, -1, 1) - AT(0, 1, -1));
             float A[9] = {Dxx, Dxy, Dxs, Dxy, Dyy, Dys, Dxs, Dys, Dss};              // A[i + 3j] = A(i, j)
             b[0] = -Dx; b[1] = -Dy; b[2] = -Ds;
-            bool sing = false;
-            for (int j = 0; j < 3 && !sing; j++) {
-                float maxa = 0, maxabsa = 0; int maxi = -1;
-                for (int i = j; i < 3; i++) { float a = A[i + 3 * j], ab = fabs(a); if (ab > maxabsa) { maxa = a; maxabsa = ab; maxi = i; } }
-                if (maxabsa < 1e-10f) { b[0] = 0; b[1] = 0; b[2] = 0; sing = true; break; }
-                int i = maxi;
-                for (int jj = j; jj < 3; jj++) { float t = A[i + 3 * jj]; A[i + 3 * jj] = A[j + 3 * jj]; A[j + 3 * jj] = t / maxa; }
-                { float t = b[j]; b[j] = b[i]; b[i] = t; b[j] /= maxa; }
+            // Gaussian elimination with partial pivoting (as in VLFeat), then back substitution; singular -> b = 0
+            bool singular = false;
+            for (int j = 0; j < 3 && !singular; j++) {
+                float pivot = 0, pivotAbs = 0; int pivotRow = -1;
+                for (int i = j; i < 3; i++) { float a = A[i + 3 * j], ab = fabs(a); if (ab > pivotAbs) { pivot = a; pivotAbs = ab; pivotRow = i; } }
+                if (pivotAbs < 1e-10f) { b[0] = 0; b[1] = 0; b[2] = 0; singular = true; break; }
+                int i = pivotRow;
+                for (int jj = j; jj < 3; jj++) { float t = A[i + 3 * jj]; A[i + 3 * jj] = A[j + 3 * jj]; A[j + 3 * jj] = t / pivot; }
+                { float t = b[j]; b[j] = b[i]; b[i] = t; b[j] /= pivot; }
                 for (int ii = j + 1; ii < 3; ii++) { float xf = A[ii + 3 * j]; for (int jj = j; jj < 3; jj++) A[ii + 3 * jj] -= xf * A[j + 3 * jj]; b[ii] -= xf * b[j]; }
             }
-            if (!sing) for (int i = 2; i > 0; i--) { float xf = b[i]; for (int ii = i - 1; ii >= 0; ii--) b[ii] -= xf * A[ii + 3 * i]; }
+            if (!singular) for (int i = 2; i > 0; i--) { float xf = b[i]; for (int ii = i - 1; ii >= 0; ii--) b[ii] -= xf * A[ii + 3 * i]; }
             dx = ((b[0] > 0.6f && x < w - 2) ? 1 : 0) + ((b[0] < -0.6f && x > 1) ? -1 : 0);
             dy = ((b[1] > 0.6f && y < h - 2) ? 1 : 0) + ((b[1] < -0.6f && y > 1) ? -1 : 0);
             if (dx == 0 && dy == 0) break;
         }
-        float val = pt[0] + 0.5f * (Dx * b[0] + Dy * b[1] + Ds * b[2]);
-        float score = (Dxx + Dyy) * (Dxx + Dyy) / (Dxx * Dyy - Dxy * Dxy);
+        float val = pt[0] + 0.5f * (Dx * b[0] + Dy * b[1] + Ds * b[2]);       // refined DoG value
+        float edgeScore = (Dxx + Dyy) * (Dxx + Dyy) / (Dxx * Dyy - Dxy * Dxy);
         float xn = x + b[0], yn = y + b[1], s = d - 1, sn = s + b[2];
-        bool good = fabs(val) > tp && score < (te + 1) * (te + 1) / te && score >= 0 && fabs(b[0]) < 1.5f && fabs(b[1]) < 1.5f && fabs(b[2]) < 1.5f
-                    && xn >= 0 && xn <= w - 1 && yn >= 0 && yn <= h - 1 && sn >= -1 && sn <= S + 1;
-        if (!good) return;
-        uint k = atomic_fetch_add_explicit(count, 1u, memory_order_relaxed); if (k >= cap) return;
-        float xper = exp2((float)o);
+        bool strongPeak = fabs(val) > peakThr;
+        bool notEdge = edgeScore < (edgeThr + 1) * (edgeThr + 1) / edgeThr && edgeScore >= 0;
+        bool smallOffset = fabs(b[0]) < 1.5f && fabs(b[1]) < 1.5f && fabs(b[2]) < 1.5f;
+        bool inside = xn >= 0 && xn <= w - 1 && yn >= 0 && yn <= h - 1 && sn >= -1 && sn <= S + 1;
+        if (!(strongPeak && notEdge && smallOffset && inside)) return;
+        uint k = atomic_fetch_add_explicit(count, 1u, memory_order_relaxed); if (k >= capacity) return;
+        float octaveScale = exp2((float)o);                                   // octave pixel -> image pixel
         Cand c; c.ox = xn; c.oy = yn; c.osig = sigma0 * exp2(sn / S); c.s = sn; c.level = (int)s; c.o = o;
-        c.x = xn * xper; c.y = yn * xper; c.sigma = c.osig * xper;
+        c.x = xn * octaveScale; c.y = yn * octaveScale; c.sigma = c.osig * octaveScale;
         out[k] = c;
     }
     // orientations like vl_sift_calc_keypoint_orientations (bilinear histogram of 36, 6 smoothings, peaks > 0.8 max); first maxo (COLMAP)
@@ -129,29 +133,33 @@ enum Sift {
         Cand c = cands[id]; nang[id] = 0;
         float x = c.ox, y = c.oy, sigma = c.osig; int xi = (int)(x + 0.5f), yi = (int)(y + 0.5f);
         if (xi < 0 || xi > w - 1 || yi < 0 || yi > h - 1) return;
-        float sigmaw = 1.5f * sigma; int W = max((int)floor(3.0f * sigmaw), 1);
+        float sigmaw = 1.5f * sigma; int radius = max((int)floor(3.0f * sigmaw), 1);
         device const float* g = grad + 2 * w * h * c.level;
         float hist[36]; for (int i = 0; i < 36; i++) hist[i] = 0;
-        for (int ys = max(-W, -yi); ys <= min(W, h - 1 - yi); ys++) for (int xs = max(-W, -xi); xs <= min(W, w - 1 - xi); xs++) {
+        for (int ys = max(-radius, -yi); ys <= min(radius, h - 1 - yi); ys++) for (int xs = max(-radius, -xi); xs <= min(radius, w - 1 - xi); xs++) {
             float dx = (float)(xi + xs) - x, dy = (float)(yi + ys) - y, r2 = dx * dx + dy * dy;
-            if (r2 >= W * W + 0.6f) continue;
+            if (r2 >= radius * radius + 0.6f) continue;
             float e = r2 / (2 * sigmaw * sigmaw), wgt = e > 25.0f ? 0.f : exp(-e);
             int p = 2 * ((yi + ys) * w + xi + xs); float mod = g[p], ang = g[p + 1], fbin = 36 * ang / PI2;
             int bin = (int)floor(fbin - 0.5f); float rbin = fbin - bin - 0.5f;
             hist[(bin + 36) % 36] += (1 - rbin) * mod * wgt; hist[(bin + 1) % 36] += rbin * mod * wgt;
         }
+        // circular box smoothing [1 1 1] / 3, 6 times
         for (int it = 0; it < 6; it++) {
             float prev = hist[35], first = hist[0]; int i;
             for (i = 0; i < 35; i++) { float nh = (prev + hist[i] + hist[i + 1]) / 3.0f; prev = hist[i]; hist[i] = nh; }
             hist[i] = (prev + hist[i] + first) / 3.0f;
         }
         float maxh = 0; for (int i = 0; i < 36; i++) maxh = max(maxh, hist[i]);
-        int na = 0;
-        for (int i = 0; i < 36 && na < maxo; i++) {
-            float h0 = hist[i], hm = hist[(i + 35) % 36], hp = hist[(i + 1) % 36];
-            if (h0 > 0.8f * maxh && h0 > hm && h0 > hp) { float di = -0.5f * (hp - hm) / (hp + hm - 2 * h0); angles[maxo * id + na] = PI2 * (i + di + 0.5f) / 36; na++; }
+        int numAngles = 0;
+        for (int i = 0; i < 36 && numAngles < maxo; i++) {
+            float h0 = hist[i], hPrev = hist[(i + 35) % 36], hNext = hist[(i + 1) % 36];
+            if (h0 > 0.8f * maxh && h0 > hPrev && h0 > hNext) {
+                float peakOffset = -0.5f * (hNext - hPrev) / (hNext + hPrev - 2 * h0);   // parabola fit through 3 bins
+                angles[maxo * id + numAngles] = PI2 * (i + peakOffset + 0.5f) / 36; numAngles++;
+            }
         }
-        nang[id] = na;
+        nang[id] = numAngles;
     }
     // descriptor like vl_sift_calc_keypoint_descriptor + L1-root, ×512 uint8, UBC permutation (COLMAP); one thread per (candidate, orientation)
     kernel void sift_descr(device const Cand* cands [[buffer(0)]], device const float* grad [[buffer(1)]], constant int& w [[buffer(2)]],
@@ -162,17 +170,18 @@ enum Sift {
         uint ci = id / maxo; int k = id % maxo; if (k >= nang[ci]) return;
         Cand c = cands[ci]; float angle0 = angles[id];
         float x = c.ox, y = c.oy, sigma = c.osig; int xi = (int)(x + 0.5f), yi = (int)(y + 0.5f);
-        float descr[128]; for (int i = 0; i < 128; i++) descr[i] = 0;
+        float descr[128]; for (int i = 0; i < 128; i++) descr[i] = 0;         // [by][bx][orientation], 4×4×8
         device uchar* o = out + 128 * id;
         if (xi < 0 || xi >= w || yi < 0 || yi >= h - 1) { for (int i = 0; i < 128; i++) o[i] = 0; return; }
-        float st0 = sin(angle0), ct0 = cos(angle0), SBP = 3.0f * sigma + 2.220446049250313e-16f;
-        int W = (int)floor(sqrt(2.0f) * SBP * 5 / 2.0f + 0.5f);
+        float st0 = sin(angle0), ct0 = cos(angle0), binSize = 3.0f * sigma + 2.220446049250313e-16f;   // spatial bin size in pixels (magnif 3)
+        int radius = (int)floor(sqrt(2.0f) * binSize * 5 / 2.0f + 0.5f);
         device const float* g = grad + 2 * w * h * c.level;
-        for (int dyi = max(-W, 1 - yi); dyi <= min(W, h - yi - 2); dyi++) for (int dxi = max(-W, 1 - xi); dxi <= min(W, w - xi - 2); dxi++) {
+        for (int dyi = max(-radius, 1 - yi); dyi <= min(radius, h - yi - 2); dyi++) for (int dxi = max(-radius, 1 - xi); dxi <= min(radius, w - xi - 2); dxi++) {
             int p = 2 * ((yi + dyi) * w + xi + dxi); float mod = g[p], angle = g[p + 1];
             float theta = angle - angle0; while (theta > PI2) theta -= PI2; while (theta < 0) theta += PI2;
             float dx = xi + dxi - x, dy = yi + dyi - y;
-            float nx = (ct0 * dx + st0 * dy) / SBP, ny = (-st0 * dx + ct0 * dy) / SBP, nt = 8 * theta / PI2;
+            // position (in bins, rotated to the keypoint orientation) and orientation bin
+            float nx = (ct0 * dx + st0 * dy) / binSize, ny = (-st0 * dx + ct0 * dy) / binSize, nt = 8 * theta / PI2;
             float e = (nx * nx + ny * ny) / (2.0f * 2 * 2), win = e > 25.0f ? 0.f : exp(-e);
             int binx = (int)floor(nx - 0.5f), biny = (int)floor(ny - 0.5f), bint = (int)floor(nt);
             float rbinx = nx - (binx + 0.5f), rbiny = ny - (biny + 0.5f), rbint = nt - bint;
@@ -184,34 +193,38 @@ enum Sift {
                 }
             }
         }
+        // L2 normalize, clip at 0.2, L2 normalize again, then L1-root
         float nrm = 0; for (int i = 0; i < 128; i++) nrm += descr[i] * descr[i]; nrm = sqrt(nrm) + 1.19209290e-07f;
         for (int i = 0; i < 128; i++) { descr[i] /= nrm; if (descr[i] > 0.2f) descr[i] = 0.2f; }
         nrm = 0; for (int i = 0; i < 128; i++) nrm += descr[i] * descr[i]; nrm = sqrt(nrm) + 1.19209290e-07f;
         float l1 = 0; for (int i = 0; i < 128; i++) { descr[i] /= nrm; l1 += descr[i]; }
-        const int q[8] = {0, 7, 6, 5, 4, 3, 2, 1};
+        const int ubcOrientation[8] = {0, 7, 6, 5, 4, 3, 2, 1};             // VLFeat -> UBC orientation bin order
         for (int i = 0; i < 16; i++) for (int kk = 0; kk < 8; kk++) {
             float v = round(512.0f * sqrt(descr[8 * i + kk] / l1));
-            o[8 * i + q[kk]] = (uchar)clamp(v, 0.f, 255.f);
+            o[8 * i + ubcOrientation[kk]] = (uchar)clamp(v, 0.f, 255.f);
         }
     }
     """
 
     static let gpu = GPU.shared
     static var loaded = false
-    static let CAP = 1 << 17                                                     // candidates per octave
+    static let MAX_CANDIDATES = 1 << 17                                          // candidates per octave
 
     /// GPU buffers for the largest octave (base dimensions w, h after upsampling).
     final class Work {
         var w = 0, h = 0
-        var oct = [MTLBuffer](), tmp: MTLBuffer, dog: MTLBuffer, grad: MTLBuffer, cand: MTLBuffer, count: MTLBuffer, ang: MTLBuffer, nang: MTLBuffer, desc: MTLBuffer, gray: MTLBuffer
+        var gaussLevels = [MTLBuffer](), tmp: MTLBuffer, dog: MTLBuffer, grad: MTLBuffer, cand: MTLBuffer, count: MTLBuffer, ang: MTLBuffer, nang: MTLBuffer, desc: MTLBuffer, gray: MTLBuffer
         init(w: Int, h: Int, levels: Int, maxo: Int) {
             self.w = w; self.h = h; let n = w * h
-            for _ in 0..<(levels + 3) { oct.append(gpu.zeros(4 * n)) }
+            for _ in 0..<(levels + 3) { gaussLevels.append(gpu.zeros(4 * n)) }
             tmp = gpu.zeros(4 * n); dog = gpu.zeros(4 * n * (levels + 2)); grad = gpu.zeros(8 * n * levels)
-            cand = gpu.zeros(MemoryLayout<Cand>.stride * CAP); count = gpu.zeros(4)
-            ang = gpu.zeros(4 * CAP * maxo); nang = gpu.zeros(4 * CAP); desc = gpu.zeros(128 * CAP * maxo); gray = gpu.zeros(4 * n)
+            cand = gpu.zeros(MemoryLayout<Cand>.stride * MAX_CANDIDATES); count = gpu.zeros(4)
+            ang = gpu.zeros(4 * MAX_CANDIDATES * maxo); nang = gpu.zeros(4 * MAX_CANDIDATES); desc = gpu.zeros(128 * MAX_CANDIDATES * maxo); gray = gpu.zeros(4 * n)
         }
     }
+
+    /// Image size (width or height) at octave o (o = -1: doubled).
+    static func octaveSize(_ size: Int, _ o: Int) -> Int { o < 0 ? size << (-o) : size >> o }
     static var work: Work? = nil
 
     static func gaussKernel(_ sigma: Double) -> [Float] {
@@ -225,71 +238,82 @@ enum Sift {
         if !loaded { try! gpu.load(src); loaded = true }
         let S = opt.levels, oMin = opt.firstOctave, sigmak = pow(2.0, 1.0 / Double(S)), sigma0 = 1.6 * sigmak
         let dsigma0 = sigma0 * (1 - 1 / (sigmak * sigmak)).squareRoot()
-        let W0 = oMin < 0 ? w << (-oMin) : w >> oMin, H0 = oMin < 0 ? h << (-oMin) : h >> oMin
-        if work == nil || work!.w * work!.h < W0 * H0 { work = Work(w: W0, h: H0, levels: S, maxo: opt.maxOrient) }
+        let baseW = octaveSize(w, oMin), baseH = octaveSize(h, oMin)
+        if work == nil || work!.w * work!.h < baseW * baseH { work = Work(w: baseW, h: baseH, levels: S, maxo: opt.maxOrient) }
         let wk = work!
         memcpy(wk.gray.contents(), gray, 4 * w * h)
         var levelKeys = [[(Key, [UInt8])]]()                                     // per level (octave, DoG): keys with orientations + descriptors
         var levelCount = [Int]()                                                 // number of points per level (without duplication by orientations)
-        let nd = S + 2, ng = S + 3
+        let numDoG = S + 2, numGauss = S + 3
         for oi in 0..<opt.octaves {
-            let o = oMin + oi, ow = o < 0 ? w << (-o) : w >> o, oh = o < 0 ? h << (-o) : h >> o, n = ow * oh
+            let o = oMin + oi, ow = octaveSize(w, o), oh = octaveSize(h, o), n = ow * oh
             let cmd = gpu.q.makeCommandBuffer()!
+            // level 0 of the octave: from the image (first octave) or downsampled from the previous octave, then smoothed up to sigma0 / sigmak
             if oi == 0 {
                 precondition(o == -1 || o == 0, "first octave only -1 or 0")
-                if o < 0 { gpu.run("sift_up2", n, [wk.gray, wk.oct[0], Int32(w), Int32(h)], cmd: cmd) } else { memcpyGPU(wk.gray, wk.oct[0], 4 * n, cmd) }
-                let sa = sigma0 * pow(sigmak, -1.0), sb = 0.5 * pow(2.0, Double(-oMin))
-                if sa > sb { smooth(wk, 0, 0, ow, oh, (sa * sa - sb * sb).squareRoot(), cmd) }
+                if o < 0 { gpu.run("sift_up2", n, [wk.gray, wk.gaussLevels[0], Int32(w), Int32(h)], cmd: cmd) } else { memcpyGPU(wk.gray, wk.gaussLevels[0], 4 * n, cmd) }
+                let targetSigma = sigma0 * pow(sigmak, -1.0), currentSigma = 0.5 * pow(2.0, Double(-oMin))
+                if targetSigma > currentSigma { smooth(wk, 0, 0, ow, oh, (targetSigma * targetSigma - currentSigma * currentSigma).squareRoot(), cmd) }
             } else {
                 let pw = ow * 2, ph = oh * 2
-                gpu.run("sift_down2", n, [wk.oct[S], wk.tmp, Int32(pw), Int32(ph)], cmd: cmd)   // level s_best = min(s_min + S, s_max) = S - 1 (index S)
-                memcpyGPU(wk.tmp, wk.oct[0], 4 * n, cmd)
-                let sa = sigma0 * pow(sigmak, -1.0), sb = sigma0 * pow(sigmak, Double(S - 1 - S))
-                if sa > sb { smooth(wk, 0, 0, ow, oh, (sa * sa - sb * sb).squareRoot(), cmd) }
+                gpu.run("sift_down2", n, [wk.gaussLevels[S], wk.tmp, Int32(pw), Int32(ph)], cmd: cmd)   // level s_best = min(s_min + S, s_max) = S - 1 (index S)
+                memcpyGPU(wk.tmp, wk.gaussLevels[0], 4 * n, cmd)
+                let targetSigma = sigma0 * pow(sigmak, -1.0), currentSigma = sigma0 * pow(sigmak, Double(S - 1 - S))
+                if targetSigma > currentSigma { smooth(wk, 0, 0, ow, oh, (targetSigma * targetSigma - currentSigma * currentSigma).squareRoot(), cmd) }
             }
-            for g in 1..<ng { smooth(wk, g - 1, g, ow, oh, dsigma0 * pow(sigmak, Double(g - 1)), cmd) }   // s = g - 1 (s_min = -1)
-            for d in 0..<nd { gpu.run("sift_dog", n, [wk.oct[d], wk.oct[d + 1], wk.dog, Int32(n), Int32(n * d)], cmd: cmd) }
-            for g in 1...S { gpu.run("sift_grad", n, [wk.oct[g], wk.grad, Int32(ow), Int32(oh), Int32(2 * n * (g - 1))], cmd: cmd) }
+            for g in 1..<numGauss { smooth(wk, g - 1, g, ow, oh, dsigma0 * pow(sigmak, Double(g - 1)), cmd) }   // s = g - 1 (s_min = -1)
+            for d in 0..<numDoG { gpu.run("sift_dog", n, [wk.gaussLevels[d], wk.gaussLevels[d + 1], wk.dog, Int32(n), Int32(n * d)], cmd: cmd) }
+            for g in 1...S { gpu.run("sift_grad", n, [wk.gaussLevels[g], wk.grad, Int32(ow), Int32(oh), Int32(2 * n * (g - 1))], cmd: cmd) }
             memset(wk.count.contents(), 0, 4)
-            gpu.run("sift_detect", (nd - 2) * n, [wk.dog, Int32(ow), Int32(oh), Int32(nd), Float(opt.peak), Float(opt.edge), Float(sigma0), Int32(S), Int32(o),
-                                                 wk.count, wk.cand, UInt32(CAP)], cmd: cmd)
+            gpu.run("sift_detect", (numDoG - 2) * n, [wk.dog, Int32(ow), Int32(oh), Int32(numDoG), Float(opt.peak), Float(opt.edge), Float(sigma0), Int32(S), Int32(o),
+                                                     wk.count, wk.cand, UInt32(MAX_CANDIDATES)], cmd: cmd)
             cmd.commit(); cmd.waitUntilCompleted()
-            let nc = min(Int(wk.count.contents().load(as: UInt32.self)), CAP)
-            if ProcessInfo.processInfo.environment["LIVESPLAT_SIFT_DEBUG"] != nil { print("  octave \(o): \(ow)×\(oh), candidates \(wk.count.contents().load(as: UInt32.self)) (limit \(CAP))") }
-            var perLevel = [[(Key, [UInt8])]](repeating: [], count: S), cnt = [Int](repeating: 0, count: S)
-            if nc > 0 {
+            let numCand = min(Int(wk.count.contents().load(as: UInt32.self)), MAX_CANDIDATES)
+            if ProcessInfo.processInfo.environment["LIVESPLAT_SIFT_DEBUG"] != nil { print("  octave \(o): \(ow)×\(oh), candidates \(wk.count.contents().load(as: UInt32.self)) (limit \(MAX_CANDIDATES))") }
+            var perLevel = [[(Key, [UInt8])]](repeating: [], count: S), perLevelCount = [Int](repeating: 0, count: S)
+            if numCand > 0 {
                 let cmd2 = gpu.q.makeCommandBuffer()!
-                gpu.run("sift_orient", nc, [wk.cand, wk.grad, Int32(ow), Int32(oh), Int32(opt.maxOrient), wk.ang, wk.nang, UInt32(nc)], cmd: cmd2)
-                gpu.run("sift_descr", nc * opt.maxOrient, [wk.cand, wk.grad, Int32(ow), Int32(oh), Int32(opt.maxOrient), wk.ang, wk.nang, wk.desc, UInt32(nc)], cmd: cmd2)
+                gpu.run("sift_orient", numCand, [wk.cand, wk.grad, Int32(ow), Int32(oh), Int32(opt.maxOrient), wk.ang, wk.nang, UInt32(numCand)], cmd: cmd2)
+                gpu.run("sift_descr", numCand * opt.maxOrient, [wk.cand, wk.grad, Int32(ow), Int32(oh), Int32(opt.maxOrient), wk.ang, wk.nang, wk.desc, UInt32(numCand)], cmd: cmd2)
                 cmd2.commit(); cmd2.waitUntilCompleted()
-                let cands = UnsafeBufferPointer(start: wk.cand.contents().assumingMemoryBound(to: Cand.self), count: nc)
-                let na = wk.nang.contents().assumingMemoryBound(to: Int32.self), ang = wk.ang.contents().assumingMemoryBound(to: Float.self)
+                let cands = UnsafeBufferPointer(start: wk.cand.contents().assumingMemoryBound(to: Cand.self), count: numCand)
+                let numAngles = wk.nang.contents().assumingMemoryBound(to: Int32.self), ang = wk.ang.contents().assumingMemoryBound(to: Float.self)
                 let desc = wk.desc.contents().assumingMemoryBound(to: UInt8.self)
-                for i in 0..<nc {
-                    let c = cands[i], lv = Int(c.level); cnt[lv] += 1
-                    for k in 0..<Int(na[i]) {
-                        let j = opt.maxOrient * i + k
-                        perLevel[lv].append((Key(x: c.x + 0.5, y: c.y + 0.5, scale: c.sigma, ori: ang[j]), Array(UnsafeBufferPointer(start: desc + 128 * j, count: 128))))
+                for i in 0..<numCand {
+                    let c = cands[i], lv = Int(c.level); perLevelCount[lv] += 1
+                    for k in 0..<Int(numAngles[i]) {
+                        let j = opt.maxOrient * i + k                           // slot of orientation k of candidate i
+                        let key = Key(x: c.x + 0.5, y: c.y + 0.5, scale: c.sigma, ori: ang[j])
+                        perLevel[lv].append((key, Array(UnsafeBufferPointer(start: desc + 128 * j, count: 128))))
                     }
                 }
             }
-            levelKeys.append(contentsOf: perLevel); levelCount.append(contentsOf: cnt)
+            levelKeys.append(contentsOf: perLevel); levelCount.append(contentsOf: perLevelCount)
         }
         // levels from the coarsest until max features is exceeded (like COLMAP: the whole exceeding level is kept)
-        var first = 0, total = 0
-        for i in stride(from: levelKeys.count - 1, through: 0, by: -1) { total += levelCount[i]; if total > opt.maxFeatures { first = i; break } }
+        var firstLevel = 0, total = 0
+        for i in stride(from: levelKeys.count - 1, through: 0, by: -1) { total += levelCount[i]; if total > opt.maxFeatures { firstLevel = i; break } }
+        @inline(__always) func masked(_ k: Key) -> Bool {
+            guard let m = mask else { return false }
+            let x = Int(k.x), y = Int(k.y)
+            return x >= 0 && x < m.w && y >= 0 && y < m.h && m.px[y * m.w * m.c + x * m.c] == 0
+        }
         var keys = [Key](), desc = [UInt8]()
-        for i in first..<levelKeys.count { for (k, d) in levelKeys[i] {
-            if let m = mask { let x = Int(k.x), y = Int(k.y); if x >= 0 && x < m.w && y >= 0 && y < m.h && m.px[y * m.w * m.c + x * m.c] == 0 { continue } }
-            keys.append(k); desc.append(contentsOf: d) } }
+        for i in firstLevel..<levelKeys.count {
+            for (k, d) in levelKeys[i] where !masked(k) { keys.append(k); desc.append(contentsOf: d) }
+        }
         return Features(keys: keys, desc: desc)
     }
 
-    static func memcpyGPU(_ a: MTLBuffer, _ b: MTLBuffer, _ n: Int, _ cmd: MTLCommandBuffer) { let e = cmd.makeBlitCommandEncoder()!; e.copy(from: a, sourceOffset: 0, to: b, destinationOffset: 0, size: n); e.endEncoding() }
+    static func memcpyGPU(_ src: MTLBuffer, _ dst: MTLBuffer, _ bytes: Int, _ cmd: MTLCommandBuffer) {
+        let e = cmd.makeBlitCommandEncoder()!
+        e.copy(from: src, sourceOffset: 0, to: dst, destinationOffset: 0, size: bytes); e.endEncoding()
+    }
+    /// Separable Gaussian blur of level `from` into level `to` (through wk.tmp).
     static func smooth(_ wk: Work, _ from: Int, _ to: Int, _ w: Int, _ h: Int, _ sigma: Double, _ cmd: MTLCommandBuffer) {
         let k = gaussKernel(sigma), r = Int32(k.count / 2), n = w * h
-        gpu.run("sift_gauss", n, [wk.oct[from], wk.tmp, k, r, Int32(w), Int32(h), Int32(0)], cmd: cmd)
-        gpu.run("sift_gauss", n, [wk.tmp, wk.oct[to], k, r, Int32(w), Int32(h), Int32(1)], cmd: cmd)
+        gpu.run("sift_gauss", n, [wk.gaussLevels[from], wk.tmp, k, r, Int32(w), Int32(h), Int32(0)], cmd: cmd)
+        gpu.run("sift_gauss", n, [wk.tmp, wk.gaussLevels[to], k, r, Int32(w), Int32(h), Int32(1)], cmd: cmd)
     }
 
     // MARK: images and database
@@ -306,76 +330,97 @@ enum Sift {
     }
 
     /// Features of all images from the images table -> keypoints, descriptors (replaces existing ones); masks <masks>/<name>.png (0 = skip).
+    /// Mask <masks>/<name>.png if it exists.
+    static func loadMask(_ masks: String?, _ name: String) throws -> Image8? {
+        guard let dir = masks, FileManager.default.fileExists(atPath: "\(dir)/\(name).png") else { return nil }
+        return try Image8.read("\(dir)/\(name).png", channels: 1)
+    }
+
     static func runDB(db path: String, images: String, masks: String?, _ opt: Opts = Opts(), progress: ((Double) -> Void)? = nil, log: ((String) -> Void)? = nil) throws {
-        let t0 = Date(), d = try Match.DB(path), fm = FileManager.default
-        var im = [(UInt32, String)]()
-        try d.rows("SELECT image_id, name FROM images ORDER BY image_id") { s in im.append((UInt32(sqlite3_column_int64(s, 0)), String(cString: sqlite3_column_text(s, 1)))) }
-        try d.exec("DELETE FROM keypoints; DELETE FROM descriptors; BEGIN")
-        var sk: OpaquePointer?, sd: OpaquePointer?
-        guard sqlite3_prepare_v2(d.db, "INSERT INTO keypoints (image_id, rows, cols, data) VALUES (?, ?, 6, ?)", -1, &sk, nil) == SQLITE_OK,
-              sqlite3_prepare_v2(d.db, "INSERT INTO descriptors (image_id, type, rows, cols, data) VALUES (?, 0, ?, 128, ?)", -1, &sd, nil) == SQLITE_OK else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(d.db)))") }
-        defer { sqlite3_finalize(sk); sqlite3_finalize(sd) }
+        let t0 = Date(), database = try Match.DB(path)
+        var imageList = [(UInt32, String)]()
+        try database.rows("SELECT image_id, name FROM images ORDER BY image_id") { s in imageList.append((UInt32(sqlite3_column_int64(s, 0)), String(cString: sqlite3_column_text(s, 1)))) }
+        try database.exec("DELETE FROM keypoints; DELETE FROM descriptors; BEGIN")
+        func sqliteError() -> Fail { Fail("sqlite: \(String(cString: sqlite3_errmsg(database.db)))") }
+        var insertKeypoints: OpaquePointer?, insertDescriptors: OpaquePointer?
+        guard sqlite3_prepare_v2(database.db, "INSERT INTO keypoints (image_id, rows, cols, data) VALUES (?, ?, 6, ?)", -1, &insertKeypoints, nil) == SQLITE_OK,
+              sqlite3_prepare_v2(database.db, "INSERT INTO descriptors (image_id, type, rows, cols, data) VALUES (?, 0, ?, 128, ?)", -1, &insertDescriptors, nil) == SQLITE_OK
+        else { throw sqliteError() }
+        defer { sqlite3_finalize(insertKeypoints); sqlite3_finalize(insertDescriptors) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         var total = 0, tGPU = 0.0
-        for (k, (id, name)) in im.enumerated() {
+        for (k, (id, name)) in imageList.enumerated() {
             let (g, w, h) = try gray("\(images)/\(name)")
-            var mask: Image8? = nil
-            if let m = masks, fm.fileExists(atPath: "\(m)/\(name).png") { mask = try Image8.read("\(m)/\(name).png", channels: 1) }
+            let mask = try loadMask(masks, name)
             let t = Date(); let f = extract(g, w: w, h: h, mask: mask, opt); tGPU += Date().timeIntervalSince(t)
+            // keypoint rows in COLMAP layout: x, y, affine shape a11 a12 a21 a22 (= scale · rotation)
             var kp = [Float](); kp.reserveCapacity(6 * f.keys.count)
             for q in f.keys { let c = q.scale * cos(q.ori), sn = q.scale * sin(q.ori); kp += [q.x, q.y, c, -sn, sn, c] }
-            sqlite3_bind_int64(sk, 1, Int64(id)); sqlite3_bind_int64(sk, 2, Int64(f.keys.count))
-            kp.withUnsafeBytes { _ = sqlite3_bind_blob(sk, 3, $0.baseAddress, Int32($0.count), transient) }
-            guard sqlite3_step(sk) == SQLITE_DONE else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(d.db)))") }; sqlite3_reset(sk)
-            sqlite3_bind_int64(sd, 1, Int64(id)); sqlite3_bind_int64(sd, 2, Int64(f.keys.count))
-            f.desc.withUnsafeBytes { _ = sqlite3_bind_blob(sd, 3, $0.baseAddress, Int32($0.count), transient) }
-            guard sqlite3_step(sd) == SQLITE_DONE else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(d.db)))") }; sqlite3_reset(sd)
+            sqlite3_bind_int64(insertKeypoints, 1, Int64(id)); sqlite3_bind_int64(insertKeypoints, 2, Int64(f.keys.count))
+            kp.withUnsafeBytes { _ = sqlite3_bind_blob(insertKeypoints, 3, $0.baseAddress, Int32($0.count), transient) }
+            guard sqlite3_step(insertKeypoints) == SQLITE_DONE else { throw sqliteError() }; sqlite3_reset(insertKeypoints)
+            sqlite3_bind_int64(insertDescriptors, 1, Int64(id)); sqlite3_bind_int64(insertDescriptors, 2, Int64(f.keys.count))
+            f.desc.withUnsafeBytes { _ = sqlite3_bind_blob(insertDescriptors, 3, $0.baseAddress, Int32($0.count), transient) }
+            guard sqlite3_step(insertDescriptors) == SQLITE_DONE else { throw sqliteError() }; sqlite3_reset(insertDescriptors)
             total += f.keys.count
-            if (k + 1) % 100 == 0 || k + 1 == im.count { log?("features: \(k + 1) / \(im.count) images, \(total / (k + 1)) per image") }
-            if (k + 1) % 10 == 0 { progress?(Double(k + 1) / Double(im.count)) }
+            if (k + 1) % 100 == 0 || k + 1 == imageList.count { log?("features: \(k + 1) / \(imageList.count) images, \(total / (k + 1)) per image") }
+            if (k + 1) % 10 == 0 { progress?(Double(k + 1) / Double(imageList.count)) }
         }
-        try d.exec("COMMIT")
-        print(String(format: "DONE: %d images, %d features (%.0f per image); extraction %.1f s, total %.1f s", im.count, total, Double(total) / Double(max(1, im.count)), tGPU, Date().timeIntervalSince(t0)))
+        try database.exec("COMMIT")
+        print(String(format: "DONE: %d images, %d features (%.0f per image); extraction %.1f s, total %.1f s", imageList.count, total, Double(total) / Double(max(1, imageList.count)), tGPU, Date().timeIntervalSince(t0)))
     }
+
+    /// Euclidean distance between descriptor i of `a` and descriptor j of `b` (128 bytes each).
+    static func descriptorDistance(_ a: [UInt8], _ i: Int, _ b: [UInt8], _ j: Int) -> Double {
+        var s2 = 0.0
+        for k in 0..<128 { let u = Double(a[128 * i + k]) - Double(b[128 * j + k]); s2 += u * u }
+        return s2.squareRoot()
+    }
+
+    /// Upper median (0 for an empty array).
+    static func upperMedian(_ a: [Double]) -> Double { a.isEmpty ? 0 : a.sorted()[a.count / 2] }
 
     /// Agreement check against COLMAP features in the database: first n images; repeatability (our point within 1 px, scale 10 %, angle 10°),
     /// descriptor distance of matched points vs random ones.
     static func compare(db path: String, images: String, masks: String?, n: Int, _ opt: Opts = Opts()) throws {
-        let d = try Match.DB("file:\(path)?immutable=1"), fm = FileManager.default
-        var im = [(UInt32, String)]()
-        try d.rows("SELECT image_id, name FROM images ORDER BY image_id LIMIT \(n)") { s in im.append((UInt32(sqlite3_column_int64(s, 0)), String(cString: sqlite3_column_text(s, 1)))) }
-        let (data, at) = try d.descriptors()
-        var kpc = [UInt32: [Float]]()
-        try d.rows("SELECT image_id, rows, data FROM keypoints") { s in let id = UInt32(sqlite3_column_int64(s, 0)), m = Int(sqlite3_column_int64(s, 1))
-            if let b = sqlite3_column_blob(s, 2) { kpc[id] = Array(UnsafeBufferPointer(start: b.assumingMemoryBound(to: Float.self), count: 6 * m)) } }
+        let database = try Match.DB("file:\(path)?immutable=1")
+        var imageList = [(UInt32, String)]()
+        try database.rows("SELECT image_id, name FROM images ORDER BY image_id LIMIT \(n)") { s in imageList.append((UInt32(sqlite3_column_int64(s, 0)), String(cString: sqlite3_column_text(s, 1)))) }
+        let (colmapDesc, descOffset) = try database.descriptors()
+        var colmapKeypoints = [UInt32: [Float]]()
+        try database.rows("SELECT image_id, rows, data FROM keypoints") { s in let id = UInt32(sqlite3_column_int64(s, 0)), m = Int(sqlite3_column_int64(s, 1))
+            if let b = sqlite3_column_blob(s, 2) { colmapKeypoints[id] = Array(UnsafeBufferPointer(start: b.assumingMemoryBound(to: Float.self), count: 6 * m)) } }
+        /// octave index 0...5 of a keypoint scale (o + 1 for scale 1.6 · 2^o)
+        func octaveBin(_ scale: Float) -> Int { max(0, min(5, Int(floor(log2(Double(scale) / 1.6)) + 1))) }
         var g = SplitMix(5)
-        for (id, name) in im {
+        for (id, name) in imageList {
             let (gr, w, h) = try gray("\(images)/\(name)")
-            var mask: Image8? = nil
-            if let m = masks, fm.fileExists(atPath: "\(m)/\(name).png") { mask = try Image8.read("\(m)/\(name).png", channels: 1) }
+            let mask = try loadMask(masks, name)
             let t = Date(); let f = extract(gr, w: w, h: h, mask: mask, opt); let dt = Date().timeIntervalSince(t)
-            let c = kpc[id] ?? [], nc = c.count / 6, (off, _) = at[id] ?? (0, 0)
-            // grid of our points
+            let c = colmapKeypoints[id] ?? [], nc = c.count / 6, (off, _) = descOffset[id] ?? (0, 0)
+            // grid of our points (4 px cells)
             var grid = [Int: [Int]](); func cell(_ x: Float, _ y: Float) -> Int { Int(y / 4) * 100000 + Int(x / 4) }
             for (i, q) in f.keys.enumerated() { grid[cell(q.x, q.y), default: []].append(i) }
             var hit = 0, dpos = [Double](), ddesc = [Double](), drand = [Double](), octHit = [Int: Int](), octAll = [Int: Int](), octOurs = [Int: Int]()
-            for q in f.keys { octOurs[max(0, min(5, Int(floor(log2(Double(q.scale) / 1.6)) + 1))), default: 0] += 1 }
+            for q in f.keys { octOurs[octaveBin(q.scale), default: 0] += 1 }
             for i in 0..<nc {
                 let x = c[6 * i], y = c[6 * i + 1], a11 = c[6 * i + 2], a21 = c[6 * i + 4], sc = (a11 * a11 + a21 * a21).squareRoot(), ori = atan2(a21, a11)
-                octAll[max(0, min(5, Int(floor(log2(Double(sc) / 1.6)) + 1))), default: 0] += 1
-                var best = -1, bd = Float(1)
+                octAll[octaveBin(sc), default: 0] += 1
+                // our nearest point in the 3×3 neighboring cells with a similar scale and orientation
+                var best = -1, bestDist = Float(1)
                 for dy in -1...1 { for dx in -1...1 { for j in grid[cell(x, y) + dy * 100000 + dx] ?? [] {
                     let q = f.keys[j], e = ((q.x - x) * (q.x - x) + (q.y - y) * (q.y - y)).squareRoot()
                     var da = abs(q.ori - ori); if da > .pi { da = 2 * .pi - da }
-                    if e < bd && abs(log(q.scale / sc)) < 0.1 && da < 10 * .pi / 180 { bd = e; best = j }
+                    if e < bestDist && abs(log(q.scale / sc)) < 0.1 && da < 10 * .pi / 180 { bestDist = e; best = j }
                 } } }
                 if best < 0 { continue }
-                hit += 1; dpos.append(Double(bd))
-                var s2 = 0.0; for k in 0..<128 { let u = Double(data[128 * (off + i) + k]) - Double(f.desc[128 * best + k]); s2 += u * u }; ddesc.append(s2.squareRoot())
-                let r = Int(g.next() % UInt64(f.keys.count)); s2 = 0; for k in 0..<128 { let u = Double(data[128 * (off + i) + k]) - Double(f.desc[128 * r + k]); s2 += u * u }; drand.append(s2.squareRoot())
-                octHit[max(0, min(5, Int(floor(log2(Double(sc) / 1.6)) + 1))), default: 0] += 1
+                hit += 1; dpos.append(Double(bestDist))
+                ddesc.append(descriptorDistance(colmapDesc, off + i, f.desc, best))
+                let r = Int(g.next() % UInt64(f.keys.count))
+                drand.append(descriptorDistance(colmapDesc, off + i, f.desc, r))
+                octHit[octaveBin(sc), default: 0] += 1
             }
-            func med(_ a: [Double]) -> Double { a.isEmpty ? 0 : a.sorted()[a.count / 2] }
+            let med = upperMedian
             print(String(format: "%@: COLMAP %d features, ours %d; matched %d (%.1f %%), median position error %.3f px, median descriptor distance %.1f (random %.1f); %.0f ms",
                          name, nc, f.keys.count, hit, 100 * Double(hit) / Double(max(1, nc)), med(dpos), med(ddesc), med(drand), dt * 1000))
             print("   by octave (scale 1.6·2^o): " + (0...5).map { "o\($0 - 1): COLMAP \(octAll[$0] ?? 0) ours \(octOurs[$0] ?? 0) common \(octHit[$0] ?? 0)" }.joined(separator: "; "))
@@ -420,17 +465,18 @@ enum Sift {
         var hit = 0, dd = [Double](), dr = [Double]()
         for (i, a) in fa.keys.enumerated() {
             let tx = a.y, ty = Float(W) - a.x                                        // (u, v) -> (v, W - u)
-            var best = -1, bd: Float = 1
+            var best = -1, bestDist: Float = 1
             for (j, b) in fb.keys.enumerated() {
                 let e = ((b.x - tx) * (b.x - tx) + (b.y - ty) * (b.y - ty)).squareRoot()
-                if e < bd && abs(log(b.scale / a.scale)) < 0.2 { bd = e; best = j }
+                if e < bestDist && abs(log(b.scale / a.scale)) < 0.2 { bestDist = e; best = j }
             }
             if best < 0 { continue }
             hit += 1
-            var s2 = 0.0; for q in 0..<128 { let d = Double(fa.desc[128 * i + q]) - Double(fb.desc[128 * best + q]); s2 += d * d }; dd.append(s2.squareRoot())
-            let rj = Int(g.next() % UInt64(fb.keys.count)); s2 = 0; for q in 0..<128 { let d = Double(fa.desc[128 * i + q]) - Double(fb.desc[128 * rj + q]); s2 += d * d }; dr.append(s2.squareRoot())
+            dd.append(descriptorDistance(fa.desc, i, fb.desc, best))
+            let rj = Int(g.next() % UInt64(fb.keys.count))
+            dr.append(descriptorDistance(fa.desc, i, fb.desc, rj))
         }
-        func med(_ a: [Double]) -> Double { a.isEmpty ? 0 : a.sorted()[a.count / 2] }
+        let med = upperMedian
         let rep = Double(hit) / Double(max(1, fa.keys.count))
         try expect(fa.keys.count > 200 && rep > 0.8 && med(dd) < 0.4 * med(dr),
                    String(format: "texture rotated by 90°: %d points, repeatability %.0f %%, descriptor distance %.0f vs random %.0f", fa.keys.count, 100 * rep, med(dd), med(dr)))

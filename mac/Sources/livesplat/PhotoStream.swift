@@ -9,6 +9,9 @@ import Metal
 
 final class PhotoStream {
     static let SLOTS = 4
+    /// Depth inputs (da3c, prior, prior_conf) are DEPTH_W×DEPTH_H; the XYZ target and free-space depth are TARGET_W×TARGET_H (every 2nd pixel).
+    private static let DEPTH_W = 640, DEPTH_H = 480, TARGET_W = 320, TARGET_H = 240
+    /// gt: RGB photo, mask: person mask bits, wsm: range loss weights, xz/xc: XYZ target depth/confidence, fz: da3c depth for free space.
     struct Slot { let gt: MTLBuffer, mask: MTLBuffer, wsm: MTLBuffer, xz: MTLBuffer, xc: MTLBuffer, fz: MTLBuffer; var hasX = false }
     let W: Int, H: Int
     var slots: [Slot]
@@ -16,12 +19,18 @@ final class PhotoStream {
     var thread: Thread? = nil
 
     init(S: String, names: [String], schedule: [Int], W: Int, H: Int, rsm: Float, win: Int) {
-        self.W = W; self.H = H; let g = GPU.shared
-        slots = (0..<PhotoStream.SLOTS).map { _ in Slot(gt: g.zeros(W * H * 3), mask: g.zeros((W * H + 7) / 8), wsm: g.zeros(4 * W * H), xz: g.zeros(320 * 240 * 2), xc: g.zeros(320 * 240 * 2), fz: g.zeros(320 * 240 * 4)) }
+        self.W = W; self.H = H; let gpu = GPU.shared
+        let targetPixels = PhotoStream.TARGET_W * PhotoStream.TARGET_H
+        slots = (0..<PhotoStream.SLOTS).map { _ in
+            Slot(gt: gpu.zeros(W * H * 3), mask: gpu.zeros((W * H + 7) / 8), wsm: gpu.zeros(4 * W * H),
+                 xz: gpu.zeros(targetPixels * 2), xc: gpu.zeros(targetPixels * 2), fz: gpu.zeros(targetPixels * 4))
+        }
+        // producer: fills slot (step % SLOTS) for each training step once a slot is free
         thread = Thread { [unowned self] in
-            for (t, k) in schedule.enumerated() {
+            for (step, frame) in schedule.enumerated() {
                 self.free.wait()
-                self.slots[t % PhotoStream.SLOTS].hasX = PhotoStream.prepare(S, names[k], self.slots[t % PhotoStream.SLOTS], W, H, rsm, win)
+                let slot = step % PhotoStream.SLOTS
+                self.slots[slot].hasX = PhotoStream.prepare(S, names[frame], self.slots[slot], W, H, rsm, win)
                 self.ready.signal()
             }
         }
@@ -33,89 +42,149 @@ final class PhotoStream {
     func release() { free.signal() }
 
     /// Prepares a frame into a set; returns whether there is an XYZ target.
-    static func prepare(_ S: String, _ name: String, _ s: Slot, _ W: Int, _ H: Int, _ rsm: Float, _ win: Int) -> Bool {
+    static func prepare(_ sessionDir: String, _ name: String, _ slot: Slot, _ W: Int, _ H: Int, _ rangeSmooth: Float, _ win: Int) -> Bool {
         let n = W * H
-        // photo
-        let gt = s.gt.ptr(UInt8.self)
-        if let im = try? Image8.read("\(S)/frames/\(name).jpg") {
-            let r = Depth.resizeArea(im, W, H)
-            r.px.withUnsafeBufferPointer { p in for i in 0..<n { gt[3 * i] = p[3 * i + 2]; gt[3 * i + 1] = p[3 * i + 1]; gt[3 * i + 2] = p[3 * i] } }   // BGR -> RGB
-        } else { memset(gt, 0, 3 * n) }
-        // mask 640×480 -> W×H nearest, bits from the most significant
-        let mb = s.mask.ptr(UInt8.self); memset(mb, 0, (n + 7) / 8)
-        if let m = try? Image8.read("\(S)/masks/\(name).png", channels: 1) {
-            for y in 0..<H { let sy = (y * m.h / H) * m.w; for x in 0..<W where m.px[sy + x * m.w / W] > 0 { let p = y * W + x; mb[p >> 3] |= UInt8(0x80 >> (p & 7)) } }
-        }
-        // range weight map: photo brightness smoothness (7×7 window, mean over in-image pixels) and share of interpolated pixels (win window)
-        var gray = [Float](repeating: 0, count: n), g2 = [Float](repeating: 0, count: n)
-        for i in 0..<n { let v = (Float(gt[3 * i]) / 255 + Float(gt[3 * i + 1]) / 255 + Float(gt[3 * i + 2]) / 255) / 3; gray[i] = v; g2[i] = v * v }
-        let mu = box(gray, W, H, 3), m2 = box(g2, W, H, 3)
-        var wsm = [Float](repeating: 0, count: n)
-        for i in 0..<n { let sd = max(m2[i] - mu[i] * mu[i], 0).squareRoot(); wsm[i] = 1 / (1 + (sd / rsm) * (sd / rsm)) }
-        let fzp = s.fz.ptr(Float.self); memset(fzp, 0, 320 * 240 * 4)
-        if let d = FileManager.default.contents(atPath: "\(S)/depth/da3c/\(name).bin"), d.count >= 640 * 480 * 3 {
-            d.withUnsafeBytes { b in                                            // da3c depth (including uncertain) for the free-space penalty, 320×240
-                for y in 0..<240 { for x in 0..<320 { fzp[y * 320 + x] = Float(b.loadUnaligned(fromByteOffset: 2 * ((y * 2) * 640 + x * 2), as: UInt16.self)) / 1000 } }
+        let rgb = slot.gt.ptr(UInt8.self)
+        loadPhoto("\(sessionDir)/frames/\(name).jpg", into: rgb, W, H)
+        loadMask("\(sessionDir)/masks/\(name).png", into: slot.mask.ptr(UInt8.self), W, H)
+        var weights = smoothnessWeights(rgb, W, H, rangeSmooth)
+        let freeDepth = slot.fz.ptr(Float.self); memset(freeDepth, 0, TARGET_W * TARGET_H * 4)
+        // da3c file: DEPTH_W×DEPTH_H UInt16 depth in mm, then DEPTH_W×DEPTH_H bytes (1 = interpolated pixel)
+        let depthPixels = DEPTH_W * DEPTH_H
+        if let da3c = FileManager.default.contents(atPath: "\(sessionDir)/depth/da3c/\(name).bin"), da3c.count >= depthPixels * 3 {
+            da3c.withUnsafeBytes { bytes in                                     // da3c depth (including uncertain) for the free-space penalty, 320×240
+                for y in 0..<TARGET_H { for x in 0..<TARGET_W {
+                    let src = (y * 2) * DEPTH_W + x * 2
+                    freeDepth[y * TARGET_W + x] = Float(bytes.loadUnaligned(fromByteOffset: 2 * src, as: UInt16.self)) / 1000
+                } }
             }
-            var fi = [Float](repeating: 0, count: n)
-            d.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
-                let src = b.bindMemory(to: UInt8.self)
-                for y in 0..<H { for x in 0..<W { fi[y * W + x] = src[640 * 480 * 2 + (y * 480 / H) * 640 + x * 640 / W] == 1 ? 1 : 0 } }
+            var interpolated = [Float](repeating: 0, count: n)                  // 1 where da3c depth was interpolated, resized to W×H (nearest)
+            da3c.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                for y in 0..<H { for x in 0..<W {
+                    interpolated[y * W + x] = bytes[depthPixels * 2 + (y * DEPTH_H / H) * DEPTH_W + x * DEPTH_W / W] == 1 ? 1 : 0
+                } }
             }
-            let bi = box(fi, W, H, win / 2); for i in 0..<n { wsm[i] = max(wsm[i], bi[i]) }
+            let interpolatedShare = box(interpolated, W, H, win / 2)
+            for i in 0..<n { weights[i] = max(weights[i], interpolatedShare[i]) }
         }
-        wsm.withUnsafeBytes { _ = memcpy(s.wsm.contents(), $0.baseAddress!, $0.count) }
-        // XYZ target: prior depth + confidence (16-bit PNG alpha), depth edges (jump within 3×3 > 3 %·z + 2 cm) with a 2 px band excluded, 320×240
-        guard let pd = FileManager.default.contents(atPath: "\(S)/depth/prior/\(name).bin") else { return false }
-        let z = pd.withUnsafeBytes { b in (0..<(640 * 480)).map { Float(b.loadUnaligned(fromByteOffset: 2 * $0, as: UInt16.self)) / 1000 } }
-        var cf = [Float](repeating: 0, count: 640 * 480)
-        if let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: "\(S)/depth/prior_conf/\(name).png") as CFURL, nil), let im = CGImageSourceCreateImageAtIndex(src, 0, nil),
-           let d = im.dataProvider?.data as Data?, im.bitsPerComponent == 16, im.bitsPerPixel == 64 {
-            let le = (im.bitmapInfo.rawValue & CGBitmapInfo.byteOrderMask.rawValue) == CGBitmapInfo.byteOrder16Little.rawValue
-            d.withUnsafeBytes { b in for p in 0..<(640 * 480) { let v = b.loadUnaligned(fromByteOffset: 8 * p + 6, as: UInt16.self); cf[p] = Float(le ? v : v.byteSwapped) / 65535 } }
-        }
-        var e = [Bool](repeating: false, count: 640 * 480)
-        for y in 0..<480 { for x in 0..<640 {
-            var mx: Float = 0, mn: Float = 1e9
-            for dy in -1...1 { for dx in -1...1 { let v = z[min(max(y + dy, 0), 479) * 640 + min(max(x + dx, 0), 639)]; mx = max(mx, v); mn = min(mn, v > 0 ? v : 1e9) } }
-            if mx - mn > Trainer.EDGE_REL * max(z[y * 640 + x], 0.1) + Trainer.EDGE_ABS { e[y * 640 + x] = true }   // the same measure as in flatness
-        } }
-        for _ in 0..<2 {
-            var e2 = e
-            for y in 0..<480 { for x in 0..<640 where !e[y * 640 + x] {
-                outer: for dy in -1...1 { for dx in -1...1 { let yy = y + dy, xx = x + dx; if yy >= 0 && yy < 480 && xx >= 0 && xx < 640 && e[yy * 640 + xx] { e2[y * 640 + x] = true; break outer } } }
-            } }
-            e = e2
-        }
-        let xz = s.xz.ptr(Float16.self), xc = s.xc.ptr(Float16.self)
-        for y in 0..<240 { for x in 0..<320 {
-            let q = (y * 2) * 640 + x * 2, ok = !(e[q] || z[q] <= 0 || cf[q] < 0.05)
-            xz[y * 320 + x] = Float16(z[q]); xc[y * 320 + x] = Float16(ok ? cf[q] : 0)
+        weights.withUnsafeBytes { _ = memcpy(slot.wsm.contents(), $0.baseAddress!, $0.count) }
+        // XYZ target: prior depth + confidence (16-bit PNG alpha), depth edges excluded, 320×240
+        guard let prior = FileManager.default.contents(atPath: "\(sessionDir)/depth/prior/\(name).bin") else { return false }
+        let z = prior.withUnsafeBytes { b in (0..<depthPixels).map { Float(b.loadUnaligned(fromByteOffset: 2 * $0, as: UInt16.self)) / 1000 } }
+        let confidence = loadConfidence("\(sessionDir)/depth/prior_conf/\(name).png")
+        let edge = depthEdges(z)
+        let targetZ = slot.xz.ptr(Float16.self), targetConf = slot.xc.ptr(Float16.self)
+        for y in 0..<TARGET_H { for x in 0..<TARGET_W {
+            let q = (y * 2) * DEPTH_W + x * 2, ok = !(edge[q] || z[q] <= 0 || confidence[q] < 0.05)
+            targetZ[y * TARGET_W + x] = Float16(z[q]); targetConf[y * TARGET_W + x] = Float16(ok ? confidence[q] : 0)
         } }
         return true
     }
 
-    /// Mean over a (2k+1)² window computed only from in-image pixels (like avg_pool2d with count_include_pad = False); running sums in Double.
-    static func box(_ a: [Float], _ W: Int, _ H: Int, _ k: Int) -> [Float] {
-        var h = [Float](repeating: 0, count: W * H), o = [Float](repeating: 0, count: W * H)
+    /// Photo resized to W×H (like cv2.INTER_AREA), BGR -> RGB; black if the file can't be read.
+    private static func loadPhoto(_ path: String, into rgb: UnsafeMutablePointer<UInt8>, _ W: Int, _ H: Int) {
+        let n = W * H
+        guard let image = try? Image8.read(path) else { memset(rgb, 0, 3 * n); return }
+        let resized = Depth.resizeArea(image, W, H)
+        resized.px.withUnsafeBufferPointer { bgr in
+            for i in 0..<n { rgb[3 * i] = bgr[3 * i + 2]; rgb[3 * i + 1] = bgr[3 * i + 1]; rgb[3 * i + 2] = bgr[3 * i] }
+        }
+    }
+
+    /// Mask (640×480) -> W×H nearest, packed 8 pixels per byte, most significant bit first (like np.packbits); all zero without a mask file.
+    private static func loadMask(_ path: String, into bits: UnsafeMutablePointer<UInt8>, _ W: Int, _ H: Int) {
+        memset(bits, 0, (W * H + 7) / 8)
+        guard let mask = try? Image8.read(path, channels: 1) else { return }
         for y in 0..<H {
-            var s = 0.0; let r = y * W
-            for x in 0..<min(k, W) { s += Double(a[r + x]) }
-            for x in 0..<W {
-                if x + k < W { s += Double(a[r + x + k]) }
-                if x - k - 1 >= 0 { s -= Double(a[r + x - k - 1]) }
-                h[r + x] = Float(s / Double(min(W - 1, x + k) - max(0, x - k) + 1))
+            let row = (y * mask.h / H) * mask.w
+            for x in 0..<W where mask.px[row + x * mask.w / W] > 0 {
+                let p = y * W + x
+                bits[p >> 3] |= UInt8(0x80 >> (p & 7))
+            }
+        }
+    }
+
+    /// Range loss weight from photo smoothness: 1 / (1 + (σ / rangeSmooth)²), σ = brightness standard deviation in a 7×7 window.
+    private static func smoothnessWeights(_ rgb: UnsafeMutablePointer<UInt8>, _ W: Int, _ H: Int, _ rangeSmooth: Float) -> [Float] {
+        let n = W * H
+        var gray = [Float](repeating: 0, count: n), graySquared = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            let v = (Float(rgb[3 * i]) / 255 + Float(rgb[3 * i + 1]) / 255 + Float(rgb[3 * i + 2]) / 255) / 3
+            gray[i] = v; graySquared[i] = v * v
+        }
+        let mean = box(gray, W, H, 3), meanOfSquares = box(graySquared, W, H, 3)
+        var weights = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            let sd = max(meanOfSquares[i] - mean[i] * mean[i], 0).squareRoot()
+            weights[i] = 1 / (1 + (sd / rangeSmooth) * (sd / rangeSmooth))
+        }
+        return weights
+    }
+
+    /// Prior depth confidence 0...1 from the alpha channel of a 16-bit RGBA PNG (640×480); all zero if missing or in another format.
+    private static func loadConfidence(_ path: String) -> [Float] {
+        var confidence = [Float](repeating: 0, count: DEPTH_W * DEPTH_H)
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let data = image.dataProvider?.data as Data?, image.bitsPerComponent == 16, image.bitsPerPixel == 64 else { return confidence }
+        let littleEndian = (image.bitmapInfo.rawValue & CGBitmapInfo.byteOrderMask.rawValue) == CGBitmapInfo.byteOrder16Little.rawValue
+        data.withUnsafeBytes { b in
+            for p in 0..<(DEPTH_W * DEPTH_H) {
+                let alpha = b.loadUnaligned(fromByteOffset: 8 * p + 6, as: UInt16.self)
+                confidence[p] = Float(littleEndian ? alpha : alpha.byteSwapped) / 65535
+            }
+        }
+        return confidence
+    }
+
+    /// Depth edges of a 640×480 depth map: jump within 3×3 > EDGE_REL·z + EDGE_ABS (the same measure as in flatness), widened by 2 px.
+    private static func depthEdges(_ z: [Float]) -> [Bool] {
+        let w = DEPTH_W, h = DEPTH_H
+        var edge = [Bool](repeating: false, count: w * h)
+        for y in 0..<h { for x in 0..<w {
+            var maxZ: Float = 0, minZ: Float = 1e9                             // minZ: valid (> 0) depths only
+            for dy in -1...1 { for dx in -1...1 {
+                let v = z[min(max(y + dy, 0), h - 1) * w + min(max(x + dx, 0), w - 1)]
+                maxZ = max(maxZ, v); minZ = min(minZ, v > 0 ? v : 1e9)
+            } }
+            if maxZ - minZ > Trainer.EDGE_REL * max(z[y * w + x], 0.1) + Trainer.EDGE_ABS { edge[y * w + x] = true }
+        } }
+        for _ in 0..<2 {                                                        // dilate by 1 px, twice
+            var widened = edge
+            for y in 0..<h { for x in 0..<w where !edge[y * w + x] {
+                neighbors: for dy in -1...1 { for dx in -1...1 {
+                    let ny = y + dy, nx = x + dx
+                    if ny >= 0 && ny < h && nx >= 0 && nx < w && edge[ny * w + nx] { widened[y * w + x] = true; break neighbors }
+                } }
+            } }
+            edge = widened
+        }
+        return edge
+    }
+
+    /// Mean over a (2k+1)² window computed only from in-image pixels (like avg_pool2d with count_include_pad = False); running sums in Double.
+    static func box(_ values: [Float], _ W: Int, _ H: Int, _ k: Int) -> [Float] {
+        // separable: horizontal pass into `rowMeans`, then vertical pass into `out`
+        var rowMeans = [Float](repeating: 0, count: W * H), out = [Float](repeating: 0, count: W * H)
+        for y in 0..<H {
+            var sum = 0.0; let row = y * W
+            for x in 0..<min(k, W) { sum += Double(values[row + x]) }
+            for x in 0..<W {                                                    // sum covers x-k...x+k (clipped to the image)
+                if x + k < W { sum += Double(values[row + x + k]) }
+                if x - k - 1 >= 0 { sum -= Double(values[row + x - k - 1]) }
+                rowMeans[row + x] = Float(sum / Double(min(W - 1, x + k) - max(0, x - k) + 1))
             }
         }
         for x in 0..<W {
-            var s = 0.0
-            for y in 0..<min(k, H) { s += Double(h[y * W + x]) }
+            var sum = 0.0
+            for y in 0..<min(k, H) { sum += Double(rowMeans[y * W + x]) }
             for y in 0..<H {
-                if y + k < H { s += Double(h[(y + k) * W + x]) }
-                if y - k - 1 >= 0 { s -= Double(h[(y - k - 1) * W + x]) }
-                o[y * W + x] = Float(s / Double(min(H - 1, y + k) - max(0, y - k) + 1))
+                if y + k < H { sum += Double(rowMeans[(y + k) * W + x]) }
+                if y - k - 1 >= 0 { sum -= Double(rowMeans[(y - k - 1) * W + x]) }
+                out[y * W + x] = Float(sum / Double(min(H - 1, y + k) - max(0, y - k) + 1))
             }
         }
-        return o
+        return out
     }
 }

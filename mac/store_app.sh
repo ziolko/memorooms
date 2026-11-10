@@ -11,18 +11,18 @@ XCODE=${XCODE:-/Applications/Xcode.app/Contents/Developer}   # only for xcodebui
 DEV=$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development: .*\)"/\1/p' | head -1)
 [[ -n $DEV ]] || { echo "no Apple Development certificate in the keychain"; exit 1; }
 SIGN_ID=$DEV ./make_app.sh
-A=Memorooms.app
-plist() { /usr/libexec/PlistBuddy -c "Print :$1" $A/Contents/Info.plist; }
+APP=Memorooms.app
+plist() { /usr/libexec/PlistBuddy -c "Print :$1" $APP/Contents/Info.plist; }
 BUILD=$(plist CFBundleVersion); OUT=build/store; ARCHIVE=$OUT/Memorooms-$BUILD.xcarchive
 rm -rf $OUT/export; mkdir -p $ARCHIVE/Products/Applications
-ditto $A $ARCHIVE/Products/Applications/$A
-mkdir -p $ARCHIVE/dSYMs; dsymutil .build/release/livesplat -o $ARCHIVE/dSYMs/$A.dSYM   # crash report symbols (TestFlight)
+ditto $APP $ARCHIVE/Products/Applications/$APP
+mkdir -p $ARCHIVE/dSYMs; dsymutil .build/release/livesplat -o $ARCHIVE/dSYMs/$APP.dSYM   # crash report symbols (TestFlight)
 cat > $ARCHIVE/Info.plist <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>ApplicationProperties</key><dict>
-    <key>ApplicationPath</key><string>Applications/$A</string>
+    <key>ApplicationPath</key><string>Applications/$APP</string>
     <key>Architectures</key><array><string>arm64</string></array>
     <key>CFBundleIdentifier</key><string>$(plist CFBundleIdentifier)</string>
     <key>CFBundleShortVersionString</key><string>$(plist CFBundleShortVersionString)</string>

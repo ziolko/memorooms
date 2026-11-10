@@ -52,15 +52,17 @@ enum Init {
         float3 p = float3(P[3 * i], P[3 * i + 1], P[3 * i + 2]);
         float q; int u, v; if (!proj(p, M, K, W, H, q, u, v)) return;
         float zz = z[v * W + u]; if (zz <= 0) return;
-        bool vi = q < zz * 0.95f - 2 * PX, su = fabs(q - zz) < 0.05f * zz + 2 * PX; if (!vi && !su) return;
+        bool against = q < zz * 0.95f - 2 * PX, agrees = fabs(q - zz) < 0.05f * zz + 2 * PX; if (!against && !agrees) return;
         float3 t = float3(M[3], M[7], M[11]);
-        float3 c = -float3(M[0] * t.x + M[4] * t.y + M[8] * t.z, M[1] * t.x + M[5] * t.y + M[9] * t.z, M[2] * t.x + M[6] * t.y + M[10] * t.z);
+        float3 c = -float3(M[0] * t.x + M[4] * t.y + M[8] * t.z, M[1] * t.x + M[5] * t.y + M[9] * t.z, M[2] * t.x + M[6] * t.y + M[10] * t.z);   // camera center = -Rᵀ·t
         float3 d = c - p, a = abs(d);
-        int ax = a.x >= a.y && a.x >= a.z ? 0 : (a.y >= a.z ? 1 : 2);
-        float s0 = ax == 0 ? d.y : d.x, s1 = ax == 2 ? d.y : d.z;
-        uint b = 24 * i + uint(ax * 8 + (d[ax] > 0 ? 4 : 0) + (s0 > 0 ? 1 : 0) + (s1 > 0 ? 2 : 0));
+        // bin = dominant axis (cube face pair) × its sign × signs of the two other components (2×2)
+        int ax;
+        if (a.x >= a.y && a.x >= a.z) ax = 0; else if (a.y >= a.z) ax = 1; else ax = 2;
+        float side0 = ax == 0 ? d.y : d.x, side1 = ax == 2 ? d.y : d.z;
+        uint b = 24 * i + uint(ax * 8 + (d[ax] > 0 ? 4 : 0) + (side0 > 0 ? 1 : 0) + (side1 > 0 ? 2 : 0));
         float w = dref / q;
-        if (vi) vw[b] = half(float(vw[b]) + w); else sw[b] = half(float(sw[b]) + w);
+        if (against) vw[b] = half(float(vw[b]) + w); else sw[b] = half(float(sw[b]) + w);
         mw[b] = half(max(float(mw[b]), w));
     }
     // reseeding confirmation: the point agrees (±5 % + 2 PX) with the depth of at least one frame that sees it
@@ -104,16 +106,17 @@ enum Init {
                       device const uchar* MK [[buffer(6)]], device const uchar* IM [[buffer(7)]], constant int* cand [[buffer(8)]],
                       constant int& nc [[buffer(9)]], constant int& W [[buffer(10)]], constant int& H [[buffer(11)]], constant int& conf [[buffer(12)]],
                       device float* out [[buffer(13)]], uint i [[thread_position_in_grid]]) {
+        // out row (7): found flag, position (3), color (3)
         float3 d = float3(D[3 * i], D[3 * i + 1], D[3 * i + 2]); out[7 * i] = 0;
         for (int s = 0; s < 240; s++) {
-            float3 x = float3(C[0], C[1], C[2]) + d * TV[s]; int cn = 0; float3 col = 0;
+            float3 x = float3(C[0], C[1], C[2]) + d * TV[s]; int numConfirm = 0; float3 col = 0;
             for (int c = 0; c < nc; c++) {
                 int k = cand[c]; float q; int u, v;
                 if (!proj(x, Ms + 12 * c, K, W, H, q, u, v)) continue;
                 int p = k * W * H + v * W + u; float zr = Z[p];
-                if (zr > 0 && MK[p] > 0 && fabs(q - zr) < 0.02f * zr + 2 * PX) { cn++; col += float3(IM[3 * p + 2], IM[3 * p + 1], IM[3 * p]) / 255.0f; }
+                if (zr > 0 && MK[p] > 0 && fabs(q - zr) < 0.02f * zr + 2 * PX) { numConfirm++; col += float3(IM[3 * p + 2], IM[3 * p + 1], IM[3 * p]) / 255.0f; }
             }
-            if (cn >= conf) { out[7 * i] = 1; out[7 * i + 1] = x.x; out[7 * i + 2] = x.y; out[7 * i + 3] = x.z; col /= cn;
+            if (numConfirm >= conf) { out[7 * i] = 1; out[7 * i + 1] = x.x; out[7 * i + 2] = x.y; out[7 * i + 3] = x.z; col /= numConfirm;
                 out[7 * i + 4] = col.x; out[7 * i + 5] = col.y; out[7 * i + 6] = col.z; return; }
         }
     }
@@ -122,6 +125,13 @@ enum Init {
     struct Frames {
         let W: Int, H: Int, fx: Double, fy: Double, cx: Double, cy: Double, M: [[Double]], names: [String]
         func inv(_ k: Int) -> [Double] { Depth.inv44(M[k]) }
+        /// Pixel (x, y) at depth z -> camera-space point (xc, yc, z).
+        @inline(__always) func unproject(_ x: Double, _ y: Double, _ z: Double) -> (Double, Double) { ((x + 0.5 - cx) / fx * z, (y + 0.5 - cy) / fy * z) }
+    }
+
+    /// Camera-space point -> world, with the c2w matrix m (4×4 row-major).
+    @inline(__always) static func toWorld(_ m: [Double], _ xc: Double, _ yc: Double, _ zc: Double) -> (Double, Double, Double) {
+        (m[0] * xc + m[1] * yc + m[2] * zc + m[3], m[4] * xc + m[5] * yc + m[6] * zc + m[7], m[8] * xc + m[9] * yc + m[10] * zc + m[11])
     }
 
     static func writeAlpha16(_ path: String, _ a: [UInt16], _ W: Int, _ H: Int) throws {   // PNG RGBA 16-bit, alpha channel = confidence
@@ -150,14 +160,14 @@ enum Init {
         var Z = [Int: [Float]](), agree = [Double](); let lock = NSLock(); let ks = Z0.keys.sorted()
         DispatchQueue.concurrentPerform(iterations: ks.count) { ii in
             let k = ks[ii], z = Z0[k]!, m = F.M[k]
-            var vote = [Int](repeating: 0, count: W * H), seen = [Int](repeating: 0, count: W * H)
-            let nb = [k - 12, k - 6, k + 6, k + 12].filter { $0 >= 0 && $0 < N && Z0[$0] != nil }
-            let inv = nb.map { F.inv($0) }
+            var vote = [Int](repeating: 0, count: W * H), seen = [Int](repeating: 0, count: W * H)   // per pixel: confirming / seeing neighbor frames
+            let neighbors = [k - 12, k - 6, k + 6, k + 12].filter { $0 >= 0 && $0 < N && Z0[$0] != nil }
+            let neighborInv = neighbors.map { F.inv($0) }
             for p in 0..<(W * H) where Double(z[p]) > 10 * PX {
-                let zz0 = Double(z[p]), xc = (Double(p % W) + 0.5 - F.cx) / F.fx * zz0, yc = (Double(p / W) + 0.5 - F.cy) / F.fy * zz0
-                let X = [m[0] * xc + m[1] * yc + m[2] * zz0 + m[3], m[4] * xc + m[5] * yc + m[6] * zz0 + m[7], m[8] * xc + m[9] * yc + m[10] * zz0 + m[11]]
-                for (jj, j) in nb.enumerated() {
-                    let q = inv[jj], zz = q[8] * X[0] + q[9] * X[1] + q[10] * X[2] + q[11]
+                let zz0 = Double(z[p]), (xc, yc) = F.unproject(Double(p % W), Double(p / W), zz0)
+                let (wx, wy, wz) = toWorld(m, xc, yc, zz0), X = [wx, wy, wz]
+                for (jj, j) in neighbors.enumerated() {
+                    let q = neighborInv[jj], zz = q[8] * X[0] + q[9] * X[1] + q[10] * X[2] + q[11]
                     let u = Int(F.fx * (q[0] * X[0] + q[1] * X[1] + q[2] * X[2] + q[3]) / max(zz, 1e-3) + F.cx)
                     let v = Int(F.fy * (q[4] * X[0] + q[5] * X[1] + q[6] * X[2] + q[7]) / max(zz, 1e-3) + F.cy)
                     guard zz > 10 * PX, u >= 0, u < W, v >= 0, v < H else { continue }
@@ -165,18 +175,20 @@ enum Init {
                     seen[p] += 1; if abs(zj - zz) < 0.03 * zz + PX { vote[p] += 1 }
                 }
             }
-            var zp = [Float](repeating: 0, count: W * H), a16 = [UInt16](repeating: 0, count: W * H), out = Data(count: W * H * 3); var nok = 0, nv = 0
+            // .bin file: W·H UInt16 depths (mm), then W·H source bytes (1 = prior)
+            var zp = [Float](repeating: 0, count: W * H), conf16 = [UInt16](repeating: 0, count: W * H), out = Data(count: W * H * 3)
+            var numConfirmed = 0, numValid = 0
             out.withUnsafeMutableBytes { b in
-                let zo = b.bindMemory(to: UInt16.self), ob = b.baseAddress!.advanced(by: W * H * 2).assumingMemoryBound(to: UInt8.self)
+                let depthMM = b.bindMemory(to: UInt16.self), source = b.baseAddress!.advanced(by: W * H * 2).assumingMemoryBound(to: UInt8.self)
                 for p in 0..<(W * H) where Double(z[p]) > 10 * PX {
-                    nv += 1; let ok = vote[p] >= 2
-                    if ok { nok += 1; zp[p] = z[p]; zo[p] = UInt16(max(0, min(65535, z[p] * 1000))); ob[p] = 1
-                        a16[p] = UInt16(Float(Double(vote[p]) / Double(max(seen[p], 1))) * 65535) }
+                    numValid += 1; let ok = vote[p] >= 2
+                    if ok { numConfirmed += 1; zp[p] = z[p]; depthMM[p] = UInt16(max(0, min(65535, z[p] * 1000))); source[p] = 1
+                        conf16[p] = UInt16(Float(Double(vote[p]) / Double(max(seen[p], 1))) * 65535) }
                 }
             }
             try? out.write(to: URL(fileURLWithPath: "\(Se)/depth/prior/\(F.names[k]).bin"))
-            try? writeAlpha16("\(Se)/depth/prior_conf/\(F.names[k]).png", a16, W, H)
-            lock.lock(); Z[k] = zp; agree.append(Double(nok) / Double(max(nv, 1))); lock.unlock()
+            try? writeAlpha16("\(Se)/depth/prior_conf/\(F.names[k]).png", conf16, W, H)
+            lock.lock(); Z[k] = zp; agree.append(Double(numConfirmed) / Double(max(numValid, 1))); lock.unlock()
         }
         print(String(format: "prior: %d frames, pixels confirmed in >= 2 neighboring frames: median %.0f%%", Z.count, median(agree) * 100))
         return (Z0, SRC0, Z)
@@ -185,18 +197,20 @@ enum Init {
     /// VOX cubes: weighted mean of position and color, sum of weights, weighted vote; cubes in ascending key order.
     static func voxelMean(_ P: [Float], _ C: [Float], _ NV: [Double], _ Wt: [Double]) -> ([Float], [Float], [Double], [Double]) {
         let n = NV.count
-        let vx = Float(VOX); func vk(_ x: Float) -> Int64 { Int64(floor(x / vx)) }    // division in float32
+        let vx = Float(VOX); func cellIndex(_ x: Float) -> Int64 { Int64(floor(x / vx)) }    // division in float32
         var keys = [(Int64, Int64, Int64)](); keys.reserveCapacity(n)
-        for i in 0..<n { keys.append((vk(P[3 * i]), vk(P[3 * i + 1]), vk(P[3 * i + 2]))) }
-        let ord = (0..<n).sorted { let a = keys[$0], b = keys[$1]; return a.0 != b.0 ? a.0 < b.0 : a.1 != b.1 ? a.1 < b.1 : a.2 < b.2 }
+        for i in 0..<n { keys.append((cellIndex(P[3 * i]), cellIndex(P[3 * i + 1]), cellIndex(P[3 * i + 2]))) }
+        let order = (0..<n).sorted { keys[$0] < keys[$1] }                    // lexicographic (x, y, z): points of one cube are adjacent
         var oP = [Float](), oC = [Float](), oN = [Double](), oW = [Double]()
         var i = 0
-        while i < n {
-            var j = i; var sp = [0.0, 0.0, 0.0], sc = [0.0, 0.0, 0.0], sn = 0.0, sw = 0.0
-            while j < n && keys[ord[j]] == keys[ord[i]] {
-                let k = ord[j], w = Wt[k]; for d in 0..<3 { sp[d] += w * Double(P[3 * k + d]); sc[d] += w * Double(C[3 * k + d]) }; sn += w * NV[k]; sw += w; j += 1
+        while i < n {                                                           // one cube: order[i..<j]
+            var j = i; var sumP = [0.0, 0.0, 0.0], sumC = [0.0, 0.0, 0.0], sumVote = 0.0, sumW = 0.0
+            while j < n && keys[order[j]] == keys[order[i]] {
+                let k = order[j], w = Wt[k]
+                for d in 0..<3 { sumP[d] += w * Double(P[3 * k + d]); sumC[d] += w * Double(C[3 * k + d]) }
+                sumVote += w * NV[k]; sumW += w; j += 1
             }
-            for d in 0..<3 { oP.append(Float(sp[d] / sw)); oC.append(Float(sc[d] / sw)) }; oN.append(sn / sw); oW.append(sw); i = j
+            for d in 0..<3 { oP.append(Float(sumP[d] / sumW)); oC.append(Float(sumC[d] / sumW)) }; oN.append(sumVote / sumW); oW.append(sumW); i = j
         }
         return (oP, oC, oN, oW)
     }
@@ -208,10 +222,8 @@ enum Init {
             let z = Z[k]!, m = F.M[k], im = tex[k]!
             for y in stride(from: STEP / 2, to: H, by: STEP) { for x in stride(from: STEP / 2, to: W, by: STEP) {
                 let p = y * W + x; let zz = Double(z[p]); if zz <= 0 { continue }
-                let xc = (Double(x) + 0.5 - F.cx) / F.fx * zz, yc = (Double(y) + 0.5 - F.cy) / F.fy * zz
-                let wx: Double = m[0] * xc + m[1] * yc + m[2] * zz + m[3]
-                let wy: Double = m[4] * xc + m[5] * yc + m[6] * zz + m[7]
-                let wz: Double = m[8] * xc + m[9] * yc + m[10] * zz + m[11]
+                let (xc, yc) = F.unproject(Double(x), Double(y), zz)
+                let (wx, wy, wz) = toWorld(m, xc, yc, zz)
                 P.append(Float(wx)); P.append(Float(wy)); P.append(Float(wz))
                 Cc += [Float(im.px[3 * p + 2]) / 255, Float(im.px[3 * p + 1]) / 255, Float(im.px[3 * p]) / 255]; NEAR.append(SRC0[k]![p] == 2 ? 1 : 0)
             } }
@@ -226,45 +238,48 @@ enum Init {
         }
         print(String(format: "cubes %.1f mm: %d, hits per cube median %d", VOX * 1000, WV.count, Int(median(WV))))
         for it in 0..<SURF_IT {                                                 // 3. single surface
-            let grid = Grid(Pv, cell: max(2 * SURF_R, SURF_A)); let n = WV.count; var mv = [Double](repeating: 0, count: n)
-            for c0 in stride(from: 0, to: n, by: 400_000) {
-                let c1 = min(n, c0 + 400_000); var upd = [Float](repeating: 0, count: 3 * (c1 - c0))
-                let updP = upd.withUnsafeMutableBufferPointer { $0 }, mvP = mv.withUnsafeMutableBufferPointer { $0 }   // writes from many threads without copying arrays
+            let grid = Grid(Pv, cell: max(2 * SURF_R, SURF_A)); let n = WV.count; var shifts = [Double](repeating: 0, count: n)
+            for batchStart in stride(from: 0, to: n, by: 400_000) {
+                let batchEnd = min(n, batchStart + 400_000); var updated = [Float](repeating: 0, count: 3 * (batchEnd - batchStart))
+                let updatedP = updated.withUnsafeMutableBufferPointer { $0 }, shiftsP = shifts.withUnsafeMutableBufferPointer { $0 }   // writes from many threads without copying arrays
                 let PvC = Pv
-                DispatchQueue.concurrentPerform(iterations: c1 - c0) { ii in
+                DispatchQueue.concurrentPerform(iterations: batchEnd - batchStart) { ii in
                     let Pv = PvC
-                    let i = c0 + ii, pc = (Double(Pv[3 * i]), Double(Pv[3 * i + 1]), Double(Pv[3 * i + 2]))
-                    let (d, nb) = grid.query(pc, k: SURF_KS, bound: max(2 * SURF_R, SURF_A))
-                    var Q = [V3](), w = [Double](), wn = [Double]()
-                    for (dd, j) in zip(d, nb) {
-                        let val = j < n
-                        Q.append(val ? [Double(Pv[3 * j]) - pc.0, Double(Pv[3 * j + 1]) - pc.1, Double(Pv[3 * j + 2]) - pc.2] : [Double(Pv[0]) - pc.0, Double(Pv[1]) - pc.1, Double(Pv[2]) - pc.2])
-                        w.append(val ? WV[j] : 0); wn.append(val && dd < 2 * SURF_R ? WV[j] : 0)
+                    let i = batchStart + ii, pc = (Double(Pv[3 * i]), Double(Pv[3 * i + 1]), Double(Pv[3 * i + 2]))
+                    let (dists, nb) = grid.query(pc, k: SURF_KS, bound: max(2 * SURF_R, SURF_A))
+                    // per neighbor: offset from pc, weight (hit count) and weight for the normal fit (only within 2·SURF_R)
+                    var offsets = [V3](), weights = [Double](), normalWeights = [Double]()
+                    for (dist, j) in zip(dists, nb) {
+                        let valid = j < n                                       // j == n: no neighbor (placeholder point 0, weight 0)
+                        let src = valid ? j : 0
+                        offsets.append([Double(Pv[3 * src]) - pc.0, Double(Pv[3 * src + 1]) - pc.1, Double(Pv[3 * src + 2]) - pc.2])
+                        weights.append(valid ? WV[j] : 0); normalWeights.append(valid && dist < 2 * SURF_R ? WV[j] : 0)
                     }
-                    var cen: V3 = [0, 0, 0]; var sw = 0.0
-                    for (q, x) in zip(Q, wn) { cen = add(cen, scale(q, x)); sw += x }
-                    cen = scale(cen, 1 / max(sw, 1e-9))
-                    var Cm: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
-                    for (q, x) in zip(Q, wn) { let e = sub(q, cen); for r in 0..<3 { for s in 0..<3 { Cm[r][s] += x * e[r] * e[s] } } }
-                    var nrm = eigSym(Cm).vecs[0]
-                    var im = 0; for d in 1..<3 where abs(nrm[d]) > abs(nrm[im]) { im = d }           // unambiguous sign
-                    if nrm[im] < 0 { nrm = scale(nrm, -1) }
-                    var al = [(Double, Double)]()
-                    for (jx, q) in Q.enumerated() {
-                        let a = dot(q, nrm), lat = norm(sub(q, scale(nrm, a)))
-                        al.append((a, nb[jx] < n && lat < SURF_R && abs(a) < SURF_A ? w[jx] : 0))
+                    var centroid: V3 = [0, 0, 0]; var sw = 0.0
+                    for (q, x) in zip(offsets, normalWeights) { centroid = add(centroid, scale(q, x)); sw += x }
+                    centroid = scale(centroid, 1 / max(sw, 1e-9))
+                    var cov: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+                    for (q, x) in zip(offsets, normalWeights) { let e = sub(q, centroid); for r in 0..<3 { for s in 0..<3 { cov[r][s] += x * e[r] * e[s] } } }
+                    var nrm = eigSym(cov).vecs[0]                               // normal: direction of the smallest variance
+                    var largest = 0; for d in 1..<3 where abs(nrm[d]) > abs(nrm[largest]) { largest = d }   // unambiguous sign
+                    if nrm[largest] < 0 { nrm = scale(nrm, -1) }
+                    // (offset along the normal, weight) of neighbors inside the cylinder (radius SURF_R, half-height SURF_A)
+                    var along = [(Double, Double)]()
+                    for (jx, q) in offsets.enumerated() {
+                        let a = dot(q, nrm), lateral = norm(sub(q, scale(nrm, a)))
+                        along.append((a, nb[jx] < n && lateral < SURF_R && abs(a) < SURF_A ? weights[jx] : 0))
                     }
-                    al.sort { $0.0 < $1.0 }
-                    let tot = al.reduce(0) { $0 + $1.1 }; var med = 0.0
-                    if tot > 0 { var cw = 0.0; for (a, x) in al { cw += x; if cw >= 0.5 * tot { med = a; break } } }
-                    for dd in 0..<3 { updP[3 * ii + dd] = Float(Double(Pv[3 * i + dd]) + med * nrm[dd]) }
-                    mvP[i] = med
+                    along.sort { $0.0 < $1.0 }
+                    let total = along.reduce(0) { $0 + $1.1 }; var shift = 0.0     // weighted median of the offsets
+                    if total > 0 { var cw = 0.0; for (a, x) in along { cw += x; if cw >= 0.5 * total { shift = a; break } } }
+                    for dd in 0..<3 { updatedP[3 * ii + dd] = Float(Double(Pv[3 * i + dd]) + shift * nrm[dd]) }
+                    shiftsP[i] = shift
                 }
-                for t in 0..<upd.count { Pv[3 * c0 + t] = upd[t] }
+                for t in 0..<updated.count { Pv[3 * batchStart + t] = updated[t] }
             }
             if let d = dump { try Pv.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(d)_s\(it).f32")) } }
             let n0 = n; (Pv, Cv, NVF, WV) = voxelMean(Pv, Cv, NVF, WV)
-            let am = mv.map { abs($0) }.sorted()
+            let am = shifts.map { abs($0) }.sorted()
             print(String(format: "single surface %d: shift along normal median %.1f mm, p90 %.1f mm; cubes %d -> %d", it + 1, median(am) * 1000, am[Int(0.9 * Double(am.count - 1))] * 1000, n0, WV.count))
         }
         // no carving before reseeding: carving after reseeding (7.) also checks surface points
@@ -329,10 +344,10 @@ enum Init {
     static let CARVE_STEP = 3, CARVE_MIN: Float = 0.5
     /// Vote balance per point: sum over bins of strength × (against - for) / (against + for) (sums of frame weights).
     static func balance(_ viol: MTLBuffer, _ sup: MTLBuffer, _ mxw: MTLBuffer, _ n: Int) -> [Float] {
-        let a = viol.ptr(Float16.self), b = sup.ptr(Float16.self), m = mxw.ptr(Float16.self)
+        let against = viol.ptr(Float16.self), agree = sup.ptr(Float16.self), strength = mxw.ptr(Float16.self)
         return (0..<n).map { i in
             var s: Float = 0
-            for k in (24 * i)..<(24 * i + 24) { let v = Float(a[k]), u = Float(b[k]); if v + u > 0 { s += Float(m[k]) * (v - u) / (v + u) } }
+            for k in (24 * i)..<(24 * i + 24) { let v = Float(against[k]), u = Float(agree[k]); if v + u > 0 { s += Float(strength[k]) * (v - u) / (v + u) } }
             return s
         }
     }
@@ -366,7 +381,8 @@ enum Init {
                 let x0 = x - r * dx, y0 = y - r * dy, x1 = x + r * dx, y1 = y + r * dy
                 guard x0 >= 0, x0 < W, y0 >= 0, y0 < H, x1 >= 0, x1 < W, y1 >= 0, y1 < H else { continue }
                 let a = z[y0 * W + x0], b = z[y1 * W + x1]; if a <= 0 || b <= 0 { continue }
-                if (c > a * (1 + RAMP_T) && c < b * (1 - RAMP_T)) || (c > b * (1 + RAMP_T) && c < a * (1 - RAMP_T)) { o[y * W + x] = true; break }
+                let betweenAB = c > a * (1 + RAMP_T) && c < b * (1 - RAMP_T), betweenBA = c > b * (1 + RAMP_T) && c < a * (1 - RAMP_T)
+                if betweenAB || betweenBA { o[y * W + x] = true; break }
             }
         } }
         return o
@@ -374,12 +390,13 @@ enum Init {
 
     static func jumps(_ z: [Float], _ W: Int, _ H: Int) -> [Bool] {
         let r = JUMP_R / 2
-        func pass(_ a: [Float], _ w: Int, _ h: Int, _ f: (Float, Float) -> Float, _ e: Float) -> [Float] {   // along rows, result transposed
+        // sliding-window min / max along rows, result transposed (applied twice = 2D window)
+        func pass(_ a: [Float], _ w: Int, _ h: Int, _ f: (Float, Float) -> Float, _ initial: Float) -> [Float] {
             var o = [Float](repeating: 0, count: w * h)
-            for y in 0..<h { for x in 0..<w { var m = e; for d in max(0, x - r)...min(w - 1, x + r) { m = f(m, a[y * w + d]) }; o[x * h + y] = m } }
+            for y in 0..<h { for x in 0..<w { var m = initial; for d in max(0, x - r)...min(w - 1, x + r) { m = f(m, a[y * w + d]) }; o[x * h + y] = m } }
             return o
         }
-        let zi = z.map { $0 > 0 ? $0 : 1e9 }
+        let zi = z.map { $0 > 0 ? $0 : 1e9 }                                    // no depth: ignored by min
         let mx = pass(pass(z, W, H, max, 0), H, W, max, 0), mn = pass(pass(zi, W, H, min, 1e9), H, W, min, 1e9)
         return (0..<(W * H)).map { mn[$0] < 1e8 && mx[$0] - mn[$0] > 0.10 * mx[$0] + Float(5 * PX) }
     }
@@ -393,19 +410,21 @@ enum Init {
             let t: [Float] = (0..<3).map { i in Float(-(c2w[i] * c2w[3] + c2w[4 + i] * c2w[7] + c2w[8 + i] * c2w[11])) }
             return try autoreleasepool { try Render.render(model, R: R, t: t, K: K, W: Wr, H: Hr).A }   // GPU buffers freed immediately
         }
-        let up: V3 = [0, 1, 0]; var virt = [[Double]]()
+        let up: V3 = [0, 1, 0]; var virt = [[Double]]()                         // c2w of the virtual views
         for k in stride(from: 0, to: ks.count, by: VSTEP).map({ ks[$0] }) {
-            let m = F.M[k], C: V3 = [m[3], m[7], m[11]], f: V3 = [m[2], m[6], m[10]]; var fh = sub(f, scale(up, dot(f, up))); fh = scale(fh, 1 / max(norm(fh), 1e-6))
-            for yaw in [90.0, 180, 270] { let a = yaw * .pi / 180; virt.append(lookAt(C, add(C, add(scale(fh, cos(a)), scale(cross(up, fh), sin(a)))), up)) }
-            for p in [PITCH, -PITCH] { let b = p * .pi / 180; virt.append(lookAt(C, add(C, add(scale(fh, cos(b)), scale(up, sin(b)))), up)) }
+            let m = F.M[k], C: V3 = [m[3], m[7], m[11]], forward: V3 = [m[2], m[6], m[10]]
+            var flatForward = sub(forward, scale(up, dot(forward, up))); flatForward = scale(flatForward, 1 / max(norm(flatForward), 1e-6))   // horizontal viewing direction
+            let side = cross(up, flatForward)
+            for yaw in [90.0, 180, 270] { let a = yaw * .pi / 180; virt.append(lookAt(C, add(C, add(scale(flatForward, cos(a)), scale(side, sin(a)))), up)) }
+            for p in [PITCH, -PITCH] { let b = p * .pi / 180; virt.append(lookAt(C, add(C, add(scale(flatForward, cos(b)), scale(up, sin(b)))), up)) }
         }
-        let Ctr = ks.map { [F.M[$0][3], F.M[$0][7], F.M[$0][11]] }, Vtr = ks.map { [F.M[$0][2], F.M[$0][6], F.M[$0][10]] }
+        let camCenters = ks.map { [F.M[$0][3], F.M[$0][7], F.M[$0][11]] }, camDirs = ks.map { [F.M[$0][2], F.M[$0][6], F.M[$0][10]] }
         print("reseeding: recording frames \(ks.count) (every \(SEED_STEP)th), virtual views \(virt.count)")
         let gpu = GPU.shared
-        var RP = [[Bool]](repeating: [], count: ks.count)                         // edge ramps of all frames
-        DispatchQueue.concurrentPerform(iterations: ks.count) { j in RP[j] = ramps(Z0[ks[j]]!, W, H) }
-        let rampOf = Dictionary(uniqueKeysWithValues: ks.enumerated().map { ($1, RP[$0]) })
-        print(String(format: "edge ramps: %.1f %% of pixels", Double(RP.reduce(0) { $0 + $1.filter { $0 }.count }) / Double(ks.count * W * H) * 100))
+        var rampMasks = [[Bool]](repeating: [], count: ks.count)                  // edge ramps of all frames
+        DispatchQueue.concurrentPerform(iterations: ks.count) { j in rampMasks[j] = ramps(Z0[ks[j]]!, W, H) }
+        let rampOf = Dictionary(uniqueKeysWithValues: ks.enumerated().map { ($1, rampMasks[$0]) })
+        print(String(format: "edge ramps: %.1f %% of pixels", Double(rampMasks.reduce(0) { $0 + $1.filter { $0 }.count }) / Double(ks.count * W * H) * 100))
         // virtual reseeding: only pixels inside the mask and outside ramps vote (like reseeding from the recording)
         let allZ = gpu.buf(ks.flatMap { Z0[$0]! }), allI = gpu.buf(ks.flatMap { tex[$0]!.px })
         let allM = gpu.buf(ks.flatMap { k -> [UInt8] in let mk = masks[k]!, rp = rampOf[k]!; return (0..<(W * H)).map { mk[$0] > 0 && !rp[$0] ? 255 : 0 } })
@@ -428,14 +447,19 @@ enum Init {
         }
         func addPoints(_ P: [Double], _ Cc: [Float]) -> Int {
             if P.isEmpty { return 0 }
-            let mh = model.meansHost(); var occ = Set<[Int64]>()
+            // at most one new point per VOX cube, only in cubes without an existing gaussian
+            let mh = model.meansHost(); var occupied = Set<[Int64]>()
             let vxf = Float(VOX), vxd = VOX
-            func kf(_ a: Float) -> Int64 { Int64(floor(a / vxf)) }
-            func kd(_ a: Double) -> Int64 { Int64(floor(a / vxd)) }
-            for i in 0..<model.n { occ.insert([kf(mh[3 * i]), kf(mh[3 * i + 1]), kf(mh[3 * i + 2])]) }
-            let n = P.count / 3; var first = [[Int64]: Int]()
-            for i in 0..<n { let k = [kd(P[3 * i]), kd(P[3 * i + 1]), kd(P[3 * i + 2])]; if first[k] == nil { first[k] = i } }
-            let sel = first.filter { !occ.contains($0.key) }.sorted { a, b in a.key[0] != b.key[0] ? a.key[0] < b.key[0] : a.key[1] != b.key[1] ? a.key[1] < b.key[1] : a.key[2] < b.key[2] }.map { $0.value }
+            func cellF(_ a: Float) -> Int64 { Int64(floor(a / vxf)) }
+            func cellD(_ a: Double) -> Int64 { Int64(floor(a / vxd)) }
+            for i in 0..<model.n { occupied.insert([cellF(mh[3 * i]), cellF(mh[3 * i + 1]), cellF(mh[3 * i + 2])]) }
+            let n = P.count / 3; var firstInCell = [[Int64]: Int]()
+            for i in 0..<n { let k = [cellD(P[3 * i]), cellD(P[3 * i + 1]), cellD(P[3 * i + 2])]; if firstInCell[k] == nil { firstInCell[k] = i } }
+            let sel = firstInCell.filter { !occupied.contains($0.key) }
+                .sorted { a, b in                                               // deterministic order: by cube (x, y, z)
+                    a.key[0] != b.key[0] ? a.key[0] < b.key[0] : a.key[1] != b.key[1] ? a.key[1] < b.key[1] : a.key[2] < b.key[2]
+                }
+                .map { $0.value }
             if sel.isEmpty { return 0 }
             model = model.appending(means: sel.flatMap { i in (0..<3).map { Float(P[3 * i + $0]) } }, ls: Float(sigLog), opac: Float(opLogit),
                                     dc: sel.flatMap { i in (0..<3).map { (Cc[3 * i + $0] - 0.5) / C0 } })
@@ -449,9 +473,7 @@ enum Init {
                 let a = try alpha(F.M[k]), z = Z0[k]!, mk = masks[k]!, im = tex[k]!, m = F.M[k], rp = rampOf[k]!
                 for p in 0..<(Wr * Hr) where a[p] < 0.5 && mk[p] > 127 && Double(z[p]) > 10 * PX && !rp[p] {
                     let zz = Double(z[p]), xc = (gx[p] + 0.5 - Double(K[2])) / Double(K[0]) * zz, yc = (gy[p] + 0.5 - Double(K[3])) / Double(K[1]) * zz
-                    let wx: Double = m[0] * xc + m[1] * yc + m[2] * zz + m[3]
-                    let wy: Double = m[4] * xc + m[5] * yc + m[6] * zz + m[7]
-                    let wz: Double = m[8] * xc + m[9] * yc + m[10] * zz + m[11]
+                    let (wx, wy, wz) = toWorld(m, xc, yc, zz)
                     let c = [Float(im.px[3 * p + 2]) / 255, Float(im.px[3 * p + 1]) / 255, Float(im.px[3 * p]) / 255]
                     Pj += [Float(wx), Float(wy), Float(wz)]; Cj += c; Oj += [Float(m[3]), Float(m[7]), Float(m[11])]
                 }
@@ -460,8 +482,8 @@ enum Init {
                 let nj = Pj.count / 3, ok = gpu.zeros(nj)
                 gpu.run("confirm", nj, [gpu.buf(Pj), gpu.buf(Oj), allMi, gpu.buf([Float(F.fx), Float(F.fy), Float(F.cx), Float(F.cy)]), allZ,
                                         Int32(ks.count), Int32(W), Int32(H), Float(cos(CONFIRM_DEG * .pi / 180)), ok, allJ])
-                let o = ok.ptr(UInt8.self); var nc = 0
-                for i in 0..<nj where o[i] != 0 { Pn += (0..<3).map { Double(Pj[3 * i + $0]) }; Cn += Cj[(3 * i)..<(3 * i + 3)]; nc += 1 }
+                let confirmed = ok.ptr(UInt8.self); var nc = 0
+                for i in 0..<nj where confirmed[i] != 0 { Pn += (0..<3).map { Double(Pj[3 * i + $0]) }; Cn += Cj[(3 * i)..<(3 * i + 3)]; nc += 1 }
                 print(String(format: "reseeding from the recording: confirmed %d of %d (%.0f %%)", nc, nj, Double(nc) / Double(nj) * 100))
             }
             let n1 = addPoints(Pn, Cn); Pn = []; Cn = []
@@ -475,13 +497,17 @@ enum Init {
                     let l = norm(d); dirs += [Float(d[0] / l), Float(d[1] / l), Float(d[2] / l)]
                 }
                 let C: V3 = [c2w[3], c2w[7], c2w[11]], vdir: V3 = [c2w[2], c2w[6], c2w[10]]
-                let order = (0..<ks.count).map { j -> (Double, Int) in (norm(sub(Ctr[j], C)) + acos(max(-1, min(1, dot(Vtr[j], vdir)))) * 180 / .pi / 60, j) }.sorted { $0.0 < $1.0 }
+                // candidate frames: nearest by (distance + viewing angle in degrees / 60)
+                let order = (0..<ks.count).map { j -> (Double, Int) in
+                    let angleDeg = acos(max(-1, min(1, dot(camDirs[j], vdir)))) * 180 / .pi
+                    return (norm(sub(camCenters[j], C)) + angleDeg / 60, j)
+                }.sorted { $0.0 < $1.0 }
                 let cand = order.prefix(NCAND).map { ks[$0.1] }
                 let Ms = cand.flatMap { Array(F.inv($0).prefix(12)).map { Float($0) } }
                 let out = gpu.zeros(holes.count * 28)
                 gpu.run("march", holes.count, [gpu.buf(dirs), gpu.buf(C.map { Float($0) }), tv, gpu.buf(Ms), gpu.buf([Float(F.fx), Float(F.fy), Float(F.cx), Float(F.cy)]),
                                                allZ, allM, allI, gpu.buf(cand.map { Int32(slot[$0]!) }), Int32(cand.count), Int32(W), Int32(H), Int32(CONF), out])
-                let o = out.floats(holes.count * 7)
+                let o = out.floats(holes.count * 7)                             // row: found, position (3), color (3)
                 for i in 0..<holes.count where o[7 * i] > 0 { Pn += [Double(o[7 * i + 1]), Double(o[7 * i + 2]), Double(o[7 * i + 3])]; Cn += [o[7 * i + 4], o[7 * i + 5], o[7 * i + 6]] }
             } }
             let n2 = addPoints(Pn, Cn)

@@ -34,13 +34,14 @@ enum Masks {
         return i + 1 < s.count ? s[i] + (s[i + 1] - s[i]) * f : s[i]
     }
 
-    static func select(_ sh: [Double], step: Int = STEP, win: Int = 30) -> [Int] {
-        if step <= 1 { return Array(sh.indices) }                                // rate <= KEY_RATE (photo sequence): no neighbors to choose from, all frames
+    static func select(_ sharpness: [Double], step: Int = STEP, win: Int = 30) -> [Int] {
+        if step <= 1 { return Array(sharpness.indices) }                         // rate <= KEY_RATE (photo sequence): no neighbors to choose from, all frames
         var key = [Int]()
-        for k in stride(from: 0, to: sh.count, by: step) {
-            var k2 = k
-            for j in k..<min(k + step, sh.count) where sh[j] > sh[k2] { k2 = j }
-            if sh[k2] >= quantile(sh[max(0, k2 - win)..<min(sh.count, k2 + win + 1)], SHARP_Q) { key.append(k2) }
+        for start in stride(from: 0, to: sharpness.count, by: step) {
+            var sharpest = start
+            for j in start..<min(start + step, sharpness.count) where sharpness[j] > sharpness[sharpest] { sharpest = j }
+            let around = sharpness[max(0, sharpest - win)..<min(sharpness.count, sharpest + win + 1)]
+            if sharpness[sharpest] >= quantile(around, SHARP_Q) { key.append(sharpest) }
         }
         return key
     }
@@ -48,25 +49,30 @@ enum Masks {
     /// Ellipse structuring element like OpenCV getStructuringElement(MORPH_ELLIPSE, (n, n)): half-width of row dy.
     static func ellipseHalfWidths(_ n: Int) -> [Int] {
         let r = n / 2, c = n / 2; let inv = 1.0 / Double(r * r)
-        return (0..<n).map { i in let dy = i - r; return Int((Double(c) * (Double(r * r - dy * dy) * inv).squareRoot()).rounded(.toNearestOrEven)) }
+        return (0..<n).map { i in
+            let dy = i - r
+            let halfWidth = Double(c) * (Double(r * r - dy * dy) * inv).squareRoot()
+            return Int(halfWidth.rounded(.toNearestOrEven))
+        }
     }
 
     /// Dilation of a binary mask with an ellipse (adds nothing outside the image, like OpenCV dilate).
     static func dilate(_ m: [Bool], _ w: Int, _ h: Int, _ n: Int) -> [Bool] {
         let hw = ellipseHalfWidths(n), r = n / 2
-        var hor = [Int: [Bool]]()                                               // horizontal dilation by dx (from prefix sums)
+        var horizontal = [Int: [Bool]]()                                        // mask dilated horizontally by ±dx (from per-row prefix sums)
         for dx in Set(hw) {
             var o = [Bool](repeating: false, count: w * h)
             for y in 0..<h {
-                var pre = [Int](repeating: 0, count: w + 1)
-                for x in 0..<w { pre[x + 1] = pre[x] + (m[y * w + x] ? 1 : 0) }
-                for x in 0..<w { o[y * w + x] = pre[min(w, x + dx + 1)] - pre[max(0, x - dx)] > 0 }
+                var prefix = [Int](repeating: 0, count: w + 1)
+                for x in 0..<w { prefix[x + 1] = prefix[x] + (m[y * w + x] ? 1 : 0) }
+                for x in 0..<w { o[y * w + x] = prefix[min(w, x + dx + 1)] - prefix[max(0, x - dx)] > 0 }
             }
-            hor[dx] = o
+            horizontal[dx] = o
         }
+        // row y of the result = OR over dy of row y + dy dilated by the ellipse half-width at dy
         var out = [Bool](repeating: false, count: w * h)
         for i in 0..<n {
-            let dy = i - r, row = hor[hw[i]]!
+            let dy = i - r, row = horizontal[hw[i]]!
             for y in max(0, -dy)..<min(h, h - dy) {
                 let s = (y + dy) * w, d = y * w
                 for x in 0..<w where row[s + x] { out[d + x] = true }
@@ -85,52 +91,52 @@ enum Masks {
 
     static func run(D: String) throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))
-        let video = try JSONDecoder().decode(Frames.Video.self, from: data); let fr = video.frames
-        let all = allFrames(D, video), (step, win) = all ? (1, 1) : steps(fr), key = select(fr.map { $0.sharp }, step: step, win: win)
+        let video = try JSONDecoder().decode(Frames.Video.self, from: data); let frames = video.frames
+        let all = allFrames(D, video), (step, win) = all ? (1, 1) : steps(frames), key = select(frames.map { $0.sharp }, step: step, win: win)
         try JSONEncoder().encode(Keyframes(key: key)).write(to: URL(fileURLWithPath: "\(D)/keyframes.json"))
-        print("keyframes: \(key.count) of \(fr.count)" + (all ? " (all: example or photos)" : ""))
+        print("keyframes: \(key.count) of \(frames.count)" + (all ? " (all: example or photos)" : ""))
         try FileManager.default.createDirectory(atPath: "\(D)/masks", withIntermediateDirectories: true)
         let valid = try Image8.read("\(D)/valid.png", channels: 1)
-        var padN = [Bool](repeating: false, count: 640 * 480)                   // nearest neighbor: pixel (3x, 3y)
-        for y in 0..<480 { for x in 0..<640 { padN[y * 640 + x] = valid.px[(y * valid.h / 480) * valid.w + x * valid.w / 640] < 128 } }
+        var isBand = [Bool](repeating: false, count: 640 * 480)                 // nearest neighbor: pixel (3x, 3y)
+        for y in 0..<480 { for x in 0..<640 { isBand[y * 640 + x] = valid.px[(y * valid.h / 480) * valid.w + x * valid.w / 640] < 128 } }
         let model = try loadModel("Mask2FormerPerson")
         let mean = [0.485, 0.456, 0.406].map { Float($0) }, std = [0.229, 0.224, 0.225].map { Float($0) }
-        let todo = key; let t0 = Date(); var cov = 0.0
-        let inp = try MLMultiArray(shape: [1, 3, 384, 384], dataType: .float32)
-        for (n, k) in todo.enumerated() {
-            let im = try Image8.read("\(D)/video/\(fr[k].file)")
+        let t0 = Date(); var maskedShareSum = 0.0
+        let input = try MLMultiArray(shape: [1, 3, 384, 384], dataType: .float32)
+        for (n, k) in key.enumerated() {
+            let im = try Image8.read("\(D)/video/\(frames[k].file)")
             let x = Resample.resize(Resample.resize(im, 640, 480, .bicubic), 384, 384, .bilinear)
-            let p = inp.dataPointer.assumingMemoryBound(to: Float.self)
+            let p = input.dataPointer.assumingMemoryBound(to: Float.self)
             for i in 0..<(384 * 384) {
                 for c in 0..<3 { p[c * 384 * 384 + i] = (Float(x.px[3 * i + 2 - c]) / 255 - mean[c]) / std[c] }   // BGR -> RGB
             }
-            if let dump = ProcessInfo.processInfo.environment["LIVESPLAT_DUMP"], fr[k].file.hasPrefix(dump) {   // diagnostics: network input
+            if let dump = ProcessInfo.processInfo.environment["LIVESPLAT_DUMP"], frames[k].file.hasPrefix(dump) {   // diagnostics: network input
                 try Data(bytes: p, count: 3 * 384 * 384 * 4).write(to: URL(fileURLWithPath: "\(D)/dump_\(dump).f32"))
             }
-            let m: [Bool] = try autoreleasepool {                              // network output (IOSurface) released immediately, not at process end
-                let out = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["pixels": inp]))
+            let person: [Bool] = try autoreleasepool {                         // network output (IOSurface) released immediately, not at process end
+                let out = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["pixels": input]))
                 let share = out.featureValue(for: "share")!.multiArrayValue!, top = out.featureValue(for: "top")!.multiArrayValue!
-                let sp = share.dataPointer.assumingMemoryBound(to: Float.self), tp = top.dataPointer.assumingMemoryBound(to: Float.self)
-                var m = [Bool](repeating: false, count: 640 * 480)
+                let shareP = share.dataPointer.assumingMemoryBound(to: Float.self), topP = top.dataPointer.assumingMemoryBound(to: Float.self)
+                var person = [Bool](repeating: false, count: 640 * 480)
                 for i in 0..<(640 * 480) {
-                    let b = tp[i] > 0.5 ? 255.0 : (Double(sp[i]) * 255).rounded(.toNearestOrEven)   // round(share·255) half to even, as a byte
-                    m[i] = b > THR * 255
+                    let byte = topP[i] > 0.5 ? 255.0 : (Double(shareP[i]) * 255).rounded(.toNearestOrEven)   // round(share·255) half to even, as a byte
+                    person[i] = byte > THR * 255
                 }
-                return m
+                return person
             }
-            var d = dilate(m, 640, 480, DIL)
-            for i in 0..<(640 * 480) where padN[i] { d[i] = true }
+            var masked = dilate(person, 640, 480, DIL)
+            for i in 0..<(640 * 480) where isBand[i] { masked[i] = true }
             var o = Image8(w: 640, h: 480, c: 1)
-            for i in 0..<(640 * 480) { o.px[i] = d[i] ? 0 : 255 }
-            try o.write("\(D)/masks/\(fr[k].file.dropLast(4)).png")
-            cov += Double(d.filter { $0 }.count) / Double(640 * 480)
-            if n % 20 == 0 { Progress.report(Double(n) / Double(todo.count)) }
-            if n % 500 == 0 { print("\(n)/\(todo.count); \(Int(Date().timeIntervalSince(t0))) s") }
+            for i in 0..<(640 * 480) { o.px[i] = masked[i] ? 0 : 255 }
+            try o.write("\(D)/masks/\(frames[k].file.dropLast(4)).png")
+            maskedShareSum += Double(masked.filter { $0 }.count) / Double(640 * 480)
+            if n % 20 == 0 { Progress.report(Double(n) / Double(key.count)) }
+            if n % 500 == 0 { print("\(n)/\(key.count); \(Int(Date().timeIntervalSince(t0))) s") }
         }
         // non-key frames are not needed in later steps (COLMAP, session, depth, training, slideshow) - deleted (disk space)
-        let keep = Set(key.map { fr[$0].file }); var freed = 0
-        for f in fr where !keep.contains(f.file) { if (try? FileManager.default.removeItem(atPath: "\(D)/video/\(f.file)")) != nil { freed += 1 } }
-        print(String(format: "DONE: mask (person + bands) on average %.1f %% of frame; deleted non-key frames: %d; %.0f s", cov / Double(todo.count) * 100,
+        let keep = Set(key.map { frames[$0].file }); var freed = 0
+        for f in frames where !keep.contains(f.file) { if (try? FileManager.default.removeItem(atPath: "\(D)/video/\(f.file)")) != nil { freed += 1 } }
+        print(String(format: "DONE: mask (person + bands) on average %.1f %% of frame; deleted non-key frames: %d; %.0f s", maskedShareSum / Double(key.count) * 100,
                      freed, Date().timeIntervalSince(t0)))
     }
 }

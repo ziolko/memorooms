@@ -25,27 +25,36 @@ func usage() -> Never {
     """)
     exit(2)
 }
+/// SIFT options used by the COLMAP step (Colmap.PEAK, Colmap.NFEAT).
+func colmapSiftOptions() -> Sift.Opts { Sift.Opts(peak: Double(Colmap.PEAK)!, maxFeatures: Int(Colmap.NFEAT)!) }
 if args.count == 1 || args[1] == "gui" || args[1].hasPrefix("-psn") { MainActor.assumeIsolated { runGUI() } }   // window (also when launched from Finder)
 guard args.count >= 2 else { usage() }
 do {
     let t0 = Date()
     switch args[1] {
     case "receive":                                                            // diagnostics: receive from an iPhone without a window (Peer.swift); Ctrl-C quits
-        let r = MainActor.assumeIsolated { () -> PeerReceiver in                // the receiver must stay alive (handlers hold it weakly)
-            let r = PeerReceiver(); r.onSession = { d, v in print("received session: \(d.path), video: \(v ? "present" : "missing")") }
-            r.start(); return r
+        let receiver = MainActor.assumeIsolated { () -> PeerReceiver in         // the receiver must stay alive (handlers hold it weakly)
+            let receiver = PeerReceiver()
+            receiver.onSession = { sessionDir, hasVideo in
+                print("received session: \(sessionDir.path), video: \(hasVideo ? "present" : "missing")")
+            }
+            receiver.start()
+            return receiver
         }
-        withExtendedLifetime(r) { RunLoop.main.run() }
+        withExtendedLifetime(receiver) { RunLoop.main.run() }
     case "run" where args.count == 4: try Pipeline.run(src: args[2], D: args[3])
     case "library-recorded" where args.count == 2:                             // one-off: recording date in library file headers
         let iso = ISO8601DateFormatter()
-        for f in Library.plys() {
-            let m = Library.meta(f.path)
-            guard m.recorded == nil, let id = m.id else { continue }
+        for file in Library.plys() {
+            let meta = Library.meta(file.path)
+            guard meta.recorded == nil, let id = meta.id else { continue }
             let D = Brand.places.appendingPathComponent(id).path
-            guard FileManager.default.fileExists(atPath: D), let r = Library.recorded(D: D) else { print("skipped: \(f.lastPathComponent)"); continue }
-            try Library.setComments(f.path, ["recorded": iso.string(from: r)])
-            print("\(f.lastPathComponent): recorded \(r)")
+            guard FileManager.default.fileExists(atPath: D), let recorded = Library.recorded(D: D) else {
+                print("skipped: \(file.lastPathComponent)")
+                continue
+            }
+            try Library.setComments(file.path, ["recorded": iso.string(from: recorded)])
+            print("\(file.lastPathComponent): recorded \(recorded)")
         }
     case "cleanup" where args.count >= 3:                                     // clean up places (as after pipeline steps; Pipeline.swift Cleanup)
         for D in args.dropFirst(2) { print(String(format: "%@: %.2f GB", D, Double(Cleanup.run(D)) / 1e9)) }
@@ -59,10 +68,17 @@ do {
     case "split" where args.count == 3: try Split.run(D: args[2])
     case "depth" where args.count == 3: try Depth.run(D: args[2])
     case "init" where args.count == 3: try Init.run(D: args[2])
-    case "train" where args.count >= 3:                                         // without a step count: derived from the frame count (Trainer.steps), result <place name>.ply
-        let t = try Trainer(D: args[2]), n = args.count > 3 ? Int(args[3])! : Trainer.steps(frames: t.train.count)
-        print("\(n) steps (\(String(format: "%.1f", Double(n) / Double(t.train.count))) passes per frame)")
-        try t.run(steps: n, out: args.count > 4 ? args[4] : "\(args[2])/splat", name: args.count > 3 ? nil : Result.name(args[2]), comments: Library.comments(D: args[2]))
+    case "train" where args.count >= 3:                                         // train <D> [steps [output dir]]
+        // without a step count: derived from the frame count (Trainer.steps), result <place name>.ply
+        let D = args[2]
+        let hasStepCount = args.count > 3
+        let trainer = try Trainer(D: D)
+        let frameCount = trainer.train.count
+        let steps = hasStepCount ? Int(args[3])! : Trainer.steps(frames: frameCount)
+        print("\(steps) steps (\(String(format: "%.1f", Double(steps) / Double(frameCount))) passes per frame)")
+        let outDir = args.count > 4 ? args[4] : "\(D)/splat"
+        let resultName = hasStepCount ? nil : Result.name(D)
+        try trainer.run(steps: steps, out: outDir, name: resultName, comments: Library.comments(D: D))
     case "depth-cons" where args.count == 3: try DepthCons.run(D: args[2])
     case "debug-colmap-points" where args.count == 4:                           // COLMAP model -> points_colmap.json (reader check)
         try Colmap.writePoints(try Colmap.load(args[2]), args[3])
@@ -71,58 +87,90 @@ do {
     case "debug-jpeg" where args.count == 4: try Image8.read(args[2]).writeJPEG(args[3])   // read and write JPEG (ImageIO)
     case "debug-shrink" where args.count == 4: try Image8.read(args[2]).shrink(3).write(args[3])
     case "debug-render" where args.count == 7:                                  // model.ply index.json frame width output.f32 (rgb, A, D)
-        let m = try Gaussians(ply: args[2])
-        let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: args[3])))
-        let im = idx.images.first { $0.name.hasPrefix(args[4]) }!, W = Int(args[5])!, H = W * idx.tex[1] / idx.tex[0], c = im.c2w
-        let R: [Float] = [c[0], c[4], c[8], c[1], c[5], c[9], c[2], c[6], c[10]].map { Float($0) }   // Rᵀ row by row
-        let t: [Float] = (0..<3).map { i in Float(-(c[i] * c[3] + c[4 + i] * c[7] + c[8 + i] * c[11])) }
-        let K = idx.K.map { Float($0 * Double(W) / Double(idx.tex[0])) }
-        _ = try Render.render(m, R: R, t: t, K: K, W: W, H: H); GPU.shared.kernelTime = [:]      // warm-up
-        let t0 = Date(); var o = try Render.render(m, R: R, t: t, K: K, W: W, H: H)
-        for _ in 0..<4 { o = try Render.render(m, R: R, t: t, K: K, W: W, H: H) }
-        print(String(format: "render %d×%d: %.3f s; GPU kernels per render: ", W, H, Date().timeIntervalSince(t0) / 5)
-              + GPU.shared.kernelTime.map { String(format: "%@ %.2f ms", $0.key, $0.value / 5 * 1000) }.sorted().joined(separator: ", "))
-        try (o.rgb + o.A + o.D).withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: args[6])) }
+        let model = try Gaussians(ply: args[2])
+        let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: args[3])))
+        let frame = index.images.first { $0.name.hasPrefix(args[4]) }!
+        let W = Int(args[5])!, H = W * index.tex[1] / index.tex[0]
+        // camera-to-world 3×4, row-major: rotation Rc in columns 0..2, camera center C in column 3
+        let c2w = frame.c2w
+        // world-to-camera: R = Rcᵀ (written row by row), t = -Rcᵀ·C
+        let R: [Float] = [c2w[0], c2w[4], c2w[8], c2w[1], c2w[5], c2w[9], c2w[2], c2w[6], c2w[10]].map { Float($0) }
+        let t: [Float] = (0..<3).map { i in Float(-(c2w[i] * c2w[3] + c2w[4 + i] * c2w[7] + c2w[8 + i] * c2w[11])) }
+        let K = index.K.map { Float($0 * Double(W) / Double(index.tex[0])) }   // intrinsics scaled from texture width to W
+        _ = try Render.render(model, R: R, t: t, K: K, W: W, H: H); GPU.shared.kernelTime = [:]      // warm-up
+        let renderStart = Date()
+        var out = try Render.render(model, R: R, t: t, K: K, W: W, H: H)
+        for _ in 0..<4 { out = try Render.render(model, R: R, t: t, K: K, W: W, H: H) }
+        let secondsPerRender = Date().timeIntervalSince(renderStart) / 5
+        let kernelTimes = GPU.shared.kernelTime.map { String(format: "%@ %.2f ms", $0.key, $0.value / 5 * 1000) }.sorted()
+        print(String(format: "render %d×%d: %.3f s; GPU kernels per render: ", W, H, secondsPerRender) + kernelTimes.joined(separator: ", "))
+        try (out.rgb + out.A + out.D).withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: args[6])) }
     case "walk-stats" where args.count >= 3:                                   // model.ply [index.json]: occupancy grid and step from the first frame's pose (walk mode check)
-        let m = try Gaussians(ply: args[2]), t = Date()
-        let w = Walker(means: m.meansHost(), opac: m.opacHost(), ls: m.lsHost())
-        var C: [Double] = [0, 0, 0], yaw = 0.0
-        if args.count > 3, let idx = try? JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: args[3]))), let c = idx.images.first?.c2w {
-            C = [c[3], c[7], c[11]]; yaw = atan2(c[2], c[10]); w.calibrate(poses: idx.images.map { $0.c2w })
+        let model = try Gaussians(ply: args[2]), gridStart = Date()
+        let walker = Walker(means: model.meansHost(), opac: model.opacHost(), ls: model.lsHost())
+        var start: [Double] = [0, 0, 0], yaw = 0.0                              // starting position and heading
+        if args.count > 3,
+           let index = try? JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: args[3]))),
+           let c2w = index.images.first?.c2w {
+            start = [c2w[3], c2w[7], c2w[11]]
+            yaw = atan2(c2w[2], c2w[10])
+            walker.calibrate(poses: index.images.map { $0.c2w })
         }
-        print(String(format: "grid in %.2f s; ", Date().timeIntervalSince(t)) + w.stats(at: C, yaw: yaw))
-        for a in stride(from: 0.0, to: 2 * Double.pi, by: Double.pi / 4) {     // wall in 8 directions from the starting pose
-            var d = 0.0, x = C[0], z = C[2], ft = w.feet(under: C)
-            while d < 20 { x += 0.05 * sin(a); z += 0.05 * cos(a); guard let nf = w.tryStep(x: x, z: z, feet: ft) else { break }; ft = nf; d += 0.05 }
-            print(String(format: "  direction %3.0f°: free %.2f m, feet at the end %.2f m", a * 180 / .pi, d, ft))
+        print(String(format: "grid in %.2f s; ", Date().timeIntervalSince(gridStart)) + walker.stats(at: start, yaw: yaw))
+        let stepLength = 0.05, maxDistance = 20.0
+        for angle in stride(from: 0.0, to: 2 * Double.pi, by: Double.pi / 4) {  // wall in 8 directions from the starting pose
+            var distance = 0.0, x = start[0], z = start[2], feet = walker.feet(under: start)
+            while distance < maxDistance {
+                x += stepLength * sin(angle); z += stepLength * cos(angle)
+                guard let newFeet = walker.tryStep(x: x, z: z, feet: feet) else { break }   // blocked
+                feet = newFeet; distance += stepLength
+            }
+            print(String(format: "  direction %3.0f°: free %.2f m, feet at the end %.2f m", angle * 180 / .pi, distance, feet))
         }
     case "debug-ply" where args.count == 4: try Gaussians(ply: args[2]).save(ply: args[3])   // read and write .ply (reader check: file unchanged)
     case "debug-photo" where args.count == 3:                                   // timing: decoding a 1920×1440 frame + downscaling to 1280×960
-        var t = Date(); var im = try Image8.read(args[2]); let td = Date().timeIntervalSince(t); t = Date()
-        for _ in 0..<5 { im = try Image8.read(args[2]) }
-        let td5 = Date().timeIntervalSince(t) / 5; t = Date()
-        let r = Depth.resizeArea(im, 1280, 960); let tr = Date().timeIntervalSince(t)
-        print(String(format: "decoding %.1f ms (%.1f ms average of 5), downscaling %.1f ms (%d×%d)", td * 1000, td5 * 1000, tr * 1000, r.w, r.h))
+        var start = Date()
+        var image = try Image8.read(args[2])
+        let firstDecode = Date().timeIntervalSince(start)
+        start = Date()
+        for _ in 0..<5 { image = try Image8.read(args[2]) }
+        let averageDecode = Date().timeIntervalSince(start) / 5
+        start = Date()
+        let resized = Depth.resizeArea(image, 1280, 960)
+        let resize = Date().timeIntervalSince(start)
+        print(String(format: "decoding %.1f ms (%.1f ms average of 5), downscaling %.1f ms (%d×%d)",
+                     firstDecode * 1000, averageDecode * 1000, resize * 1000, resized.w, resized.h))
     case "debug-report" where args.count == 3:                                  // place report like “Copy report” in the window (check)
         MainActor.assumeIsolated {
-            let d = URL(fileURLWithPath: args[2]); print(RunReport(place: Place(dir: d, title: d.lastPathComponent, created: Date()), job: Job()).text.split(separator: "\n").prefix(22).joined(separator: "\n"))
+            let dir = URL(fileURLWithPath: args[2])
+            let report = RunReport(place: Place(dir: dir, title: dir.lastPathComponent, created: Date()), job: Job())
+            print(report.text.split(separator: "\n").prefix(22).joined(separator: "\n"))   // first 22 lines
         }
     case "colmap-finish" where args.count == 3:                                // model in <D>/colmap/sparse/* -> model, points_colmap.json, lens in video.json (end of the colmap step)
         let D = args[2]
         var video = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))) as! [String: Any]
-        let key = try JSONDecoder().decode(Masks.Keyframes.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/keyframes.json"))).key
-        try Colmap.finish(D: D, video: &video, nKey: key.count, f0: video["f"] as! Double)
+        let keyframes = try JSONDecoder().decode(Masks.Keyframes.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/keyframes.json")))
+        try Colmap.finish(D: D, video: &video, nKey: keyframes.key.count, f0: video["f"] as! Double)
     case "mapper" where args.count >= 4: try Mapper.run(db: args[2], out: args[3], f0: args.count > 4 ? Double(args[4]) : nil)   // database with features and matches -> model
-    case "sift-db" where args.count >= 4: try Sift.runDB(db: args[2], images: args[3], masks: args.count > 4 ? args[4] : nil, Sift.Opts(peak: Double(Colmap.PEAK)!, maxFeatures: Int(Colmap.NFEAT)!)) { print($0) }   // SIFT features on the GPU -> database
-    case "test-sift" where args.count >= 4: try Sift.compare(db: args[2], images: args[3], masks: args.count > 5 ? args[5] : nil, n: args.count > 4 ? Int(args[4])! : 3, Sift.Opts(peak: Double(Colmap.PEAK)!, maxFeatures: Int(Colmap.NFEAT)!))
+    case "sift-db" where args.count >= 4:                                       // sift-db <db> <images> [masks]: SIFT features on the GPU -> database
+        let masks = args.count > 4 ? args[4] : nil
+        try Sift.runDB(db: args[2], images: args[3], masks: masks, colmapSiftOptions()) { print($0) }
+    case "test-sift" where args.count >= 4:                                     // test-sift <db> <images> [image count [masks]]
+        let masks = args.count > 5 ? args[5] : nil, imageCount = args.count > 4 ? Int(args[4])! : 3
+        try Sift.compare(db: args[2], images: args[3], masks: masks, n: imageCount, colmapSiftOptions())
     case "rot-db" where args.count == 4: try Mapper.rotDB(db: args[2], out: args[3])   // rotations only, from the database geometry (check)
     case "verify-db" where args.count >= 3:                                     // geometric verification only -> two_view_geometries (check)
-        let d = try Match.DB(args[2]), (kp, _) = try d.keypoints(), cam = try d.camera()
-        var lens = Geom.Lens(K: cam.params, w: Double(cam.w), h: Double(cam.h)); if args.count > 3, let f = Double(args[3]) { lens.K[0] = f; lens.K[1] = f }
-        let t = Date(), pairs = Mapper.verify(try d.matches().filter { $0.2.count >= Mapper.MIN_INLIERS }, kp: kp, lens: lens, calibrated: cam.prior)
-        try d.writeGeometries(pairs)
-        var cfg = [Geom.Config: Int](); for p in pairs { cfg[p.g.config, default: 0] += 1 }
-        print("DONE: \(pairs.count) pairs, configurations \(cfg.sorted { $0.key.rawValue < $1.key.rawValue }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")); \(Int(Date().timeIntervalSince(t))) s")
+        let db = try Match.DB(args[2]), (keypoints, _) = try db.keypoints(), camera = try db.camera()
+        var lens = Geom.Lens(K: camera.params, w: Double(camera.w), h: Double(camera.h))
+        if args.count > 3, let focal = Double(args[3]) { lens.K[0] = focal; lens.K[1] = focal }   // optional focal length override
+        let start = Date()
+        let candidates = try db.matches().filter { $0.2.count >= Mapper.MIN_INLIERS }
+        let pairs = Mapper.verify(candidates, kp: keypoints, lens: lens, calibrated: camera.prior)
+        try db.writeGeometries(pairs)
+        var pairsPerConfig = [Geom.Config: Int]()
+        for pair in pairs { pairsPerConfig[pair.g.config, default: 0] += 1 }
+        let configSummary = pairsPerConfig.sorted { $0.key.rawValue < $1.key.rawValue }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")
+        print("DONE: \(pairs.count) pairs, configurations \(configSummary); \(Int(Date().timeIntervalSince(start))) s")
     case "test-geom" where args.count == 2: try Geom.test()                   // two-view geometry: F, H, E, poses, watermark
     case "test-gp" where args.count == 2: try GP.test()                       // global positioning: true rotations, random start
     case "test-tri" where args.count == 2: try Tri.test()                     // triangulation, completion, merging, RANSAC, whole mapper

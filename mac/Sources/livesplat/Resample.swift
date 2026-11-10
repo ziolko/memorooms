@@ -7,10 +7,11 @@ enum Resample {
     enum Filter { case bilinear, bicubic }
     static let PREC = 22
 
+    /// For each output pixel: the first input pixel it reads (starts) and fixed-point weights of the following input pixels (ks).
     static func weights(_ inSize: Int, _ outSize: Int, _ f: Filter) -> (starts: [Int], ks: [[Int32]]) {
-        let scale = Double(inSize) / Double(outSize), fs = max(scale, 1.0)
-        let support = (f == .bilinear ? 1.0 : 2.0) * fs
-        func flt(_ x0: Double) -> Double {
+        let scale = Double(inSize) / Double(outSize), filterScale = max(scale, 1.0)
+        let support = (f == .bilinear ? 1.0 : 2.0) * filterScale
+        func filterWeight(_ x0: Double) -> Double {
             let x = abs(x0)
             switch f {
             case .bilinear: return x < 1 ? 1 - x : 0
@@ -21,19 +22,29 @@ enum Resample {
                 return 0
             }
         }
+        @inline(__always) func roundHalfAwayFromZero(_ t: Double) -> Double { t < 0 ? (t - 0.5).rounded(.towardZero) : (t + 0.5).rounded(.towardZero) }
         var starts = [Int](), ks = [[Int32]]()
-        for xx in 0..<outSize {
-            let center = (Double(xx) + 0.5) * scale
-            let xmin = max(Int(center - support + 0.5), 0), xmax = min(Int(center + support + 0.5), inSize) - xmin
-            var k = [Double](repeating: 0, count: xmax); var ww = 0.0
-            for j in 0..<xmax { let w = flt((Double(j + xmin) - center + 0.5) / fs); k[j] = w; ww += w }
-            let kk = k.map { v -> Int32 in let t = (ww != 0 ? v / ww : 0) * Double(1 << PREC); return Int32(t < 0 ? (t - 0.5).rounded(.towardZero) : (t + 0.5).rounded(.towardZero)) }
-            starts.append(xmin); ks.append(kk)
+        for outX in 0..<outSize {
+            let center = (Double(outX) + 0.5) * scale
+            let xmin = max(Int(center - support + 0.5), 0), count = min(Int(center + support + 0.5), inSize) - xmin
+            var k = [Double](repeating: 0, count: count); var weightSum = 0.0
+            for j in 0..<count { let w = filterWeight((Double(j + xmin) - center + 0.5) / filterScale); k[j] = w; weightSum += w }
+            let fixedPoint = k.map { v -> Int32 in
+                let normalized = weightSum != 0 ? v / weightSum : 0
+                return Int32(roundHalfAwayFromZero(normalized * Double(1 << PREC)))
+            }
+            starts.append(xmin); ks.append(fixedPoint)
         }
         return (starts, ks)
     }
 
-    @inline(__always) static func clip8(_ s: Int64) -> UInt8 { let v = s >> Int64(PREC); return v < 0 ? 0 : (v > 255 ? 255 : UInt8(v)) }
+    /// Fixed-point sum -> 8-bit value clamped to 0...255.
+    @inline(__always) static func clip8(_ s: Int64) -> UInt8 {
+        let v = s >> Int64(PREC)
+        if v < 0 { return 0 }
+        if v > 255 { return 255 }
+        return UInt8(v)
+    }
 
     static func resize(_ im: Image8, _ ow: Int, _ oh: Int, _ f: Filter) -> Image8 {
         var cur = im
@@ -42,9 +53,9 @@ enum Resample {
             for y in 0..<im.h {
                 for x in 0..<ow {
                     for ch in 0..<im.c {
-                        var s = Int64(1 << (PREC - 1))
-                        for (j, k) in ks[x].enumerated() { s += Int64(cur.px[(y * im.w + st[x] + j) * im.c + ch]) * Int64(k) }
-                        o.px[(y * ow + x) * im.c + ch] = clip8(s)
+                        var sum = Int64(1 << (PREC - 1))                       // + 0.5 for rounding
+                        for (j, k) in ks[x].enumerated() { sum += Int64(cur.px[(y * im.w + st[x] + j) * im.c + ch]) * Int64(k) }
+                        o.px[(y * ow + x) * im.c + ch] = clip8(sum)
                     }
                 }
             }
@@ -55,9 +66,9 @@ enum Resample {
             for y in 0..<oh {
                 for x in 0..<cur.w {
                     for ch in 0..<cur.c {
-                        var s = Int64(1 << (PREC - 1))
-                        for (j, k) in ks[y].enumerated() { s += Int64(cur.px[((st[y] + j) * cur.w + x) * cur.c + ch]) * Int64(k) }
-                        o.px[(y * cur.w + x) * cur.c + ch] = clip8(s)
+                        var sum = Int64(1 << (PREC - 1))
+                        for (j, k) in ks[y].enumerated() { sum += Int64(cur.px[((st[y] + j) * cur.w + x) * cur.c + ch]) * Int64(k) }
+                        o.px[(y * cur.w + x) * cur.c + ch] = clip8(sum)
                     }
                 }
             }

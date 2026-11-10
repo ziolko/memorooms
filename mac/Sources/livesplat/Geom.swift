@@ -33,6 +33,8 @@ enum Geom {
     /// Calibration matrix [f, 0, cx; 0, f, cy; 0, 0, 1].
     static func K(_ fx: Double, _ fy: Double, _ cx: Double, _ cy: Double) -> M3 { [fx, 0, cx, 0, fy, cy, 0, 0, 1] }
     static func Kinv(_ fx: Double, _ fy: Double, _ cx: Double, _ cy: Double) -> M3 { [1 / fx, 0, -cx / fx, 0, 1 / fy, -cy / fy, 0, 0, 1] }
+    /// acos with the argument clamped to [-1, 1] (guards against rounding just outside the domain).
+    @inline(__always) static func acosClamped(_ x: Double) -> Double { acos(min(1, max(-1, x))) }
 
     /// Eigendecomposition of a symmetric n×n matrix (cyclic Jacobi; A row-major): values ascending, vectors in columns (vecs[n * i + k] = i-th
     /// component of the k-th vector).
@@ -40,12 +42,13 @@ enum Geom {
         var A = A0, V = [Double](repeating: 0, count: n * n)
         for i in 0..<n { V[n * i + i] = 1 }
         for _ in 0..<60 {
-            var off = 0.0, dg = 0.0
-            for p in 0..<n { dg += A[n * p + p] * A[n * p + p]; for q in (p + 1)..<n { off += A[n * p + q] * A[n * p + q] } }
-            if off <= 1e-30 * max(dg, 1e-300) { break }
+            var offDiagSq = 0.0, diagSq = 0.0
+            for p in 0..<n { diagSq += A[n * p + p] * A[n * p + p]; for q in (p + 1)..<n { offDiagSq += A[n * p + q] * A[n * p + q] } }
+            if offDiagSq <= 1e-30 * max(diagSq, 1e-300) { break }
+            // Jacobi rotation (c, s) in the (p, q) plane that zeroes A[p][q]; applied to columns, rows and the eigenvectors
             for p in 0..<n { for q in (p + 1)..<n where A[n * p + q] != 0 {
-                let th = (A[n * q + q] - A[n * p + p]) / (2 * A[n * p + q])
-                let t = (th >= 0 ? 1.0 : -1.0) / (abs(th) + (th * th + 1).squareRoot()), c = 1 / (t * t + 1).squareRoot(), s = t * c
+                let theta = (A[n * q + q] - A[n * p + p]) / (2 * A[n * p + q])
+                let t = (theta >= 0 ? 1.0 : -1.0) / (abs(theta) + (theta * theta + 1).squareRoot()), c = 1 / (t * t + 1).squareRoot(), s = t * c
                 for k in 0..<n { let akp = A[n * k + p], akq = A[n * k + q]; A[n * k + p] = c * akp - s * akq; A[n * k + q] = s * akp + c * akq }
                 for k in 0..<n { let apk = A[n * p + k], aqk = A[n * q + k]; A[n * p + k] = c * apk - s * aqk; A[n * q + k] = s * apk + c * aqk }
                 for k in 0..<n { let vkp = V[n * k + p], vkq = V[n * k + q]; V[n * k + p] = c * vkp - s * vkq; V[n * k + q] = s * vkp + c * vkq }
@@ -65,11 +68,18 @@ enum Geom {
         var U = [Double](repeating: 0, count: 9)
         var cols = [V3]()
         for k in 0..<3 {
-            let v = (V[k], V[3 + k], V[6 + k]), av = mulv(A, v)
+            let v = (V[k], V[3 + k], V[6 + k]), Av = mulv(A, v)
             if k == 2 {                                                       // third column from the cross product (s₃ can be ~0: E, F)
-                var u = unit(cross(cols[0], cols[1])); if s[2] > 1e-6 * s[0] && dot(u, av) < 0 { u = smul(u, -1) }; cols.append(u)
-            } else if s[k] > 1e-9 * max(s[0], 1e-300) { cols.append(smul(av, 1 / s[k])) } else {
-                cols.append(unit(k == 1 ? cross(cols[0], abs(cols[0].0) < 0.9 ? (1, 0, 0) : (0, 1, 0)) : (1, 0, 0)))
+                var u = unit(cross(cols[0], cols[1]))
+                if s[2] > 1e-6 * s[0] && dot(u, Av) < 0 { u = smul(u, -1) }
+                cols.append(u)
+            } else if s[k] > 1e-9 * max(s[0], 1e-300) {
+                cols.append(smul(Av, 1 / s[k]))
+            } else if k == 1 {                                                // s₂ ≈ 0: any unit vector orthogonal to the first column
+                let helper: V3 = abs(cols[0].0) < 0.9 ? (1, 0, 0) : (0, 1, 0)
+                cols.append(unit(cross(cols[0], helper)))
+            } else {
+                cols.append(unit((1, 0, 0)))
             }
         }
         for k in 0..<3 { U[k] = cols[k].0; U[3 + k] = cols[k].1; U[6 + k] = cols[k].2 }
@@ -87,32 +97,44 @@ enum Geom {
 
     /// Real roots of x³ + c2 x² + c1 x + c0 (like FindCubicPolynomialRoots, with one Newton iteration).
     static func cubicRoots(_ c2: Double, _ c1: Double, _ c0: Double) -> [Double] {
-        let c2o3 = c2 / 3, a = c1 - c2 * c2o3
+        // Cardano: substitute x = t - c2/3 to get the depressed cubic t³ + a t + b = 0; c is its discriminant
+        let shift = c2 / 3, a = c1 - c2 * shift
         var b = (2 * c2 * c2 * c2 - 9 * c2 * c1) / 27 + c0, c = b * b / 4 + a * a * a / 27
         var real = [Double]()
-        if c > 0 { c = c.squareRoot(); b *= -0.5; real = [cbrt(b + c) + cbrt(b - c) - c2o3] }
-        else {
-            c = 3 * b / (2 * a) * (-3 / a).squareRoot(); let d = 2 * (-a / 3).squareRoot(), ac = acos(min(1, max(-1, c))) / 3
-            real = [d * cos(ac) - c2o3, d * cos(ac - 2 * .pi / 3) - c2o3, d * cos(ac - 4 * .pi / 3) - c2o3]
+        if c > 0 {                                                            // one real root
+            c = c.squareRoot(); b *= -0.5; real = [cbrt(b + c) + cbrt(b - c) - shift]
+        } else {                                                              // three real roots (trigonometric form)
+            c = 3 * b / (2 * a) * (-3 / a).squareRoot()
+            let amplitude = 2 * (-a / 3).squareRoot(), angle = acosClamped(c) / 3
+            real = [amplitude * cos(angle) - shift, amplitude * cos(angle - 2 * .pi / 3) - shift, amplitude * cos(angle - 4 * .pi / 3) - shift]
         }
-        return real.map { x in let x2 = x * x; let dn = 3 * x2 + 2 * c2 * x + c1; return dn != 0 ? x - (x2 * x + c2 * x2 + c1 * x + c0) / dn : x }
+        // polish each root with one Newton step
+        return real.map { x in
+            let x2 = x * x
+            let derivative = 3 * x2 + 2 * c2 * x + c1
+            return derivative != 0 ? x - (x2 * x + c2 * x2 + c1 * x + c0) / derivative : x
+        }
     }
 
     /// Squared Sampson error of a pair (x1, x2) for F (x2ᵀ F x1); max when the denominator is zero.
     @inline(__always) static func sampsonSq(_ x1: V3, _ x2: V3, _ F: M3) -> Double {
-        let l1 = mulv(F, x1), num = dot(x2, l1)
-        let c0 = x2.0 * F[0] + x2.1 * F[3] + x2.2 * F[6], c1 = x2.0 * F[1] + x2.1 * F[4] + x2.2 * F[7]
-        let den = c0 * c0 + c1 * c1 + l1.0 * l1.0 + l1.1 * l1.1
+        let line2 = mulv(F, x1), num = dot(x2, line2)                       // epipolar line of x1 in image 2
+        // first two components of Fᵀ x2 (epipolar line of x2 in image 1)
+        let line1x = x2.0 * F[0] + x2.1 * F[3] + x2.2 * F[6], line1y = x2.0 * F[1] + x2.1 * F[4] + x2.2 * F[7]
+        let den = line1x * line1x + line1y * line1y + line2.0 * line2.0 + line2.1 * line2.1
         return den == 0 ? .greatestFiniteMagnitude : num * num / den
     }
 
     /// Hartley normalization: centroid at 0, mean distance √2; returns the points and matrix T (p' = T p).
     static func normalize(_ p: [P2]) -> ([P2], M3) {
         let n = Double(p.count); var cx = 0.0, cy = 0.0
-        for q in p { cx += q.0; cy += q.1 }; cx /= n; cy /= n
-        var rms = 0.0; for q in p { rms += (q.0 - cx) * (q.0 - cx) + (q.1 - cy) * (q.1 - cy) }; rms = (rms / n).squareRoot()
-        let f = rms > 0 ? 2.0.squareRoot() / rms : 1
-        return (p.map { (f * ($0.0 - cx), f * ($0.1 - cy)) }, [f, 0, -f * cx, 0, f, -f * cy, 0, 0, 1])
+        for q in p { cx += q.0; cy += q.1 }
+        cx /= n; cy /= n
+        var rms = 0.0
+        for q in p { rms += (q.0 - cx) * (q.0 - cx) + (q.1 - cy) * (q.1 - cy) }
+        rms = (rms / n).squareRoot()
+        let scale = rms > 0 ? 2.0.squareRoot() / rms : 1
+        return (p.map { (scale * ($0.0 - cx), scale * ($0.1 - cy)) }, [scale, 0, -scale * cx, 0, scale, -scale * cy, 0, 0, 1])
     }
 
     // MARK: estimators
@@ -122,21 +144,22 @@ enum Geom {
         // constraints: e indexed column-major (F(r, c) = e[3c + r]), row i: x1 ⊗ x2h
         var rows = [[Double]]()
         for i in 0..<7 { let (x1, y1) = p1[i], (x2, y2) = p2[i]; rows.append([x1 * x2, x1 * y2, x1, y1 * x2, y1 * y2, y1, x2, y2, 1]) }
-        let ns = nullSpace(rows, 9, k: 2)
-        var f1 = ns[0]; let f2 = ns[1]
+        let nullVecs = nullSpace(rows, 9, k: 2)
+        var f1 = nullVecs[0]; let f2 = nullVecs[1]
         for k in 0..<9 { f1[k] -= f2[k] }
-        let t0 = f1[4] * f1[8] - f1[5] * f1[7], t1 = f1[3] * f1[8] - f1[5] * f1[6], t2 = f1[3] * f1[7] - f1[4] * f1[6]
-        let t3 = f2[4] * f2[8] - f2[5] * f2[7], t4 = f2[3] * f2[8] - f2[5] * f2[6], t5 = f2[3] * f2[7] - f2[4] * f2[6]
-        let c0 = f1[0] * t0 - f1[1] * t1 + f1[2] * t2
+        // det(λ f1 + f2) = c0 λ³ + c1 λ² + c2 λ + c3, expanded with the 2×2 minors of rows 1-2 of f1 (f1Minor*) and f2 (f2Minor*)
+        let f1Minor0 = f1[4] * f1[8] - f1[5] * f1[7], f1Minor1 = f1[3] * f1[8] - f1[5] * f1[6], f1Minor2 = f1[3] * f1[7] - f1[4] * f1[6]
+        let f2Minor0 = f2[4] * f2[8] - f2[5] * f2[7], f2Minor1 = f2[3] * f2[8] - f2[5] * f2[6], f2Minor2 = f2[3] * f2[7] - f2[4] * f2[6]
+        let c0 = f1[0] * f1Minor0 - f1[1] * f1Minor1 + f1[2] * f1Minor2
         if abs(c0) < 1e-16 { return [] }
-        let c1 = f2[0] * t0 - f2[1] * t1 + f2[2] * t2 - f2[3] * (f1[1] * f1[8] - f1[2] * f1[7]) + f2[4] * (f1[0] * f1[8] - f1[2] * f1[6])
+        let c1 = f2[0] * f1Minor0 - f2[1] * f1Minor1 + f2[2] * f1Minor2 - f2[3] * (f1[1] * f1[8] - f1[2] * f1[7]) + f2[4] * (f1[0] * f1[8] - f1[2] * f1[6])
             - f2[5] * (f1[0] * f1[7] - f1[1] * f1[6]) + f2[6] * (f1[1] * f1[5] - f1[2] * f1[4]) - f2[7] * (f1[0] * f1[5] - f1[2] * f1[3]) + f2[8] * (f1[0] * f1[4] - f1[1] * f1[3])
-        let c2 = f1[0] * t3 - f1[1] * t4 + f1[2] * t5 - f1[3] * (f2[1] * f2[8] - f2[2] * f2[7]) + f1[4] * (f2[0] * f2[8] - f2[2] * f2[6])
+        let c2 = f1[0] * f2Minor0 - f1[1] * f2Minor1 + f1[2] * f2Minor2 - f1[3] * (f2[1] * f2[8] - f2[2] * f2[7]) + f1[4] * (f2[0] * f2[8] - f2[2] * f2[6])
             - f1[5] * (f2[0] * f2[7] - f2[1] * f2[6]) + f1[6] * (f2[1] * f2[5] - f2[2] * f2[4]) - f1[7] * (f2[0] * f2[5] - f2[2] * f2[3]) + f1[8] * (f2[0] * f2[4] - f2[1] * f2[3])
-        let c3 = f2[0] * t3 - f2[1] * t4 + f2[2] * t5
-        return cubicRoots(c1 / c0, c2 / c0, c3 / c0).map { r in
-            let e = (0..<9).map { f1[$0] * r + f2[$0] }, n = e.reduce(0) { $0 + $1 * $1 }.squareRoot()
-            return [e[0], e[3], e[6], e[1], e[4], e[7], e[2], e[5], e[8]].map { $0 / n }   // column-major -> row-major
+        let c3 = f2[0] * f2Minor0 - f2[1] * f2Minor1 + f2[2] * f2Minor2
+        return cubicRoots(c1 / c0, c2 / c0, c3 / c0).map { lambda in
+            let f = (0..<9).map { f1[$0] * lambda + f2[$0] }, norm = f.reduce(0) { $0 + $1 * $1 }.squareRoot()
+            return [f[0], f[3], f[6], f[1], f[4], f[7], f[2], f[5], f[8]].map { $0 / norm }   // column-major -> row-major
         }
     }
 
@@ -145,21 +168,21 @@ enum Geom {
         let (n1, T1) = normalize(p1), (n2, T2) = normalize(p2)
         var rows = [[Double]]()
         for i in 0..<p1.count { let (x1, y1) = n1[i], (x2, y2) = n2[i]; rows.append([x2 * x1, x2 * y1, x2, y2 * x1, y2 * y1, y2, x1, y1, 1]) }
-        let e = nullSpace(rows, 9, k: 1)[0]
-        let (U, s, V) = svd3(e)
-        let F = mul(mul(U, [s[0], 0, 0, 0, s[1], 0, 0, 0, 0]), tr(V))
-        return [mul(mul(tr(T2), F), T1)]
+        let fNormalized = nullSpace(rows, 9, k: 1)[0]
+        let (U, s, V) = svd3(fNormalized)
+        let F = mul(mul(U, [s[0], 0, 0, 0, s[1], 0, 0, 0, 0]), tr(V))      // enforce rank 2 (s₃ = 0)
+        return [mul(mul(tr(T2), F), T1)]                                      // undo the normalization
     }
 
     /// DLT homography (like HomographyMatrixEstimator): for 4 points rejects collinear triples; |det H| < 1e-8 is rejected.
     static func hDLT(_ p1: [P2], _ p2: [P2]) -> [M3] {
         func collinear(_ p: [P2]) -> Bool {
-            func c(_ i: Int, _ j: Int, _ k: Int) -> Bool {
+            func tripleCollinear(_ i: Int, _ j: Int, _ k: Int) -> Bool {
                 let d1 = (p[j].0 - p[i].0, p[j].1 - p[i].1), d2 = (p[k].0 - p[i].0, p[k].1 - p[i].1)
-                let s2 = (d1.0 * d1.0 + d1.1 * d1.1) * (d2.0 * d2.0 + d2.1 * d2.1), a = d1.0 * d2.1 - d1.1 * d2.0
-                return s2 == 0 || a * a <= 1e-24 * s2
+                let lenSqProduct = (d1.0 * d1.0 + d1.1 * d1.1) * (d2.0 * d2.0 + d2.1 * d2.1), cross = d1.0 * d2.1 - d1.1 * d2.0
+                return lenSqProduct == 0 || cross * cross <= 1e-24 * lenSqProduct   // sin² of the angle between d1 and d2 ≈ 0
             }
-            return c(0, 1, 2) || c(0, 1, 3) || c(0, 2, 3) || c(1, 2, 3)
+            return tripleCollinear(0, 1, 2) || tripleCollinear(0, 1, 3) || tripleCollinear(0, 2, 3) || tripleCollinear(1, 2, 3)
         }
         if p1.count == 4 && (collinear(p1) || collinear(p2)) { return [] }
         var rows = [[Double]]()
@@ -168,21 +191,25 @@ enum Geom {
             rows.append([x1, y1, 1, 0, 0, 0, -x2 * x1, -x2 * y1, -x2]); rows.append([0, 0, 0, x1, y1, 1, -y2 * x1, -y2 * y1, -y2])
         }
         let H = nullSpace(rows, 9, k: 1)[0]
-        if abs(det(H)) < 1e-8 * pow(H.reduce(0) { $0 + $1 * $1 }, 1.5) { return [] }   // scale of H is arbitrary: relative to norm³
+        let normSq = H.reduce(0) { $0 + $1 * $1 }
+        if abs(det(H)) < 1e-8 * pow(normSq, 1.5) { return [] }               // scale of H is arbitrary: relative to norm³
         return [H]
     }
     /// Squared transfer error p2 - H p1 (like HomographyMatrixEstimator::Residuals).
     @inline(__always) static func hResidual(_ p1: P2, _ p2: P2, _ H: M3) -> Double {
-        let w = H[6] * p1.0 + H[7] * p1.1 + H[8], iw = 1 / w
-        let dx = p2.0 - (H[0] * p1.0 + H[1] * p1.1 + H[2]) * iw, dy = p2.1 - (H[3] * p1.0 + H[4] * p1.1 + H[5]) * iw
+        let w = H[6] * p1.0 + H[7] * p1.1 + H[8], invW = 1 / w
+        let dx = p2.0 - (H[0] * p1.0 + H[1] * p1.1 + H[2]) * invW, dy = p2.1 - (H[3] * p1.0 + H[4] * p1.1 + H[5]) * invW
         return dx * dx + dy * dy
     }
 
     /// 8-point E on rays (like EssentialMatrixEightPointEstimator): rank 2 (s₃ = 0).
     static func e8(_ r1: [V3], _ r2: [V3]) -> [M3] {
         var rows = [[Double]]()
-        for i in 0..<r1.count { let a = r1[i], b = r2[i]; rows.append([b.0 * a.0, b.0 * a.1, b.0 * a.2, b.1 * a.0, b.1 * a.1, b.1 * a.2, b.2 * a.0, b.2 * a.1, b.2 * a.2]) }
-        let e = nullSpace(rows, 9, k: 1)[0], (U, s, V) = svd3(e)
+        for i in 0..<r1.count {
+            let a = r1[i], b = r2[i]                                          // row = b ⊗ a (constraint bᵀ E a = 0)
+            rows.append([b.0 * a.0, b.0 * a.1, b.0 * a.2, b.1 * a.0, b.1 * a.1, b.1 * a.2, b.2 * a.0, b.2 * a.1, b.2 * a.2])
+        }
+        let eVec = nullSpace(rows, 9, k: 1)[0], (U, s, V) = svd3(eVec)
         return [mul(mul(U, [s[0], 0, 0, 0, s[1], 0, 0, 0, 0]), tr(V))]
     }
 
@@ -191,10 +218,14 @@ enum Geom {
     struct RansacOpts { var maxError = 4.0, confidence = 0.999, minInlierRatio = 0.25, dynMult = 3.0; var minTrials = 100, maxTrials = 10000 }
     struct Report<M> { var model: M? = nil; var numInliers = 0; var score = Double.greatestFiniteMagnitude; var mask = [Bool](); var trials = 0; var success: Bool { model != nil } }
 
-    static func numTrials(_ inl: Int, _ n: Int, _ k: Int, _ conf: Double, _ mult: Double) -> Int {
-        var pin = 1.0; for i in 0..<k { pin *= Double(inl - i) / Double(n - i) }
-        let pout = 1 - pin; if pout <= 0 { return 1 }; if pout >= 1 { return .max }
-        return Int(min(ceil(log(1 - conf) / log(pout) * mult), 1e9))
+    /// Number of trials so that a sample of k inliers is drawn with probability conf (× mult), given numInliers of n.
+    static func numTrials(_ numInliers: Int, _ n: Int, _ k: Int, _ conf: Double, _ mult: Double) -> Int {
+        var pAllInliers = 1.0
+        for i in 0..<k { pAllInliers *= Double(numInliers - i) / Double(n - i) }
+        let pSomeOutlier = 1 - pAllInliers
+        if pSomeOutlier <= 0 { return 1 }
+        if pSomeOutlier >= 1 { return .max }
+        return Int(min(ceil(log(1 - conf) / log(pSomeOutlier) * mult), 1e9))
     }
 
     /// LO-RANSAC: minimal samples of minSamples (random, without repetition), a result is better when the sum of truncated residuals is smaller;
@@ -206,20 +237,20 @@ enum Geom {
         if n < minSamples { return best }
         let maxRes = opts.maxError * opts.maxError
         let maxTrials = min(opts.maxTrials, numTrials(Int(opts.minInlierRatio * 100000), 100000, minSamples, opts.confidence, opts.dynMult))
-        var dyn = maxTrials, g = SplitMix(seed), trial = 0, stop = false
+        var dynamicTrials = maxTrials, rng = SplitMix(seed), trial = 0, stop = false
         while trial < maxTrials && !stop {
-            let cur = trial; trial += 1
-            let sample = g.distinct(n, minSamples)
+            let trialIndex = trial; trial += 1
+            let sample = rng.distinct(n, minSamples)
             for m in estimate(sample) {
                 let res = residuals(m)
-                let sup = support(res, maxRes)
-                if !(sup.1 < best.score) { continue }
-                let (lmodel, lbest) = localSteps(m, res, sup, n: n, minSamples: minSamples, localMin: localMin, maxRes: maxRes, residuals: residuals, local: local)
-                if lbest.1 < best.score {
-                    best.model = lmodel; best.numInliers = lbest.0; best.score = lbest.1
-                    dyn = numTrials(best.numInliers, n, minSamples, opts.confidence, opts.dynMult)
+                let sampleSupport = support(res, maxRes)
+                if !(sampleSupport.score < best.score) { continue }
+                let refined = localSteps(m, res, sampleSupport, n: n, minSamples: minSamples, localMin: localMin, maxRes: maxRes, residuals: residuals, local: local)
+                if refined.support.score < best.score {
+                    best.model = refined.model; best.numInliers = refined.support.numInliers; best.score = refined.support.score
+                    dynamicTrials = numTrials(best.numInliers, n, minSamples, opts.confidence, opts.dynMult)
                 }
-                if cur >= dyn && cur >= opts.minTrials { stop = true; break }
+                if trialIndex >= dynamicTrials && trialIndex >= opts.minTrials { stop = true; break }
             }
         }
         best.trials = trial
@@ -228,37 +259,42 @@ enum Geom {
         return best
     }
     /// Local optimization (up to 10 steps of the local estimator on the inliers; a step is kept only if support improves).
-    static func localSteps<M>(_ m: M, _ res0: [Double], _ sup: (Int, Double), n: Int, minSamples: Int, localMin: Int, maxRes: Double,
-                              residuals: (M) -> [Double], local: ([Int]) -> [M]) -> (M, (Int, Double)) {
-        var lbest = sup, lmodel = m, res = res0
-        if sup.0 > minSamples && sup.0 >= localMin {
+    static func localSteps<M>(_ m: M, _ res0: [Double], _ initial: Support, n: Int, minSamples: Int, localMin: Int, maxRes: Double,
+                              residuals: (M) -> [Double], local: ([Int]) -> [M]) -> (model: M, support: Support) {
+        var bestSupport = initial, bestModel = m, res = res0
+        if initial.numInliers > minSamples && initial.numInliers >= localMin {
             for _ in 0..<10 {
-                let inl = (0..<n).filter { res[$0] <= maxRes }
-                if inl.count < localMin { break }
+                let inliers = (0..<n).filter { res[$0] <= maxRes }
+                if inliers.count < localMin { break }
                 var improved = false, bestRes = res
-                for lm in local(inl) {
-                    let r = residuals(lm), s = support(r, maxRes)
-                    if s.1 < lbest.1 { lbest = s; lmodel = lm; improved = true; bestRes = r }
+                for candidate in local(inliers) {
+                    let r = residuals(candidate), s = support(r, maxRes)
+                    if s.score < bestSupport.score { bestSupport = s; bestModel = candidate; improved = true; bestRes = r }
                 }
                 if !improved { break }
                 res = bestRes
             }
         }
-        return (lmodel, lbest)
+        return (bestModel, bestSupport)
     }
     /// Finishes LO-RANSAC after sampling on the GPU (Ransac.swift): local optimization of the best model and the inlier mask.
     static func localOpt(_ raw: Ransac.Raw, n: Int, minSamples: Int, localMin: Int, opts: RansacOpts,
                          residuals: (M3) -> [Double], local: ([Int]) -> [M3]) -> Report<M3> {
         var best = Report<M3>(); best.trials = raw.trials
         guard let m = raw.model, n >= minSamples else { return best }
-        let maxRes = opts.maxError * opts.maxError, res = residuals(m), sup = support(res, maxRes)
-        let (lmodel, lbest) = localSteps(m, res, sup, n: n, minSamples: minSamples, localMin: localMin, maxRes: maxRes, residuals: residuals, local: local)
-        guard lbest.0 >= minSamples else { return best }
-        best.model = lmodel; best.numInliers = lbest.0; best.score = lbest.1; best.mask = residuals(lmodel).map { $0 <= maxRes }
+        let maxRes = opts.maxError * opts.maxError, res = residuals(m)
+        let refined = localSteps(m, res, support(res, maxRes), n: n, minSamples: minSamples, localMin: localMin, maxRes: maxRes, residuals: residuals, local: local)
+        guard refined.support.numInliers >= minSamples else { return best }
+        best.model = refined.model; best.numInliers = refined.support.numInliers; best.score = refined.support.score
+        best.mask = residuals(refined.model).map { $0 <= maxRes }
         return best
     }
-    @inline(__always) static func support(_ r: [Double], _ maxRes: Double) -> (Int, Double) {
-        var k = 0, s = 0.0; for v in r { if v <= maxRes { k += 1; s += v } else { s += maxRes } }; return (k, s)
+    /// Inlier count and M-estimator score (sum of residuals truncated at maxRes; lower is better).
+    typealias Support = (numInliers: Int, score: Double)
+    @inline(__always) static func support(_ r: [Double], _ maxRes: Double) -> Support {
+        var numInliers = 0, score = 0.0
+        for v in r { if v <= maxRes { numInliers += 1; score += v } else { score += maxRes } }
+        return (numInliers, score)
     }
 
     /// F from LO-RANSAC (7-point, 8-point locally; like EstimateFundamentalMatrix without Sampson refinement).
@@ -296,18 +332,21 @@ enum Geom {
     }
     /// Indices of rays in front of both cameras (like CheckCheirality, unit rays).
     static func cheirality(_ R: M3, _ t: V3, _ r1: [V3], _ r2: [V3]) -> [Int] {
-        var ok = [Int]()
+        var inFront = [Int]()
         for i in 0..<r1.count {
+            // closest points of the two rays: both depths (up to a common positive factor) must be positive
             let r1in2 = mulv(R, r1[i]), a = -dot(r1in2, r2[i]), b1 = -dot(r1in2, t), b2 = dot(r2[i], t)
-            if b1 - a * b2 > 0 && b2 - a * b1 > 0 { ok.append(i) }
+            if b1 - a * b2 > 0 && b2 - a * b1 > 0 { inFront.append(i) }
         }
-        return ok
+        return inFront
     }
     /// Pose (R, t) from E and the inlier rays: of the four candidates, the one with the most points in front of the cameras.
     static func poseFromE(_ E: M3, _ r1: [V3], _ r2: [V3]) -> (R: M3, t: V3, valid: [Int]) {
-        let (R1, R2, t) = decomposeE(E); var best: (M3, V3, [Int]) = (R1, t, [])
-        for (R, tt) in [(R1, t), (R2, t), (R1, smul(t, -1)), (R2, smul(t, -1))] {
-            let v = cheirality(R, tt, r1, r2); if v.count >= best.2.count { best = (R, tt, v) }
+        let (R1, R2, t) = decomposeE(E)
+        var best: (R: M3, t: V3, valid: [Int]) = (R1, t, [])
+        for (R, tCandidate) in [(R1, t), (R2, t), (R1, smul(t, -1)), (R2, smul(t, -1))] {
+            let valid = cheirality(R, tCandidate, r1, r2)
+            if valid.count >= best.valid.count { best = (R, tCandidate, valid) }
         }
         return best
     }
@@ -318,9 +357,9 @@ enum Geom {
         let A: M3 = [r1.0, -r2in1.0, -c2.0, r1.1, -r2in1.1, -c2.1, r1.2, -r2in1.2, -c2.2]
         let (_, _, V) = svd3(A)
         let v = (V[2], V[5], V[8]); if v.2 == 0 { return nil }
-        let l1 = v.0 / v.2, l2 = v.1 / v.2
-        if l1 <= 0 || l2 <= 0 { return nil }
-        let p1 = smul(r1, l1), p2 = add(c2, smul(r2in1, l2))
+        let depth1 = v.0 / v.2, depth2 = v.1 / v.2                           // along r1 and along r2 (from camera 2's center)
+        if depth1 <= 0 || depth2 <= 0 { return nil }
+        let p1 = smul(r1, depth1), p2 = add(c2, smul(r2in1, depth2))
         return smul(add(p1, p2), 0.5)
     }
 
@@ -329,26 +368,33 @@ enum Geom {
         var Hn = mul(mul(K2inv, H), K1)
         let s = svd3(Hn).s; Hn = scale(Hn, 1 / s[1])
         if det(Hn) < 0 { Hn = scale(Hn, -1) }
-        var S = mul(tr(Hn), Hn); for k in 0..<3 { S[4 * k] -= 1 }
-        if S.map({ abs($0) }).max()! < 1e-3 { return [(Hn, (0, 0, 0), (0, 0, 0))] }
-        func m(_ r: Int, _ c: Int) -> Double {                                   // negated minor
+        var S = mul(tr(Hn), Hn); for k in 0..<3 { S[4 * k] -= 1 }            // S = Hnᵀ Hn - I
+        if S.map({ abs($0) }).max()! < 1e-3 { return [(Hn, (0, 0, 0), (0, 0, 0))] }   // pure rotation
+        func negMinor(_ r: Int, _ c: Int) -> Double {                         // minus the (r, c) minor of S
             let c1 = c == 0 ? 1 : 0, c2 = c == 2 ? 1 : 2, r1 = r == 0 ? 1 : 0, r2 = r == 2 ? 1 : 2
             return S[3 * r1 + c2] * S[3 * r2 + c1] - S[3 * r1 + c1] * S[3 * r2 + c2]
         }
-        let M00 = m(0, 0), M11 = m(1, 1), M22 = m(2, 2), rt00 = max(M00, 0).squareRoot(), rt11 = max(M11, 0).squareRoot(), rt22 = max(M22, 0).squareRoot()
+        let M00 = negMinor(0, 0), M11 = negMinor(1, 1), M22 = negMinor(2, 2)
+        let sqrtM00 = max(M00, 0).squareRoot(), sqrtM11 = max(M11, 0).squareRoot(), sqrtM22 = max(M22, 0).squareRoot()
         func sgn(_ x: Double) -> Double { x > 0 ? 1 : (x < 0 ? -1 : 0) }
-        let e12 = sgn(m(1, 2)), e02 = sgn(m(0, 2)), e01 = sgn(m(0, 1))
-        let nS = [abs(S[0]), abs(S[4]), abs(S[8])], idx = nS.firstIndex(of: nS.max()!)!
-        var np1: V3, np2: V3
-        if idx == 0 { np1 = (S[0], S[1] + rt22, S[2] + e12 * rt11); np2 = (S[0], S[1] - rt22, S[2] - e12 * rt11) }
-        else if idx == 1 { np1 = (S[1] + rt22, S[4], S[5] - e02 * rt00); np2 = (S[1] - rt22, S[4], S[5] + e02 * rt00) }
-        else { np1 = (S[2] + e01 * rt11, S[5] + rt00, S[8]); np2 = (S[2] - e01 * rt11, S[5] - rt00, S[8]) }
-        let trS = S[0] + S[4] + S[8], v = 2 * max(1 + trS - M00 - M11 - M22, 0).squareRoot(), ESii = sgn(S[4 * idx])
-        let r = max(2 + trS + v, 0).squareRoot(), nt = max(2 + trS - v, 0).squareRoot()
-        let n1 = unit(np1), n2 = unit(np2), half = 0.5 * nt, er = ESii * r
-        let t1s = smul(sub(smul(n2, er), smul(n1, nt)), half), t2s = smul(sub(smul(n1, er), smul(n2, nt)), half)
+        let sign12 = sgn(negMinor(1, 2)), sign02 = sgn(negMinor(0, 2)), sign01 = sgn(negMinor(0, 1))
+        // the two plane-normal candidates, built from the row of S with the largest |diagonal| (numerically most stable)
+        let absDiag = [abs(S[0]), abs(S[4]), abs(S[8])], pivot = absDiag.firstIndex(of: absDiag.max()!)!
+        var nPrime1: V3, nPrime2: V3
+        if pivot == 0 {
+            nPrime1 = (S[0], S[1] + sqrtM22, S[2] + sign12 * sqrtM11); nPrime2 = (S[0], S[1] - sqrtM22, S[2] - sign12 * sqrtM11)
+        } else if pivot == 1 {
+            nPrime1 = (S[1] + sqrtM22, S[4], S[5] - sign02 * sqrtM00); nPrime2 = (S[1] - sqrtM22, S[4], S[5] + sign02 * sqrtM00)
+        } else {
+            nPrime1 = (S[2] + sign01 * sqrtM11, S[5] + sqrtM00, S[8]); nPrime2 = (S[2] - sign01 * sqrtM11, S[5] - sqrtM00, S[8])
+        }
+        let trS = S[0] + S[4] + S[8], v = 2 * max(1 + trS - M00 - M11 - M22, 0).squareRoot(), signSii = sgn(S[4 * pivot])
+        let rho = max(2 + trS + v, 0).squareRoot(), tNorm = max(2 + trS - v, 0).squareRoot()
+        let n1 = unit(nPrime1), n2 = unit(nPrime2), half = 0.5 * tNorm, signedRho = signSii * rho
+        let t1s = smul(sub(smul(n2, signedRho), smul(n1, tNorm)), half), t2s = smul(sub(smul(n1, signedRho), smul(n2, tNorm)), half)
         func rot(_ ts: V3, _ n: V3) -> M3 {                                    // Hn (I - (2/v) ts nᵀ)
-            var M = I3; for i in 0..<3 { for j in 0..<3 { M[3 * i + j] -= 2 / v * [ts.0, ts.1, ts.2][i] * [n.0, n.1, n.2][j] } }
+            let tsArr = [ts.0, ts.1, ts.2], nArr = [n.0, n.1, n.2]
+            var M = I3; for i in 0..<3 { for j in 0..<3 { M[3 * i + j] -= 2 / v * tsArr[i] * nArr[j] } }
             return mul(Hn, M)
         }
         let R1 = rot(t1s, n1), R2 = rot(t2s, n2), t1 = mulv(R1, t1s), t2 = mulv(R2, t2s)
@@ -356,17 +402,20 @@ enum Geom {
     }
     /// Pose from H (like PoseFromHomographyMatrix): the candidate with the most points in front of the cameras; on a tie, the one with the smallest error.
     static func poseFromH(_ H: M3, _ K1: M3, _ K2inv: M3, _ r1: [V3], _ r2: [V3]) -> (R: M3, t: V3, points: [V3]) {
-        var best: (M3, V3, [V3], Double) = (I3, (0, 0, 0), [], .greatestFiniteMagnitude)
+        var best: (R: M3, t: V3, points: [V3], err: Double) = (I3, (0, 0, 0), [], .greatestFiniteMagnitude)
         for (R, t, _) in decomposeH(H, K1, K2inv) {
             var pts = [V3](), err = 0.0
             for i in 0..<r1.count {
                 guard let p = midPoint(R, t, r1[i], r2[i]) else { continue }
                 let p2 = add(mulv(R, p), t)
-                err += (1 - min(1, max(-1, dot(r1[i], unit(p))))) + (1 - min(1, max(-1, dot(r2[i], unit(p2))))); pts.append(p)
+                // 1 - cos(angle between observed ray and direction to the point), in both cameras
+                let err1 = 1 - min(1, max(-1, dot(r1[i], unit(p)))), err2 = 1 - min(1, max(-1, dot(r2[i], unit(p2))))
+                err += err1 + err2
+                pts.append(p)
             }
-            if pts.count > best.2.count || (pts.count == best.2.count && err < best.3) { best = (R, t, pts, err) }
+            if pts.count > best.points.count || (pts.count == best.points.count && err < best.err) { best = (R, t, pts, err) }
         }
-        return (best.0, best.1, best.2)
+        return (best.R, best.t, best.points)
     }
 
     // MARK: pair geometry
@@ -397,17 +446,25 @@ enum Geom {
 
     /// Watermark (like DetectWatermarkMatches): inliers on the border of both images explained by a pure translation.
     static func watermark(_ q1: [P2], _ q2: [P2], _ mask: [Bool], lens: Lens, _ o: Opts, seed: UInt64) -> Bool {
-        let diag = (lens.w * lens.w + lens.h * lens.h).squareRoot(), b = o.wmBorder * diag
-        func inside(_ p: P2) -> Bool { p.0 >= b && p.0 <= lens.w - b && p.1 >= b && p.1 <= lens.h - b }
-        var i1 = [P2](), i2 = [P2](), border = 0
-        for i in 0..<mask.count where mask[i] { i1.append(q1[i]); i2.append(q2[i]); if !inside(q1[i]) && !inside(q2[i]) { border += 1 } }
-        if i1.isEmpty || Double(border) / Double(i1.count) < o.wmMinInlierRatio { return false }
-        var ro = o.ransac; ro.maxError = o.wmMaxError; ro.minInlierRatio = o.wmMinInlierRatio
-        let d = (0..<i1.count).map { (i2[$0].0 - i1[$0].0, i2[$0].1 - i1[$0].1) }
-        func mean(_ s: [Int]) -> [P2] { var x = 0.0, y = 0.0; for i in s { x += d[i].0; y += d[i].1 }; return [(x / Double(s.count), y / Double(s.count))] }
-        let rep = loransac(i1.count, minSamples: 1, localMin: 1, opts: ro, seed: seed, estimate: { s in [d[s[0]]] },
-                           residuals: { t in d.map { ($0.0 - t.0) * ($0.0 - t.0) + ($0.1 - t.1) * ($0.1 - t.1) } }, local: mean)
-        return rep.success && Double(rep.numInliers) / Double(i1.count) >= o.wmMinInlierRatio
+        let diag = (lens.w * lens.w + lens.h * lens.h).squareRoot(), margin = o.wmBorder * diag
+        func inside(_ p: P2) -> Bool { p.0 >= margin && p.0 <= lens.w - margin && p.1 >= margin && p.1 <= lens.h - margin }
+        var inl1 = [P2](), inl2 = [P2](), numOnBorder = 0
+        for i in 0..<mask.count where mask[i] {
+            inl1.append(q1[i]); inl2.append(q2[i])
+            if !inside(q1[i]) && !inside(q2[i]) { numOnBorder += 1 }
+        }
+        if inl1.isEmpty || Double(numOnBorder) / Double(inl1.count) < o.wmMinInlierRatio { return false }
+        var ransacOpts = o.ransac; ransacOpts.maxError = o.wmMaxError; ransacOpts.minInlierRatio = o.wmMinInlierRatio
+        // RANSAC for a single 2D translation: model = shift, minimal sample = one match, local fit = mean shift of the inliers
+        let shifts = (0..<inl1.count).map { (inl2[$0].0 - inl1[$0].0, inl2[$0].1 - inl1[$0].1) }
+        func meanShift(_ s: [Int]) -> [P2] {
+            var x = 0.0, y = 0.0
+            for i in s { x += shifts[i].0; y += shifts[i].1 }
+            return [(x / Double(s.count), y / Double(s.count))]
+        }
+        let report = loransac(inl1.count, minSamples: 1, localMin: 1, opts: ransacOpts, seed: seed, estimate: { s in [shifts[s[0]]] },
+                              residuals: { t in shifts.map { ($0.0 - t.0) * ($0.0 - t.0) + ($0.1 - t.1) * ($0.1 - t.1) } }, local: meanShift)
+        return report.success && Double(report.numInliers) / Double(inl1.count) >= o.wmMinInlierRatio
     }
 
     static func inlierMatches(_ m: [(UInt32, UInt32)], _ mask: [Bool]) -> [(UInt32, UInt32)] { (0..<m.count).filter { mask[$0] }.map { m[$0] } }
@@ -422,9 +479,11 @@ enum Geom {
             let E = g.config == .calibrated ? g.E! : mul(mul(tr(lens.Kmat), g.F!), lens.Kmat)
             let (R, t, valid) = poseFromE(E, r1, r2); if valid.isEmpty { return false }
             g.R = R; g.t = t
-            let Rt = tr(R); var angles = valid.map { i -> Double in
-                let a = acos(min(1, max(-1, dot(unit(r1[i]), unit(mulv(Rt, r2[i])))))); return min(a, .pi - a) }
-            angles.sort(); g.triAngle = angles[angles.count / 2]
+            let Rt = tr(R)
+            var angles = valid.map { i -> Double in
+                let a = acosClamped(dot(unit(r1[i]), unit(mulv(Rt, r2[i])))); return min(a, .pi - a)   // a and π - a count the same
+            }
+            angles.sort(); g.triAngle = angles[angles.count / 2]              // median
         case .planar, .panoramic, .planarOrPanoramic:
             let (R, t, pts) = poseFromH(g.H!, lens.Kmat, lens.Kinv, r1, r2)
             if g.config == .planarOrPanoramic { g.config = dot(t, t) < 1e-12 ? .panoramic : .planar }
@@ -432,9 +491,8 @@ enum Geom {
             g.R = R; g.t = t; g.triAngle = 0
             if g.config == .planar {
                 let c2 = mulv(tr(R), smul(t, -1))
-                var angles = pts.map { p -> Double in
-                    let a = acos(min(1, max(-1, dot(unit(p), unit(sub(p, c2)))))); return min(a, .pi - a) }
-                angles.sort(); g.triAngle = angles[angles.count / 2]
+                var angles = pts.map { p -> Double in let a = acosClamped(dot(unit(p), unit(sub(p, c2)))); return min(a, .pi - a) }
+                angles.sort(); g.triAngle = angles[angles.count / 2]          // median
             }
         default: return false
         }
@@ -446,11 +504,13 @@ enum Geom {
         var g = TVG()
         if matches.count < o.minNumInliers { g.config = .degenerate; return g }
         let (q1, q2) = extract(p1, p2, matches)
-        var ro = o.ransac; if o.minInlierRatio > 0 { ro.minInlierRatio = o.minInlierRatio }
+        let ro = ransacOpts(o)
         let Fr = ransacF(q1, q2, ro, seed: seed)
         let Hr = ransacH(q1, q2, hOpts(ro, o, Fr.numInliers, matches.count), seed: seed &+ 1)
         return uncalibratedFrom(p1, p2, q1, q2, matches: matches, lens: lens, o, Fr: Fr, Hr: Hr, seed: seed)
     }
+    /// RANSAC options of a pair: o.ransac, with o.minInlierRatio overriding the minimum inlier ratio when set.
+    static func ransacOpts(_ o: Opts) -> RansacOpts { var ro = o.ransac; if o.minInlierRatio > 0 { ro.minInlierRatio = o.minInlierRatio }; return ro }
     /// Homography RANSAC options: minimum inlier ratio from the planarity threshold and the inliers of F (or E).
     static func hOpts(_ ro: RansacOpts, _ o: Opts, _ nF: Int, _ n: Int) -> RansacOpts { var ho = ro; ho.minInlierRatio = max(ro.minInlierRatio, o.maxH * Double(nF) / Double(n)); return ho }
     static func uncalibratedFrom(_ p1: [P2], _ p2: [P2], _ q1: [P2], _ q2: [P2], matches: [(UInt32, UInt32)], lens: Lens, _ o: Opts, Fr: Report<M3>, Hr: Report<M3>, seed: UInt64) -> TVG {
@@ -461,8 +521,17 @@ enum Geom {
         if Fr.numInliers > 0 && Double(Hr.numInliers) / Double(Fr.numInliers) > o.maxH {
             g.config = .planarOrPanoramic
             if Hr.numInliers >= Fr.numInliers { n = Hr.numInliers; mask = Hr.mask }
-        } else if Fr.numInliers == 0 { g.config = .planarOrPanoramic; n = Hr.numInliers; mask = Hr.mask }
-        else { g.config = .uncalibrated }
+        } else if Fr.numInliers == 0 {
+            g.config = .planarOrPanoramic; n = Hr.numInliers; mask = Hr.mask
+        } else {
+            g.config = .uncalibrated
+        }
+        return finishPair(g, mask: mask, numInliers: n, p1, p2, q1, q2, matches: matches, lens: lens, o, seed: seed)
+    }
+    /// Common end of uncalibratedFrom / calibratedFrom: inlier matches, minimum inlier ratio, watermark check, optional relative pose.
+    @inline(__always) static func finishPair(_ g0: TVG, mask: [Bool], numInliers n: Int, _ p1: [P2], _ p2: [P2], _ q1: [P2], _ q2: [P2],
+                           matches: [(UInt32, UInt32)], lens: Lens, _ o: Opts, seed: UInt64) -> TVG {
+        var g = g0
         g.inliers = inlierMatches(matches, mask)
         if o.minInlierRatio > 0 && Double(n) / Double(matches.count) < o.minInlierRatio { g.config = .degenerate; return g }
         if o.detectWatermark && watermark(q1, q2, mask, lens: lens, o, seed: seed &+ 2) { g.config = .watermark }
@@ -476,7 +545,7 @@ enum Geom {
         if matches.count < o.minNumInliers { g.config = .degenerate; return g }
         let (q1, q2) = extract(p1, p2, matches)
         let r1 = q1.map { lens.ray($0) ?? (0, 0, 0) }, r2 = q2.map { lens.ray($0) ?? (0, 0, 0) }
-        var ro = o.ransac; if o.minInlierRatio > 0 { ro.minInlierRatio = o.minInlierRatio }
+        let ro = ransacOpts(o)
         let Er = ransacE(r1, r2, f: lens.f, ro, seed: seed)
         let Fr = ransacF(q1, q2, ro, seed: seed &+ 3)
         let Hr = ransacH(q1, q2, hOpts(ro, o, min(Er.numInliers, Fr.numInliers), matches.count), seed: seed &+ 1)
@@ -487,30 +556,38 @@ enum Geom {
         let okE = Er.success && Er.numInliers >= o.minNumInliers, okF = Fr.success && Fr.numInliers >= o.minNumInliers, okH = Hr.success && Hr.numInliers >= o.minNumInliers
         if !okE && !okF && !okH { g.config = .degenerate; return g }
         var mask: [Bool], n: Int
+        // in each case: when H explains most of the reference model's inliers (ratio > maxH), the pair is planar/panoramic
+        // and takes H's inliers if it has more
         if okE && Fr.numInliers > 0 && Double(Er.numInliers) / Double(Fr.numInliers) > o.minEF {
             if Er.numInliers >= Fr.numInliers { n = Er.numInliers; mask = Er.mask } else { n = Fr.numInliers; mask = Fr.mask }
             if Double(Hr.numInliers) / Double(Er.numInliers) > o.maxH {
-                g.config = .planarOrPanoramic; if Hr.numInliers > n { n = Hr.numInliers; mask = Hr.mask }
+                g.config = .planarOrPanoramic
+                if Hr.numInliers > n { n = Hr.numInliers; mask = Hr.mask }
             } else { g.config = .calibrated }
         } else if okE && Fr.numInliers == 0 {
             n = Er.numInliers; mask = Er.mask
-            if Double(Hr.numInliers) / Double(Er.numInliers) > o.maxH { g.config = .planarOrPanoramic; if Hr.numInliers > n { n = Hr.numInliers; mask = Hr.mask } } else { g.config = .calibrated }
+            if Double(Hr.numInliers) / Double(Er.numInliers) > o.maxH {
+                g.config = .planarOrPanoramic
+                if Hr.numInliers > n { n = Hr.numInliers; mask = Hr.mask }
+            } else { g.config = .calibrated }
         } else if okF {
             n = Fr.numInliers; mask = Fr.mask
-            if Double(Hr.numInliers) / Double(Fr.numInliers) > o.maxH { g.config = .planarOrPanoramic; if Hr.numInliers > n { n = Hr.numInliers; mask = Hr.mask } } else { g.config = .uncalibrated }
-        } else { n = Hr.numInliers; mask = Hr.mask; g.config = .planarOrPanoramic }
-        g.inliers = inlierMatches(matches, mask)
-        if o.minInlierRatio > 0 && Double(n) / Double(matches.count) < o.minInlierRatio { g.config = .degenerate; return g }
-        if o.detectWatermark && watermark(q1, q2, mask, lens: lens, o, seed: seed &+ 2) { g.config = .watermark }
-        if o.computePose { _ = relativePose(&g, lens: lens, p1, p2) }
-        return g
+            if Double(Hr.numInliers) / Double(Fr.numInliers) > o.maxH {
+                g.config = .planarOrPanoramic
+                if Hr.numInliers > n { n = Hr.numInliers; mask = Hr.mask }
+            } else { g.config = .uncalibrated }
+        } else {
+            n = Hr.numInliers; mask = Hr.mask; g.config = .planarOrPanoramic
+        }
+        return finishPair(g, mask: mask, numInliers: n, p1, p2, q1, q2, matches: matches, lens: lens, o, seed: seed)
     }
 
     /// Geometry of many pairs at once: RANSAC sampling on the GPU (Ransac.swift), the rest like uncalibrated / calibrated, in parallel.
     /// pairs[i] = (points of image a, of image b, matches); seeds[i] like the pair's seed.
     static func verifyBatch(_ pairs: [([P2], [P2], [(UInt32, UInt32)])], lens: Lens, calibrated: Bool, _ o: Opts, seeds: [UInt64]) -> [TVG] {
         let np = pairs.count
-        var ro = o.ransac; if o.minInlierRatio > 0 { ro.minInlierRatio = o.minInlierRatio }
+        let ro = ransacOpts(o)
+        // matched points of each pair (empty when there are too few matches)
         let q = pairs.map { $0.2.count < o.minNumInliers ? ([P2](), [P2]()) : extract($0.0, $0.1, $0.2) }
         let Fr = Ransac.F(q, opts: [RansacOpts](repeating: ro, count: np), seeds: calibrated ? seeds.map { $0 &+ 3 } : seeds)
         var Er = [Report<M3>](repeating: Report<M3>(), count: np), rays = [([V3], [V3])]()
@@ -518,15 +595,18 @@ enum Geom {
             rays = q.map { ($0.0.map { lens.ray($0) ?? (0, 0, 0) }, $0.1.map { lens.ray($0) ?? (0, 0, 0) }) }
             Er = Ransac.E(rays, f: lens.f, opts: [RansacOpts](repeating: ro, count: np), seeds: seeds)
         }
-        let ho = (0..<np).map { hOpts(ro, o, calibrated ? min(Er[$0].numInliers, Fr[$0].numInliers) : Fr[$0].numInliers, max(1, pairs[$0].2.count)) }
-        let Hr = Ransac.H(q, opts: ho, seeds: seeds.map { $0 &+ 1 })
+        let hOptsPerPair = (0..<np).map { i in
+            let refInliers = calibrated ? min(Er[i].numInliers, Fr[i].numInliers) : Fr[i].numInliers
+            return hOpts(ro, o, refInliers, max(1, pairs[i].2.count))
+        }
+        let Hr = Ransac.H(q, opts: hOptsPerPair, seeds: seeds.map { $0 &+ 1 })
         var out = [TVG](repeating: TVG(), count: np)
-        out.withUnsafeMutableBufferPointer { op in
+        out.withUnsafeMutableBufferPointer { outPtr in
             DispatchQueue.concurrentPerform(iterations: np) { i in
                 let (p1, p2, m) = pairs[i]
-                if m.count < o.minNumInliers { var g = TVG(); g.config = .degenerate; op[i] = g; return }
-                op[i] = calibrated ? calibratedFrom(p1, p2, q[i].0, q[i].1, matches: m, lens: lens, o, Er: Er[i], Fr: Fr[i], Hr: Hr[i], seed: seeds[i])
-                                   : uncalibratedFrom(p1, p2, q[i].0, q[i].1, matches: m, lens: lens, o, Fr: Fr[i], Hr: Hr[i], seed: seeds[i])
+                if m.count < o.minNumInliers { var g = TVG(); g.config = .degenerate; outPtr[i] = g; return }
+                outPtr[i] = calibrated ? calibratedFrom(p1, p2, q[i].0, q[i].1, matches: m, lens: lens, o, Er: Er[i], Fr: Fr[i], Hr: Hr[i], seed: seeds[i])
+                                       : uncalibratedFrom(p1, p2, q[i].0, q[i].1, matches: m, lens: lens, o, Fr: Fr[i], Hr: Hr[i], seed: seeds[i])
             }
         }
         return out

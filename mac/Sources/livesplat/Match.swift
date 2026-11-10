@@ -19,7 +19,7 @@ enum Match {
     struct Pair { uint a, na, b, nb, out, part; };
     // Best (index, product) and second product. Order as in COLMAP: indices ascending, replacement only on strict >,
     // a tie with the best pushes it to second place (the ratio test then rejects). Merging two results: tie -> smaller index.
-    struct T2 { float b, s; int i; };
+    struct T2 { float b, s; int i; };                                         // best product, second product, index of best
     inline void take(thread T2& t, float v, int i) { if (v > t.b) { t.s = t.b; t.b = v; t.i = i; } else if (v > t.s) t.s = v; }
     inline T2 merge(T2 x, T2 y) {
         if (y.i >= 0 && (y.b > x.b || (y.b == x.b && (x.i < 0 || y.i < x.i)))) return T2{y.b, max(x.b, y.s), y.i};
@@ -44,7 +44,9 @@ enum Match {
         simdgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_half8x8 a[16];
         for (uint k = 0; k < 16; k++) simdgroup_load(a[k], &S[sg][k * 8], 128);
-        T2 row = {0, 0, -1}; const uint rr = l / 4, cq = (l % 4) * 8, cc = t / 8, cs = t % 8;
+        // row direction: lane l scans row myRow (of this SIMD group's 8) over tile columns rowColBegin..+8 (4 lanes per row);
+        // column direction: thread t scans tile column myCol over the 8 rows of SIMD group colGroup (8 threads per column)
+        T2 row = {0, 0, -1}; const uint myRow = l / 4, rowColBegin = (l % 4) * 8, myCol = t / 8, colGroup = t % 8;
         for (uint c0 = 0; c0 < p.nb; c0 += 32) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint i = t; i < 32 * 32; i += 256) {
@@ -61,16 +63,16 @@ enum Match {
                 }
             for (uint j = 0; j < 4; j++) simdgroup_store(acc[j], C + j * 8, 32);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint c = cq; c < cq + 8; c++) take(row, C[rr * 32 + c], int(c0 + c));
-            // column cc: 8 threads, each 8 rows of SIMD group cs (ascending), merged via xor 1, 2, 4
-            threadgroup const float* Cs = (threadgroup const float*)&S[cs][0];
+            for (uint c = rowColBegin; c < rowColBegin + 8; c++) take(row, C[myRow * 32 + c], int(c0 + c));
+            // column myCol: 8 threads, each 8 rows of SIMD group colGroup (ascending), merged via xor 1, 2, 4
+            threadgroup const float* Cs = (threadgroup const float*)&S[colGroup][0];
             T2 col = {0, 0, -1};
-            for (uint r = 0; r < 8; r++) take(col, Cs[r * 32 + cc], int(r0 + cs * 8 + r));
+            for (uint r = 0; r < 8; r++) take(col, Cs[r * 32 + myCol], int(r0 + colGroup * 8 + r));
             for (ushort m = 1; m <= 4; m <<= 1) col = merge(col, shuf(col, m));
-            if (cs == 0 && c0 + cc < p.nb) { ulong o = p.part + (ulong)g.x * p.nb + c0 + cc; pi[o] = col.i; pd[o] = float2(col.b, col.s); }
+            if (colGroup == 0 && c0 + myCol < p.nb) { ulong o = p.part + (ulong)g.x * p.nb + c0 + myCol; pi[o] = col.i; pd[o] = float2(col.b, col.s); }
         }
         for (ushort m = 1; m <= 2; m <<= 1) row = merge(row, shuf(row, m));   // 4 threads of a row
-        const uint r = r0 + sg * 8 + rr;
+        const uint r = r0 + sg * 8 + myRow;
         if (l % 4 == 0 && r < p.na) { oi[p.out + r] = row.i; od[p.out + r] = float2(row.b, row.s); }
     }
 
@@ -94,13 +96,18 @@ enum Match {
         }
         deinit { sqlite3_close(db) }
 
+        /// Error with the database's last SQLite message.
+        func sqliteError() -> Fail { Fail("sqlite: \(String(cString: sqlite3_errmsg(db)))") }
+        /// SQLITE_TRANSIENT: SQLite copies bound blobs/text right away.
+        static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
         func exec(_ sql: String) throws {
-            guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(db)))") }
+            guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw sqliteError() }
         }
 
         func rows(_ sql: String, _ f: (OpaquePointer) -> Void) throws {
             var s: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &s, nil) == SQLITE_OK, let s else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(db)))") }
+            guard sqlite3_prepare_v2(db, sql, -1, &s, nil) == SQLITE_OK, let s else { throw sqliteError() }
             defer { sqlite3_finalize(s) }
             while sqlite3_step(s) == SQLITE_ROW { f(s) }
         }
@@ -143,30 +150,29 @@ enum Match {
         }
         func updateCamera(_ lens: Geom.Lens, prior: Bool = true) throws {
             var s: OpaquePointer?
-            guard sqlite3_prepare_v2(db, "UPDATE cameras SET params = ?, prior_focal_length = ?", -1, &s, nil) == SQLITE_OK else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(db)))") }
+            guard sqlite3_prepare_v2(db, "UPDATE cameras SET params = ?, prior_focal_length = ?", -1, &s, nil) == SQLITE_OK else { throw sqliteError() }
             defer { sqlite3_finalize(s) }
-            lens.K.withUnsafeBytes { _ = sqlite3_bind_blob(s, 1, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+            lens.K.withUnsafeBytes { _ = sqlite3_bind_blob(s, 1, $0.baseAddress, Int32($0.count), DB.transient) }
             sqlite3_bind_int64(s, 2, prior ? 1 : 0)
-            guard sqlite3_step(s) == SQLITE_DONE else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(db)))") }
+            guard sqlite3_step(s) == SQLITE_DONE else { throw sqliteError() }
         }
         /// Saves pair geometries (replaces the two_view_geometries table): inliers, configuration, F/E/H row-major, qvec (w, x, y, z), tvec.
         func writeGeometries(_ pairs: [Mapper.Pair]) throws {
             try exec("DELETE FROM two_view_geometries; BEGIN")
             var s: OpaquePointer?
             guard sqlite3_prepare_v2(db, "INSERT INTO two_view_geometries (pair_id, rows, cols, data, config, F, E, H, qvec, tvec) VALUES (?, ?, 2, ?, ?, ?, ?, ?, ?, ?)", -1, &s, nil) == SQLITE_OK else {
-                throw Fail("sqlite: \(String(cString: sqlite3_errmsg(db)))")
+                throw sqliteError()
             }
             defer { sqlite3_finalize(s) }
-            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-            func blob(_ i: Int32, _ v: [Double]?) { if let v { v.withUnsafeBytes { _ = sqlite3_bind_blob(s, i, $0.baseAddress, Int32($0.count), transient) } } else { sqlite3_bind_null(s, i) } }
+            func blob(_ i: Int32, _ v: [Double]?) { if let v { v.withUnsafeBytes { _ = sqlite3_bind_blob(s, i, $0.baseAddress, Int32($0.count), DB.transient) } } else { sqlite3_bind_null(s, i) } }
             for p in pairs {
                 var u = [UInt32](); u.reserveCapacity(2 * p.g.inliers.count); for (x, y) in p.g.inliers { u.append(x); u.append(y) }
                 sqlite3_bind_int64(s, 1, DB.pairId(p.a, p.b)); sqlite3_bind_int64(s, 2, Int64(p.g.inliers.count))
-                u.withUnsafeBytes { _ = sqlite3_bind_blob(s, 3, $0.baseAddress, Int32($0.count), transient) }
+                u.withUnsafeBytes { _ = sqlite3_bind_blob(s, 3, $0.baseAddress, Int32($0.count), DB.transient) }
                 sqlite3_bind_int64(s, 4, Int64(p.g.config.rawValue))
                 blob(5, p.g.F); blob(6, p.g.E); blob(7, p.g.H)
                 blob(8, p.g.R.map { BA.quat($0) }); blob(9, p.g.t.map { [$0.0, $0.1, $0.2] })
-                guard sqlite3_step(s) == SQLITE_DONE else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(db)))") }
+                guard sqlite3_step(s) == SQLITE_DONE else { throw sqliteError() }
                 sqlite3_reset(s)
             }
             try exec("COMMIT")
@@ -219,16 +225,15 @@ enum Match {
             BEGIN
             """)
             var s: OpaquePointer?
-            guard sqlite3_prepare_v2(d.db, "INSERT INTO cameras (camera_id, model, width, height, params, prior_focal_length) VALUES (1, 4, ?, ?, ?, ?)", -1, &s, nil) == SQLITE_OK else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(d.db)))") }
-            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            guard sqlite3_prepare_v2(d.db, "INSERT INTO cameras (camera_id, model, width, height, params, prior_focal_length) VALUES (1, 4, ?, ?, ?, ?)", -1, &s, nil) == SQLITE_OK else { throw d.sqliteError() }
             sqlite3_bind_int64(s, 1, Int64(w)); sqlite3_bind_int64(s, 2, Int64(h))
-            params.withUnsafeBytes { _ = sqlite3_bind_blob(s, 3, $0.baseAddress, Int32($0.count), transient) }; sqlite3_bind_int64(s, 4, prior ? 1 : 0)
-            guard sqlite3_step(s) == SQLITE_DONE else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(d.db)))") }; sqlite3_finalize(s)
+            params.withUnsafeBytes { _ = sqlite3_bind_blob(s, 3, $0.baseAddress, Int32($0.count), DB.transient) }; sqlite3_bind_int64(s, 4, prior ? 1 : 0)
+            guard sqlite3_step(s) == SQLITE_DONE else { throw d.sqliteError() }; sqlite3_finalize(s)
             try d.exec("INSERT INTO rigs (rig_id, ref_sensor_id, ref_sensor_type) VALUES (1, 1, 0)")
-            guard sqlite3_prepare_v2(d.db, "INSERT INTO images (image_id, name, camera_id) VALUES (?, ?, 1)", -1, &s, nil) == SQLITE_OK else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(d.db)))") }
+            guard sqlite3_prepare_v2(d.db, "INSERT INTO images (image_id, name, camera_id) VALUES (?, ?, 1)", -1, &s, nil) == SQLITE_OK else { throw d.sqliteError() }
             for (i, n) in names.enumerated() {
-                sqlite3_bind_int64(s, 1, Int64(i + 1)); sqlite3_bind_text(s, 2, n, -1, transient)
-                guard sqlite3_step(s) == SQLITE_DONE else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(d.db)))") }; sqlite3_reset(s)
+                sqlite3_bind_int64(s, 1, Int64(i + 1)); sqlite3_bind_text(s, 2, n, -1, DB.transient)
+                guard sqlite3_step(s) == SQLITE_DONE else { throw d.sqliteError() }; sqlite3_reset(s)
                 try d.exec("INSERT INTO frames (frame_id, rig_id) VALUES (\(i + 1), 1); INSERT INTO frame_data (frame_id, data_id, sensor_id, sensor_type) VALUES (\(i + 1), \(i + 1), 1, 0)")
             }
             sqlite3_finalize(s)
@@ -257,15 +262,15 @@ enum Match {
             try exec("BEGIN")
             var s: OpaquePointer?
             guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO matches (pair_id, rows, cols, data) VALUES (?, ?, 2, ?)", -1, &s, nil) == SQLITE_OK else {
-                throw Fail("sqlite: \(String(cString: sqlite3_errmsg(db)))")
+                throw sqliteError()
             }
             defer { sqlite3_finalize(s) }
             for (a, b, m) in ms {
                 precondition(a < b)
                 var u = [UInt32](); u.reserveCapacity(2 * m.count); for (x, y) in m { u.append(x); u.append(y) }
                 sqlite3_bind_int64(s, 1, DB.pairId(a, b)); sqlite3_bind_int64(s, 2, Int64(m.count))
-                u.withUnsafeBytes { _ = sqlite3_bind_blob(s, 3, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
-                guard sqlite3_step(s) == SQLITE_DONE else { throw Fail("sqlite: \(String(cString: sqlite3_errmsg(db)))") }
+                u.withUnsafeBytes { _ = sqlite3_bind_blob(s, 3, $0.baseAddress, Int32($0.count), DB.transient) }
+                guard sqlite3_step(s) == SQLITE_DONE else { throw sqliteError() }
                 sqlite3_reset(s)
             }
             try exec("COMMIT")
@@ -276,19 +281,25 @@ enum Match {
     /// every loop-th image. Pairs (smaller id, larger).
     static func pairs(db path: String, seq: Int, loop: Int) throws -> [(UInt32, UInt32)] {
         let d = try DB("file:\(path)?immutable=1")
-        var im = [(UInt32, String)]()
-        try d.rows("SELECT image_id, name FROM images") { s in im.append((UInt32(sqlite3_column_int64(s, 0)), String(cString: sqlite3_column_text(s, 1)))) }
-        im.sort { $0.1 < $1.1 }
-        var set = Set<UInt64>(), out = [(UInt32, UInt32)]()
+        var images = [(id: UInt32, name: String)]()
+        try d.rows("SELECT image_id, name FROM images") { s in images.append((UInt32(sqlite3_column_int64(s, 0)), String(cString: sqlite3_column_text(s, 1)))) }
+        images.sort { $0.name < $1.name }
+        var seen = Set<UInt64>(), out = [(UInt32, UInt32)]()
         func add(_ a: UInt32, _ b: UInt32) {
             if a == b { return }
             let (x, y) = a < b ? (a, b) : (b, a)
-            if set.insert(UInt64(x) << 32 | UInt64(y)).inserted { out.append((x, y)) }
+            if seen.insert(UInt64(x) << 32 | UInt64(y)).inserted { out.append((x, y)) }
         }
-        for i in im.indices { for k in 0..<seq { let j = i + (1 << k); if j >= im.count { break }; add(im[i].0, im[j].0) } }
-        let nseq = out.count
-        if loop > 0 { for (a, b) in try loopsGPU(d, im.map { $0.0 }, period: loop) { add(a, b) } }
-        print("pairs: \(nseq) sequential + \(out.count - nseq) from loops = \(out.count)")
+        for i in images.indices {
+            for k in 0..<seq {
+                let j = i + (1 << k)                                          // neighbor at distance 2^k
+                if j >= images.count { break }
+                add(images[i].id, images[j].id)
+            }
+        }
+        let numSequential = out.count
+        if loop > 0 { for (a, b) in try loopsGPU(d, images.map { $0.id }, period: loop) { add(a, b) } }
+        print("pairs: \(numSequential) sequential + \(out.count - numSequential) from loops = \(out.count)")
         return out
     }
 
@@ -297,35 +308,42 @@ enum Match {
     /// GPU loops (instead of a vocabulary tree): every period-th image (in name order) matched against all others on the LOOP_FEAT
     /// largest-scale features (like ExtractTopScaleFeatures); the LOOP_N images with the most matches -> pairs.
     static func loopsGPU(_ d: DB, _ order: [UInt32], period: Int) throws -> [(UInt32, UInt32)] {
+        // feature scale = mean column norm of the affine shape (a11 a12; a21 a22) stored in keypoint columns 2..5
         var scale = [UInt32: [Float]]()
         try d.rows("SELECT image_id, rows, cols, data FROM keypoints") { s in
             let id = UInt32(sqlite3_column_int64(s, 0)), n = Int(sqlite3_column_int64(s, 1)), c = Int(sqlite3_column_int64(s, 2))
             var v = [Float](repeating: 0, count: n)
             if n > 0, c == 6, let b = sqlite3_column_blob(s, 3) {
                 let f = b.assumingMemoryBound(to: Float.self)
-                for i in 0..<n { let a11 = f[6 * i + 2], a12 = f[6 * i + 3], a21 = f[6 * i + 4], a22 = f[6 * i + 5]
-                    v[i] = ((a11 * a11 + a21 * a21).squareRoot() + (a12 * a12 + a22 * a22).squareRoot()) / 2 }
+                for i in 0..<n {
+                    let a11 = f[6 * i + 2], a12 = f[6 * i + 3], a21 = f[6 * i + 4], a22 = f[6 * i + 5]
+                    v[i] = ((a11 * a11 + a21 * a21).squareRoot() + (a12 * a12 + a22 * a22).squareRoot()) / 2
+                }
             }
             scale[id] = v
         }
+        // descriptors of the LOOP_FEAT largest-scale features of each image (ties: lower index first)
         let (full, at) = try d.descriptors()
-        var sub = [UInt8](), sat = [UInt32: (Int, Int)]()
+        var subData = [UInt8](), subAt = [UInt32: (Int, Int)]()
         for id in order {
-            let (o, n) = at[id]!, sc = scale[id] ?? []
-            let pick = n <= LOOP_FEAT ? Array(0..<n) : Array((0..<n).sorted { sc[$0] > sc[$1] || (sc[$0] == sc[$1] && $0 < $1) }.prefix(LOOP_FEAT))
-            sat[id] = (sub.count / 128, pick.count)
-            for i in pick { sub.append(contentsOf: full[((o + i) * 128)..<((o + i + 1) * 128)]) }
+            let (start, n) = at[id]!, sc = scale[id] ?? []
+            let largestFirst = { (i: Int, j: Int) in sc[i] > sc[j] || (sc[i] == sc[j] && i < j) }
+            let chosen = n <= LOOP_FEAT ? Array(0..<n) : Array((0..<n).sorted(by: largestFirst).prefix(LOOP_FEAT))
+            subAt[id] = (subData.count / 128, chosen.count)
+            for i in chosen { subData.append(contentsOf: full[((start + i) * 128)..<((start + i + 1) * 128)]) }
         }
         let queries = stride(from: 0, to: order.count, by: period).map { order[$0] }
-        var qp = [(UInt32, UInt32)](); qp.reserveCapacity(queries.count * order.count)
-        for q in queries { for j in order where j != q { qp.append((q, j)) } }
+        var queryPairs = [(UInt32, UInt32)](); queryPairs.reserveCapacity(queries.count * order.count)
+        for q in queries { for j in order where j != q { queryPairs.append((q, j)) } }
         let t = Date()
-        let m = try run(sub, sat, qp)
+        let matches = try run(subData, subAt, queryPairs)
         var out = [(UInt32, UInt32)]()
+        let perQuery = order.count - 1                                        // each query is paired with every other image
         for (k, q) in queries.enumerated() {
-            let base = k * (order.count - 1)
-            let best = (0..<(order.count - 1)).sorted { m[base + $0].count > m[base + $1].count || (m[base + $0].count == m[base + $1].count && $0 < $1) }.prefix(LOOP_N)
-            for j in best where m[base + j].count > 0 { out.append((q, qp[base + j].1)) }
+            let base = k * perQuery
+            @inline(__always) func count(_ j: Int) -> Int { matches[base + j].count }
+            let best = (0..<perQuery).sorted { count($0) > count($1) || (count($0) == count($1) && $0 < $1) }.prefix(LOOP_N)
+            for j in best where count(j) > 0 { out.append((q, queryPairs[base + j].1)) }
         }
         print(String(format: "GPU loops: %d queries × %d images of %d features, %.1f s -> %d pairs", queries.count, order.count - 1, LOOP_FEAT, Date().timeIntervalSince(t), out.count))
         return out
@@ -335,17 +353,18 @@ enum Match {
     typealias Top2 = (i: Int32, b: Float, s: Float)
 
     /// Picks the best match like FindBestMatchesOneWayBruteForce: distance acos(product / 512²) ≤ MAXD, ratio test (>= rejects).
-    @inline(__always) static func pass(_ t: Top2, _ ratio: Float) -> Bool {
+    @inline(__always) static func isGoodMatch(_ t: Top2, _ ratio: Float) -> Bool {
         if t.i < 0 { return false }
-        let d1 = acosf(min(t.b / NORM2, 1)); if d1 > MAXD { return false }
-        return d1 < ratio * acosf(min(t.s / NORM2, 1))
+        let bestDist = acosf(min(t.b / NORM2, 1)); if bestDist > MAXD { return false }
+        return bestDist < ratio * acosf(min(t.s / NORM2, 1))
     }
 
     /// Matches from both directions with cross-check (check = false: only a -> b, like cross_check 0 in COLMAP).
     static func cross(_ ab: ArraySlice<Top2>, _ ba: ArraySlice<Top2>, ratio: Float = RATIO, check: Bool = true) -> [(UInt32, UInt32)] {
         var m = [(UInt32, UInt32)](); let b0 = ba.startIndex
-        for (k, t) in ab.enumerated() where pass(t, ratio) {
-            let u = ba[b0 + Int(t.i)]; if !check || (pass(u, ratio) && Int(u.i) == k) { m.append((UInt32(k), UInt32(t.i))) }
+        for (k, t) in ab.enumerated() where isGoodMatch(t, ratio) {
+            let back = ba[b0 + Int(t.i)]                                      // best match of b's feature, back in a
+            if !check || (isGoodMatch(back, ratio) && Int(back.i) == k) { m.append((UInt32(k), UInt32(t.i))) }
         }
         return m
     }
@@ -357,38 +376,42 @@ enum Match {
         let D = gpu.buf(data), pipe = gpu.pipeline("top2"), pipeC = gpu.pipeline("top2c")
         let MAXPART = 96 << 20                                                // partial column results per batch (×12 B)
         var out = [[(UInt32, UInt32)]](repeating: [], count: pairs.count)
-        var s = 0
-        while s < pairs.count { try autoreleasepool {                       // batch buffers released right away (otherwise GBs per batch)
-            var P = [UInt32](), n = 0, part = 0, maxA = 0, maxB = 0, off = [(Int, Int)](), e0 = s   // results: A rows, then B columns
-            while e0 < pairs.count {
-                let (oa, na) = at[pairs[e0].0]!, (ob, nb) = at[pairs[e0].1]!, np = (na + TILE - 1) / TILE * nb
-                if e0 > s && part + np > MAXPART { break }
-                off.append((n, n + na))
-                P += [UInt32(oa), UInt32(na), UInt32(ob), UInt32(nb), UInt32(n), UInt32(part)]; n += na + nb; part += np
-                maxA = max(maxA, na); maxB = max(maxB, nb); e0 += 1
+        var batchStart = 0
+        while batchStart < pairs.count { try autoreleasepool {              // batch buffers released right away (otherwise GBs per batch)
+            // per pair: Pair struct for the kernel, results (A rows, then B columns) and partial column results (one row per A tile)
+            var pairParams = [UInt32](), numResults = 0, numPartials = 0, maxA = 0, maxB = 0
+            var rowResults = [(Int, Int)](), batchEnd = batchStart                // rowResults[j]: range of pair j's A-row results
+            while batchEnd < pairs.count {
+                let (offA, na) = at[pairs[batchEnd].0]!, (offB, nb) = at[pairs[batchEnd].1]!, pairPartials = (na + TILE - 1) / TILE * nb
+                if batchEnd > batchStart && numPartials + pairPartials > MAXPART { break }
+                rowResults.append((numResults, numResults + na))
+                pairParams += [UInt32(offA), UInt32(na), UInt32(offB), UInt32(nb), UInt32(numResults), UInt32(numPartials)]
+                numResults += na + nb; numPartials += pairPartials
+                maxA = max(maxA, na); maxB = max(maxB, nb); batchEnd += 1
             }
-            let ps = pairs[s..<e0]
-            if maxA == 0 || maxB == 0 { s = e0; progress?(s); return }          // empty images: no matches
-            let PB = gpu.buf(P), OI = gpu.zeros(4 * n), OD = gpu.zeros(8 * n), PI = gpu.zeros(4 * part), PD = gpu.zeros(8 * part)
-            let c = gpu.q.makeCommandBuffer()!, e = c.makeComputeCommandEncoder()!
-            e.setComputePipelineState(pipe)
-            for (i, b) in [D, PB, OI, OD, PI, PD].enumerated() { e.setBuffer(b, offset: 0, index: i) }
-            e.dispatchThreadgroups(MTLSize(width: (maxA + TILE - 1) / TILE, height: ps.count, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            e.setComputePipelineState(pipeC)
-            for (i, b) in [PB, OI, OD, PI, PD].enumerated() { e.setBuffer(b, offset: 0, index: i) }
-            e.dispatchThreads(MTLSize(width: maxB, height: ps.count, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            e.endEncoding(); c.commit(); c.waitUntilCompleted()
-            if let err = c.error { throw Fail("GPU: \(err)") }
-            gpu.kernelTime["top2", default: 0] += c.gpuEndTime - c.gpuStartTime
+            let batch = pairs[batchStart..<batchEnd]
+            if maxA == 0 || maxB == 0 { batchStart = batchEnd; progress?(batchStart); return }   // empty images: no matches
+            let PB = gpu.buf(pairParams), OI = gpu.zeros(4 * numResults), OD = gpu.zeros(8 * numResults)
+            let PI = gpu.zeros(4 * numPartials), PD = gpu.zeros(8 * numPartials)
+            let cmd = gpu.q.makeCommandBuffer()!, enc = cmd.makeComputeCommandEncoder()!
+            enc.setComputePipelineState(pipe)
+            for (i, b) in [D, PB, OI, OD, PI, PD].enumerated() { enc.setBuffer(b, offset: 0, index: i) }
+            enc.dispatchThreadgroups(MTLSize(width: (maxA + TILE - 1) / TILE, height: batch.count, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.setComputePipelineState(pipeC)
+            for (i, b) in [PB, OI, OD, PI, PD].enumerated() { enc.setBuffer(b, offset: 0, index: i) }
+            enc.dispatchThreads(MTLSize(width: maxB, height: batch.count, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.endEncoding(); cmd.commit(); cmd.waitUntilCompleted()
+            if let err = cmd.error { throw Fail("GPU: \(err)") }
+            gpu.kernelTime["top2", default: 0] += cmd.gpuEndTime - cmd.gpuStartTime
             let oi = OI.contents().assumingMemoryBound(to: Int32.self), od = OD.contents().assumingMemoryBound(to: Float.self)
-            let T = (0..<n).map { Top2(oi[$0], od[2 * $0], od[2 * $0 + 1]) }
-            DispatchQueue.concurrentPerform(iterations: ps.count) { j in
-                let (x, y) = off[j], (_, na) = at[ps[ps.startIndex + j].0]!, (_, nb) = at[ps[ps.startIndex + j].1]!
-                precondition(y - x == na)
-                let m = cross(T[x..<y], T[y..<(y + nb)], ratio: ratio, check: check)
-                out[s + j] = m
+            let results = (0..<numResults).map { Top2(oi[$0], od[2 * $0], od[2 * $0 + 1]) }
+            DispatchQueue.concurrentPerform(iterations: batch.count) { j in
+                let (rowsBegin, rowsEnd) = rowResults[j], (_, na) = at[batch[batch.startIndex + j].0]!, (_, nb) = at[batch[batch.startIndex + j].1]!
+                precondition(rowsEnd - rowsBegin == na)
+                let m = cross(results[rowsBegin..<rowsEnd], results[rowsEnd..<(rowsEnd + nb)], ratio: ratio, check: check)
+                out[batchStart + j] = m
             }
-            s = e0; progress?(s)
+            batchStart = batchEnd; progress?(batchStart)
         } }
         return out
     }
@@ -399,14 +422,18 @@ enum Match {
         let fa = data[(a.0 * 128)..<((a.0 + a.1) * 128)].map(Float.init), fb = data[(b.0 * 128)..<((b.0 + b.1) * 128)].map(Float.init)
         var dots = [Float](repeating: 0, count: a.1 * b.1)
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, Int32(a.1), Int32(b.1), 128, 1, fa, 128, fb, 128, 0, &dots, Int32(b.1))
-        func one(_ n: Int, _ m: Int, _ v: (Int, Int) -> Float) -> [Top2] {
+        /// Best and second-best product of each of the n features over m candidates (same tie rules as the kernel's take).
+        func top2(_ n: Int, _ m: Int, _ product: (Int, Int) -> Float) -> [Top2] {
             (0..<n).map { i in
-                var b1: Float = 0, s1: Float = 0, i1: Int32 = -1
-                for j in 0..<m { let x = v(i, j); if x > b1 { s1 = b1; b1 = x; i1 = Int32(j) } else if x > s1 { s1 = x } }
-                return (i1, b1, s1)
+                var best: Float = 0, second: Float = 0, bestIdx: Int32 = -1
+                for j in 0..<m {
+                    let x = product(i, j)
+                    if x > best { second = best; best = x; bestIdx = Int32(j) } else if x > second { second = x }
+                }
+                return (bestIdx, best, second)
             }
         }
-        let ab = one(a.1, b.1) { dots[$0 * b.1 + $1] }, ba = one(b.1, a.1) { dots[$1 * b.1 + $0] }
+        let ab = top2(a.1, b.1) { dots[$0 * b.1 + $1] }, ba = top2(b.1, a.1) { dots[$1 * b.1 + $0] }
         return cross(ab[...], ba[...], ratio: ratio, check: check)
     }
 
@@ -446,8 +473,8 @@ enum Match {
     /// Random descriptors like CreateRandomFeatureDescriptors: 10 random dimensions = 1, normalization, uint8 like FeatureDescriptorsToUnsignedByte.
     static func randomDesc(_ n: Int, _ g: inout SplitMix) -> [[UInt8]] {
         (0..<n).map { _ in
-            var v = [Float](repeating: 0, count: 128), d = Array(0..<128)
-            for j in 0..<10 { let k = j + Int(g.next() % UInt64(128 - j)); d.swapAt(j, k); v[d[j]] = 1 }
+            var v = [Float](repeating: 0, count: 128), dims = Array(0..<128)
+            for j in 0..<10 { let k = j + Int(g.next() % UInt64(128 - j)); dims.swapAt(j, k); v[dims[j]] = 1 }   // partial Fisher-Yates shuffle
             return u8(v)
         }
     }

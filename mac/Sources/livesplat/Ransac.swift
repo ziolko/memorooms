@@ -11,7 +11,13 @@ enum Ransac {
     typealias P2 = Geom.P2
     typealias V3 = Geom.V3
     typealias M3 = Geom.M3
-    enum Kind { case f, h, e }
+    enum Kind {
+        case f, h, e
+        var minSamples: Int { switch self { case .f: return 7; case .h: return 4; case .e: return 8 } }
+        var kernel: String { switch self { case .f: return "ransac_f"; case .h: return "ransac_h"; case .e: return "ransac_e" } }
+        /// float4 entries per point pair in the data (E: two rays)
+        var stride: Int { self == .e ? 2 : 1 }
+    }
 
     struct PInfo { var off: UInt32, n: UInt32, seed: UInt32, pad: UInt32; var T1: SIMD4<Float>; var T2: SIMD4<Float> }   // 48 B as in the kernel
     static let BEST = 16                                                         // floats per pair result: score, nin, 2 unused, 9 model, 3 unused
@@ -23,11 +29,11 @@ enum Ransac {
     struct PInfo { uint off, n, seed, pad; float4 T1; float4 T2; };
     struct Best { float score; uint nin; uint pad0, pad1; float m[9]; float pad2[3]; };
     inline float cbrt(float x) { return x < 0 ? -pow(-x, 1.0f / 3) : pow(x, 1.0f / 3); }
-    inline uint hsh(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+    inline uint hash32(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
 
     // null space of r×9 (Gaussian elimination with pivoting): k vectors from free columns; 0 when rank != 9 - k
     inline int nullspace(thread float* A, int r, thread float* N, int k) {
-        int pivcol[8]; int rank = 0;
+        int pivotCol[8]; int rank = 0;
         for (int c = 0; c < 9 && rank < r; c++) {
             int p = -1; float best = 0;
             for (int i = rank; i < r; i++) { float v = fabs(A[i * 9 + c]); if (v > best) { best = v; p = i; } }
@@ -35,16 +41,16 @@ enum Ransac {
             if (p != rank) for (int j = 0; j < 9; j++) { float t = A[p * 9 + j]; A[p * 9 + j] = A[rank * 9 + j]; A[rank * 9 + j] = t; }
             float inv = 1.0f / A[rank * 9 + c]; for (int j = 0; j < 9; j++) A[rank * 9 + j] *= inv;
             for (int i = 0; i < r; i++) if (i != rank) { float f = A[i * 9 + c]; if (f != 0) for (int j = 0; j < 9; j++) A[i * 9 + j] -= f * A[rank * 9 + j]; }
-            pivcol[rank++] = c;
+            pivotCol[rank++] = c;
         }
         if (rank != 9 - k) return 0;
         int kk = 0;
         for (int c = 0; c < 9; c++) {
-            bool piv = false; for (int i = 0; i < rank; i++) if (pivcol[i] == c) piv = true;
+            bool piv = false; for (int i = 0; i < rank; i++) if (pivotCol[i] == c) piv = true;
             if (piv) continue;
             for (int j = 0; j < 9; j++) N[kk * 9 + j] = 0;
             N[kk * 9 + c] = 1;
-            for (int i = 0; i < rank; i++) N[kk * 9 + pivcol[i]] = -A[i * 9 + c];
+            for (int i = 0; i < rank; i++) N[kk * 9 + pivotCol[i]] = -A[i * 9 + c];
             kk++;
         }
         return kk;
@@ -157,34 +163,42 @@ enum Ransac {
     }
     inline bool collinear(thread const float2* p) {
         for (int a = 0; a < 4; a++) for (int b = a + 1; b < 4; b++) for (int c = b + 1; c < 4; c++) {
-            float2 d1 = p[b] - p[a], d2 = p[c] - p[a]; float s2 = dot(d1, d1) * dot(d2, d2), ar = d1.x * d2.y - d1.y * d2.x;
-            if (s2 == 0 || ar * ar <= 1e-24f * s2) return true;
+            float2 d1 = p[b] - p[a], d2 = p[c] - p[a]; float len2 = dot(d1, d1) * dot(d2, d2), crossZ = d1.x * d2.y - d1.y * d2.x;
+            if (len2 == 0 || crossZ * crossZ <= 1e-24f * len2) return true;
         }
         return false;
     }
-    inline void sample(thread uint& rs, uint n, int k, thread int* idx) {
-        for (int i = 0; i < k; i++) { bool ok; do { rs = hsh(rs); idx[i] = rs % n; ok = true; for (int j = 0; j < i; j++) if (idx[j] == idx[i]) ok = false; } while (!ok); }
+    // k distinct random indices < n (redraw on a repeat)
+    inline void sample(thread uint& rngState, uint n, int k, thread int* idx) {
+        for (int i = 0; i < k; i++) {
+            bool distinct;
+            do {
+                rngState = hash32(rngState); idx[i] = rngState % n;
+                distinct = true; for (int j = 0; j < i; j++) if (idx[j] == idx[i]) distinct = false;
+            } while (!distinct);
+        }
     }
+    // the thread with the lowest score in the group (first on ties) writes its model as the pair result
     #define REDUCE \\
-        threadgroup float ss[256]; threadgroup uint si; \\
-        ss[tid] = bestScore; threadgroup_barrier(mem_flags::mem_threadgroup); \\
-        if (tid == 0) { float b = INFINITY; uint bi = 0; for (uint i = 0; i < tgs; i++) if (ss[i] < b) { b = ss[i]; bi = i; } si = bi; } \\
+        threadgroup float groupScores[256]; threadgroup uint bestThread; \\
+        groupScores[tid] = bestScore; threadgroup_barrier(mem_flags::mem_threadgroup); \\
+        if (tid == 0) { float b = INFINITY; uint bestIdx = 0; for (uint i = 0; i < tgs; i++) if (groupScores[i] < b) { b = groupScores[i]; bestIdx = i; } bestThread = bestIdx; } \\
         threadgroup_barrier(mem_flags::mem_threadgroup); \\
-        if (tid == si) { out[gid].score = bestScore; out[gid].nin = bestN; for (int k = 0; k < 9; k++) out[gid].m[k] = bestM[k]; }
+        if (tid == bestThread) { out[gid].score = bestScore; out[gid].nin = bestN; for (int k = 0; k < 9; k++) out[gid].m[k] = bestM[k]; }
 
     kernel void ransac_f(device const float4* pts [[buffer(0)]], device const PInfo* info [[buffer(1)]], device const uint* active [[buffer(2)]],
                          constant uint& round [[buffer(3)]], constant float& maxRes [[buffer(4)]], constant uint& hpt [[buffer(5)]],
                          device Best* out [[buffer(6)]], uint gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint tgs [[threads_per_threadgroup]]) {
-        PInfo pi = info[active[gid]];
+        PInfo pair = info[active[gid]];
         float bestScore = INFINITY; uint bestN = 0; float bestM[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-        if (pi.n >= 7) {
-            uint rs = hsh(pi.seed ^ hsh(round * 7919u + tid * 104729u + 17u));
+        if (pair.n >= 7) {
+            uint rngState = hash32(pair.seed ^ hash32(round * 7919u + tid * 104729u + 17u));
             for (uint h = 0; h < hpt; h++) {
-                int idx[7]; sample(rs, pi.n, 7, idx);
+                int idx[7]; sample(rngState, pair.n, 7, idx);
                 float2 a[7], b[7];
-                for (int k = 0; k < 7; k++) { float4 q = pts[pi.off + idx[k]]; a[k] = pi.T1.x * (q.xy - pi.T1.yz); b[k] = pi.T2.x * (q.zw - pi.T2.yz); }
+                for (int k = 0; k < 7; k++) { float4 q = pts[pair.off + idx[k]]; a[k] = pair.T1.x * (q.xy - pair.T1.yz); b[k] = pair.T2.x * (q.zw - pair.T2.yz); }
                 float M[27]; int nm = f7(a, b, M);
-                for (int m = 0; m < nm; m++) { float F[9]; denormF(M + 9 * m, pi.T1, pi.T2, F); float sc; uint nin; scoreF(pts + pi.off, pi.n, F, maxRes, sc, nin);
+                for (int m = 0; m < nm; m++) { float F[9]; denormF(M + 9 * m, pair.T1, pair.T2, F); float sc; uint nin; scoreF(pts + pair.off, pair.n, F, maxRes, sc, nin);
                     if (sc < bestScore) { bestScore = sc; bestN = nin; for (int k = 0; k < 9; k++) bestM[k] = F[k]; } }
             }
         }
@@ -193,24 +207,24 @@ enum Ransac {
     kernel void ransac_h(device const float4* pts [[buffer(0)]], device const PInfo* info [[buffer(1)]], device const uint* active [[buffer(2)]],
                          constant uint& round [[buffer(3)]], constant float& maxRes [[buffer(4)]], constant uint& hpt [[buffer(5)]],
                          device Best* out [[buffer(6)]], uint gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint tgs [[threads_per_threadgroup]]) {
-        PInfo pi = info[active[gid]];
+        PInfo pair = info[active[gid]];
         float bestScore = INFINITY; uint bestN = 0; float bestM[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-        if (pi.n >= 4) {
-            uint rs = hsh(pi.seed ^ hsh(round * 7919u + tid * 104729u + 29u));
+        if (pair.n >= 4) {
+            uint rngState = hash32(pair.seed ^ hash32(round * 7919u + tid * 104729u + 29u));
             for (uint h = 0; h < hpt; h++) {
-                int idx[4]; sample(rs, pi.n, 4, idx);
+                int idx[4]; sample(rngState, pair.n, 4, idx);
                 float2 a[4], b[4];
-                for (int k = 0; k < 4; k++) { float4 q = pts[pi.off + idx[k]]; a[k] = pi.T1.x * (q.xy - pi.T1.yz); b[k] = pi.T2.x * (q.zw - pi.T2.yz); }
+                for (int k = 0; k < 4; k++) { float4 q = pts[pair.off + idx[k]]; a[k] = pair.T1.x * (q.xy - pair.T1.yz); b[k] = pair.T2.x * (q.zw - pair.T2.yz); }
                 if (collinear(a) || collinear(b)) continue;
                 float A[72];
                 for (int i = 0; i < 4; i++) { float x1 = a[i].x, y1 = a[i].y, x2 = b[i].x, y2 = b[i].y;
                     float r0[9] = {x1, y1, 1, 0, 0, 0, -x2 * x1, -x2 * y1, -x2}, r1[9] = {0, 0, 0, x1, y1, 1, -y2 * x1, -y2 * y1, -y2};
                     for (int j = 0; j < 9; j++) { A[(2 * i) * 9 + j] = r0[j]; A[(2 * i + 1) * 9 + j] = r1[j]; } }
                 float Hn[9]; if (nullspace(A, 8, Hn, 1) != 1) continue;
-                float dt = Hn[0] * (Hn[4] * Hn[8] - Hn[5] * Hn[7]) - Hn[1] * (Hn[3] * Hn[8] - Hn[5] * Hn[6]) + Hn[2] * (Hn[3] * Hn[7] - Hn[4] * Hn[6]);
-                float nn = 0; for (int k = 0; k < 9; k++) nn += Hn[k] * Hn[k];
-                if (fabs(dt) < 1e-8f * nn * sqrt(nn)) continue;
-                float H[9]; denormH(Hn, pi.T1, pi.T2, H); float sc; uint nin; scoreH(pts + pi.off, pi.n, H, maxRes, sc, nin);
+                float det = Hn[0] * (Hn[4] * Hn[8] - Hn[5] * Hn[7]) - Hn[1] * (Hn[3] * Hn[8] - Hn[5] * Hn[6]) + Hn[2] * (Hn[3] * Hn[7] - Hn[4] * Hn[6]);
+                float norm2 = 0; for (int k = 0; k < 9; k++) norm2 += Hn[k] * Hn[k];
+                if (fabs(det) < 1e-8f * norm2 * sqrt(norm2)) continue;          // (nearly) singular H
+                float H[9]; denormH(Hn, pair.T1, pair.T2, H); float sc; uint nin; scoreH(pts + pair.off, pair.n, H, maxRes, sc, nin);
                 if (sc < bestScore) { bestScore = sc; bestN = nin; for (int k = 0; k < 9; k++) bestM[k] = H[k]; }
             }
         }
@@ -219,19 +233,19 @@ enum Ransac {
     kernel void ransac_e(device const float4* rays [[buffer(0)]], device const PInfo* info [[buffer(1)]], device const uint* active [[buffer(2)]],
                          constant uint& round [[buffer(3)]], constant float& maxRes [[buffer(4)]], constant uint& hpt [[buffer(5)]],
                          device Best* out [[buffer(6)]], uint gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint tgs [[threads_per_threadgroup]]) {
-        PInfo pi = info[active[gid]];
+        PInfo pair = info[active[gid]];
         float bestScore = INFINITY; uint bestN = 0; float bestM[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-        if (pi.n >= 8) {
-            uint rs = hsh(pi.seed ^ hsh(round * 7919u + tid * 104729u + 41u));
+        if (pair.n >= 8) {
+            uint rngState = hash32(pair.seed ^ hash32(round * 7919u + tid * 104729u + 41u));
             for (uint h = 0; h < hpt; h++) {
-                int idx[8]; sample(rs, pi.n, 8, idx);
+                int idx[8]; sample(rngState, pair.n, 8, idx);
                 float A[72];
-                for (int i = 0; i < 8; i++) { float3 a = rays[2 * (pi.off + idx[i])].xyz, b = rays[2 * (pi.off + idx[i]) + 1].xyz;
+                for (int i = 0; i < 8; i++) { float3 a = rays[2 * (pair.off + idx[i])].xyz, b = rays[2 * (pair.off + idx[i]) + 1].xyz;
                     float r[9] = {b.x * a.x, b.x * a.y, b.x * a.z, b.y * a.x, b.y * a.y, b.y * a.z, b.z * a.x, b.z * a.y, b.z * a.z};
                     for (int j = 0; j < 9; j++) A[i * 9 + j] = r[j]; }
                 float E[9]; if (nullspace(A, 8, E, 1) != 1) continue;
                 rank2(E);
-                float sc; uint nin; scoreE(rays + 2 * pi.off, pi.n, E, maxRes, sc, nin);
+                float sc; uint nin; scoreE(rays + 2 * pair.off, pair.n, E, maxRes, sc, nin);
                 if (sc < bestScore) { bestScore = sc; bestN = nin; for (int k = 0; k < 9; k++) bestM[k] = E[k]; }
             }
         }
@@ -249,36 +263,38 @@ enum Ransac {
     /// n[i] point pairs, opts[i] (maxError in data units), seeds[i]; rounds up to the dynamic number of trials of each pair.
     static func sample(_ kind: Kind, data: [SIMD4<Float>], n: [Int], opts: [Geom.RansacOpts], seeds: [UInt64], norm: [(SIMD4<Float>, SIMD4<Float>)]? = nil) -> [Raw] {
         if !loaded { try! gpu.load(src); loaded = true }
-        let np = n.count, minSamples = kind == .f ? 7 : kind == .h ? 4 : 8, stride = kind == .e ? 2 : 1
+        let numPairs = n.count, minSamples = kind.minSamples
         var info = [PInfo](), off = 0
-        for i in 0..<np {
+        for i in 0..<numPairs {
             let T = norm?[i] ?? (SIMD4<Float>(1, 0, 0, 0), SIMD4<Float>(1, 0, 0, 0))
-            info.append(PInfo(off: UInt32(off), n: UInt32(n[i]), seed: UInt32(truncatingIfNeeded: seeds[i] &* 0x9E3779B97F4A7C15 >> 32), pad: 0, T1: T.0, T2: T.1)); off += n[i]
+            let seed = UInt32(truncatingIfNeeded: seeds[i] &* 0x9E3779B97F4A7C15 >> 32)
+            info.append(PInfo(off: UInt32(off), n: UInt32(n[i]), seed: seed, pad: 0, T1: T.0, T2: T.1)); off += n[i]
         }
-        precondition(off * stride == data.count)
-        var out = [Raw](repeating: Raw(), count: np), done = [Bool](repeating: false, count: np)
-        var maxT = [Int](repeating: 0, count: np)
-        for i in 0..<np {
-            maxT[i] = min(opts[i].maxTrials, Geom.numTrials(Int(opts[i].minInlierRatio * 100000), 100000, minSamples, opts[i].confidence, opts[i].dynMult))
+        precondition(off * kind.stride == data.count)
+        var out = [Raw](repeating: Raw(), count: numPairs), done = [Bool](repeating: false, count: numPairs)
+        var maxTrials = [Int](repeating: 0, count: numPairs)                 // upper limit: from maxTrials and the minimum inlier ratio
+        for i in 0..<numPairs {
+            maxTrials[i] = min(opts[i].maxTrials, Geom.numTrials(Int(opts[i].minInlierRatio * 100000), 100000, minSamples, opts[i].confidence, opts[i].dynMult))
             if n[i] < minSamples { done[i] = true }
         }
         let bData = gpu.buf(data), bInfo = gpu.buf(info), perRound = HPT * TG
-        let name = kind == .f ? "ransac_f" : kind == .h ? "ransac_h" : "ransac_e"
         var round: UInt32 = 0
         while true {
-            let active = (0..<np).filter { !done[$0] }
+            let active = (0..<numPairs).filter { !done[$0] }
             if active.isEmpty { break }
             let bAct = gpu.buf(active.map { UInt32($0) }), bOut = gpu.zeros(4 * BEST * active.count)
             // maxRes shared per round: pairs with a different threshold go in separate calls (here: the same threshold for all pairs of a given kind)
             let maxRes = Float(opts[active[0]].maxError * opts[active[0]].maxError)
-            gpu.runGroups(name, active.count, TG, [bData, bInfo, bAct, round, maxRes, UInt32(HPT), bOut])
+            gpu.runGroups(kind.kernel, active.count, TG, [bData, bInfo, bAct, round, maxRes, UInt32(HPT), bOut])
             let res = bOut.contents().assumingMemoryBound(to: Float.self)
             for (k, p) in active.enumerated() {
-                let sc = Double(res[BEST * k]), nin = Int(res[BEST * k + 1].bitPattern)
+                let score = Double(res[BEST * k]), nin = Int(res[BEST * k + 1].bitPattern)
                 out[p].trials += perRound
-                if sc < out[p].score { out[p].score = sc; out[p].nin = nin; out[p].model = (0..<9).map { Double(res[BEST * k + 4 + $0]) } }
-                let dyn = out[p].nin > 0 ? Geom.numTrials(out[p].nin, n[p], minSamples, opts[p].confidence, opts[p].dynMult) : Int.max
-                if out[p].trials >= maxT[p] || (out[p].trials >= dyn && out[p].trials >= opts[p].minTrials) { done[p] = true }
+                if score < out[p].score { out[p].score = score; out[p].nin = nin; out[p].model = (0..<9).map { Double(res[BEST * k + 4 + $0]) } }
+                // trials needed for the current best inlier count (as in loransac)
+                let dynTrials = out[p].nin > 0 ? Geom.numTrials(out[p].nin, n[p], minSamples, opts[p].confidence, opts[p].dynMult) : Int.max
+                let enough = out[p].trials >= dynTrials && out[p].trials >= opts[p].minTrials
+                if out[p].trials >= maxTrials[p] || enough { done[p] = true }
             }
             round += 1
         }
@@ -294,11 +310,19 @@ enum Ransac {
     }
 
     /// F for many pairs: sampling on the GPU + local optimization on the CPU (in parallel); result like Geom.ransacF.
-    static func F(_ pairs: [([P2], [P2])], opts: [Geom.RansacOpts], seeds: [UInt64]) -> [Geom.Report<M3>] {
+    /// GPU input for F/H: all pairs' points as float4 (x1, y1, x2, y2) and each pair's Hartley normalization.
+    static func pixelData(_ pairs: [([P2], [P2])]) -> (data: [SIMD4<Float>], norm: [(SIMD4<Float>, SIMD4<Float>)]) {
         var data = [SIMD4<Float>](); data.reserveCapacity(pairs.reduce(0) { $0 + $1.0.count })
         var norm = [(SIMD4<Float>, SIMD4<Float>)]()
-        for (p1, p2) in pairs { for i in 0..<p1.count { data.append(SIMD4<Float>(Float(p1[i].0), Float(p1[i].1), Float(p2[i].0), Float(p2[i].1))) }
-            norm.append(p1.isEmpty ? (SIMD4<Float>(1, 0, 0, 0), SIMD4<Float>(1, 0, 0, 0)) : (hartley(p1), hartley(p2))) }
+        for (p1, p2) in pairs {
+            for i in 0..<p1.count { data.append(SIMD4<Float>(Float(p1[i].0), Float(p1[i].1), Float(p2[i].0), Float(p2[i].1))) }
+            norm.append(p1.isEmpty ? (SIMD4<Float>(1, 0, 0, 0), SIMD4<Float>(1, 0, 0, 0)) : (hartley(p1), hartley(p2)))
+        }
+        return (data, norm)
+    }
+
+    static func F(_ pairs: [([P2], [P2])], opts: [Geom.RansacOpts], seeds: [UInt64]) -> [Geom.Report<M3>] {
+        let (data, norm) = pixelData(pairs)
         let raw = sample(.f, data: data, n: pairs.map { $0.0.count }, opts: opts, seeds: seeds, norm: norm)
         var out = [Geom.Report<M3>](repeating: Geom.Report<M3>(), count: pairs.count)
         out.withUnsafeMutableBufferPointer { op in
@@ -312,9 +336,7 @@ enum Ransac {
         return out
     }
     static func H(_ pairs: [([P2], [P2])], opts: [Geom.RansacOpts], seeds: [UInt64]) -> [Geom.Report<M3>] {
-        var data = [SIMD4<Float>](), norm = [(SIMD4<Float>, SIMD4<Float>)]()
-        for (p1, p2) in pairs { for i in 0..<p1.count { data.append(SIMD4<Float>(Float(p1[i].0), Float(p1[i].1), Float(p2[i].0), Float(p2[i].1))) }
-            norm.append(p1.isEmpty ? (SIMD4<Float>(1, 0, 0, 0), SIMD4<Float>(1, 0, 0, 0)) : (hartley(p1), hartley(p2))) }
+        let (data, norm) = pixelData(pairs)
         let raw = sample(.h, data: data, n: pairs.map { $0.0.count }, opts: opts, seeds: seeds, norm: norm)
         var out = [Geom.Report<M3>](repeating: Geom.Report<M3>(), count: pairs.count)
         out.withUnsafeMutableBufferPointer { op in
@@ -329,15 +351,20 @@ enum Ransac {
     }
     /// E on rays; opts[i].maxError in pixels (divided by f like Geom.ransacE).
     static func E(_ pairs: [([V3], [V3])], f: Double, opts: [Geom.RansacOpts], seeds: [UInt64]) -> [Geom.Report<M3>] {
-        var data = [SIMD4<Float>]()
-        for (r1, r2) in pairs { for i in 0..<r1.count { data.append(SIMD4<Float>(Float(r1[i].0), Float(r1[i].1), Float(r1[i].2), 0)); data.append(SIMD4<Float>(Float(r2[i].0), Float(r2[i].1), Float(r2[i].2), 0)) } }
-        let ro = opts.map { o -> Geom.RansacOpts in var p = o; p.maxError = o.maxError / f; return p }
-        let raw = sample(.e, data: data, n: pairs.map { $0.0.count }, opts: ro, seeds: seeds)
+        var data = [SIMD4<Float>]()                                             // per point pair: ray 1, ray 2
+        for (r1, r2) in pairs {
+            for i in 0..<r1.count {
+                data.append(SIMD4<Float>(Float(r1[i].0), Float(r1[i].1), Float(r1[i].2), 0))
+                data.append(SIMD4<Float>(Float(r2[i].0), Float(r2[i].1), Float(r2[i].2), 0))
+            }
+        }
+        let rayOpts = opts.map { o -> Geom.RansacOpts in var p = o; p.maxError = o.maxError / f; return p }
+        let raw = sample(.e, data: data, n: pairs.map { $0.0.count }, opts: rayOpts, seeds: seeds)
         var out = [Geom.Report<M3>](repeating: Geom.Report<M3>(), count: pairs.count)
         out.withUnsafeMutableBufferPointer { op in
             DispatchQueue.concurrentPerform(iterations: pairs.count) { i in
                 let (r1, r2) = pairs[i]
-                op[i] = Geom.localOpt(raw[i], n: r1.count, minSamples: 8, localMin: 8, opts: ro[i],
+                op[i] = Geom.localOpt(raw[i], n: r1.count, minSamples: 8, localMin: 8, opts: rayOpts[i],
                                       residuals: { E in (0..<r1.count).map { Geom.sampsonSq(r1[$0], r2[$0], E) } },
                                       local: { s in Geom.e8(s.map { r1[$0] }, s.map { r2[$0] }) })
             }

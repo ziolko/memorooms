@@ -12,7 +12,9 @@ final class LiveRender {
     kernel void to_tex(device const float* out [[buffer(0)]], constant int& tw [[buffer(1)]], constant int& F [[buffer(2)]],
                        texture2d<float, access::write> tex [[texture(0)]], uint2 p [[thread_position_in_grid]]) {
         if (p.x >= tex.get_width() || p.y >= tex.get_height()) return;
-        int s = (int(p.y) / 16 * tw + int(p.x) / 16) * 256 + (int(p.y) % 16) * 16 + int(p.x) % 16;
+        // tile layout: 256 consecutive pixels per 16×16 tile, row-major inside the tile
+        int tile = int(p.y) / 16 * tw + int(p.x) / 16, inTile = (int(p.y) % 16) * 16 + int(p.x) % 16;
+        int s = tile * 256 + inTile;
         tex.write(float4(saturate(out[s * F]), saturate(out[s * F + 1]), saturate(out[s * F + 2]), 1), p);
     }
     """
@@ -60,6 +62,7 @@ final class LiveRender {
             let imax = buf("imax", nt * 256 * 12), zc = buf("zc", nt * 256 * 4), cam: [Float] = K + [Render.RANGE.0, Render.RANGE.1]
             g.batch { cb in g.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, zc, imax], cmd: cb) }
         } else { memset(out.contents(), 0, nt * 256 * F * 4) }
+        // tiles -> window texture (custom encoding: GPU.run cannot bind textures)
         let cb = g.q.makeCommandBuffer()!, e = cb.makeComputeCommandEncoder()!, p = g.pipeline("to_tex")
         e.setComputePipelineState(p); e.setBuffer(out, offset: 0, index: 0)
         var tw32 = Int32(tw), f32 = Int32(F); e.setBytes(&tw32, length: 4, index: 1); e.setBytes(&f32, length: 4, index: 2); e.setTexture(tex, index: 0)

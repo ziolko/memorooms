@@ -2,7 +2,7 @@
 import Foundation
 
 struct SplitMix {
-    var s: UInt64
+    var s: UInt64                                                               // state
     init(_ seed: UInt64) { s = seed }
 
     mutating func next() -> UInt64 {
@@ -21,7 +21,7 @@ struct SplitMix {
     /// n numbers from the normal distribution (Box-Muller from pairs, cos only).
     mutating func normals(_ n: Int) -> [Float] {
         (0..<n).map { _ in
-            let u1 = (Double(next() >> 11) + 1) / 9007199254740992.0, u2 = Double(next() >> 11) / 9007199254740992.0
+            let u1 = (Double(next() >> 11) + 1) / 9007199254740992.0, u2 = Double(next() >> 11) / 9007199254740992.0   // 53-bit uniforms, u1 in (0, 1]
             return Float((-2 * log(u1)).squareRoot() * cos(2 * Double.pi * u2))
         }
     }

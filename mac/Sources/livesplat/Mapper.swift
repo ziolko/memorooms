@@ -44,20 +44,23 @@ enum Mapper {
         func d(_ u: Int, _ v: Int) -> [Double] { [ai[u] * aj[v] - ai[v] * aj[u], ai[u] * bj[v] - ai[v] * bj[u], bi[u] * aj[v] - bi[v] * aj[u], bi[u] * bj[v] - bi[v] * bj[u]] }
         return (d(1, 0), d(2, 1))
     }
-    /// Fetzer residuals (r1, r2) for a shared focal length f.
+    /// Fetzer residuals (r1, r2) for a shared focal length f (f2 = f²): relative differences between f² and the two
+    /// estimates of the other camera's f² implied by the pair.
     @inline(__always) static func fetzerRes(_ d01: [Double], _ d12: [Double], _ f2: Double) -> (Double, Double) {
         var den1 = f2 * d01[0] + d01[1]; if den1 == 0 { den1 = 1e-6 }
-        let K1 = -(f2 * d01[2] + d01[3]) / den1
+        let f2Estimate1 = -(f2 * d01[2] + d01[3]) / den1
         var den2 = f2 * d12[0] + d12[2]; if den2 == 0 { den2 = 1e-6 }
-        let K2 = -(f2 * d12[1] + d12[3]) / den2
-        return ((f2 - K1) / f2, (f2 - K2) / f2)
+        let f2Estimate2 = -(f2 * d12[1] + d12[3]) / den2
+        return ((f2 - f2Estimate1) / f2, (f2 - f2Estimate2) / f2)
     }
 
     /// Focal length from all uncalibrated pairs with F: minimum of Σ Cauchy(r1² + r2²) (scale 0.01) over f in [f0/10, 10 f0]
     /// (600-point grid on a log scale, then golden-section search); returns f and the pairs' calibration errors (r1² + r2²).
     static func calibrateFocal(_ pairs: [Pair], f0: Double, cx: Double, cy: Double) -> (f: Double, errors: [Int: Double]) {
-        var coef = [(Int, [Double], [Double])]()
-        for (i, p) in pairs.enumerated() where p.g.config == .uncalibrated { if let F = p.g.F { let (d01, d12) = fetzer(F, cx, cy); coef.append((i, d01, d12)) } }
+        var coef = [(pair: Int, d01: [Double], d12: [Double])]()
+        for (i, p) in pairs.enumerated() where p.g.config == .uncalibrated {
+            if let F = p.g.F { let (d01, d12) = fetzer(F, cx, cy); coef.append((i, d01, d12)) }
+        }
         guard !coef.isEmpty else { return (f0, [:]) }
         let a2 = CAUCHY * CAUCHY
         func cost(_ f: Double) -> Double {
@@ -65,17 +68,20 @@ enum Mapper {
             for (_, d01, d12) in coef { let (r1, r2) = fetzerRes(d01, d12, f2); c += a2 * log(1 + (r1 * r1 + r2 * r2) / a2) }
             return c
         }
-        let lo = log(f0 / 10), hi = log(f0 * 10), N = 600
-        var best = (0, Double.greatestFiniteMagnitude)
-        for k in 0...N { let c = cost(exp(lo + (hi - lo) * Double(k) / Double(N))); if c < best.1 { best = (k, c) } }
-        var x1 = lo + (hi - lo) * Double(max(best.0 - 1, 0)) / Double(N), x2 = lo + (hi - lo) * Double(min(best.0 + 1, N)) / Double(N)
-        let gr = (5.0.squareRoot() - 1) / 2
-        var xa = x2 - gr * (x2 - x1), xb = x1 + gr * (x2 - x1), ca = cost(exp(xa)), cb = cost(exp(xb))
+        // search in log(f)
+        let logMin = log(f0 / 10), logMax = log(f0 * 10), gridSteps = 600
+        func gridPoint(_ k: Int) -> Double { logMin + (logMax - logMin) * Double(k) / Double(gridSteps) }
+        var best = (index: 0, cost: Double.greatestFiniteMagnitude)
+        for k in 0...gridSteps { let c = cost(exp(gridPoint(k))); if c < best.cost { best = (k, c) } }
+        // golden-section search between the grid neighbors of the best grid point
+        var left = gridPoint(max(best.index - 1, 0)), right = gridPoint(min(best.index + 1, gridSteps))
+        let invPhi = (5.0.squareRoot() - 1) / 2
+        var xa = right - invPhi * (right - left), xb = left + invPhi * (right - left), costA = cost(exp(xa)), costB = cost(exp(xb))
         for _ in 0..<60 {
-            if ca < cb { x2 = xb; xb = xa; cb = ca; xa = x2 - gr * (x2 - x1); ca = cost(exp(xa)) }
-            else { x1 = xa; xa = xb; ca = cb; xb = x1 + gr * (x2 - x1); cb = cost(exp(xb)) }
+            if costA < costB { right = xb; xb = xa; costB = costA; xa = right - invPhi * (right - left); costA = cost(exp(xa)) }
+            else { left = xa; xa = xb; costA = costB; xb = left + invPhi * (right - left); costB = cost(exp(xb)) }
         }
-        let f = exp((x1 + x2) / 2), f2 = f * f
+        let f = exp((left + right) / 2), f2 = f * f
         var errors = [Int: Double]()
         for (i, d01, d12) in coef { let (r1, r2) = fetzerRes(d01, d12, f2); errors[i] = r1 * r1 + r2 * r2 }
         return (f, errors)
@@ -90,16 +96,19 @@ enum Mapper {
         for (i, e) in errors { if e > MAX_CALIB_ERR * MAX_CALIB_ERR { pairs[i].g.config = .degenerate; invalid += 1 } else { valid.append(i) } }
         log(String(format: "focal length from view graph: %.1f px (start %.1f, %d pairs); invalid pairs %d / %d", f, lens.f, errors.count, invalid, errors.count))
         var o = Geom.Opts(); o.ransac.maxError = 1; o.minNumInliers = 30; o.minInlierRatio = 0.25; o.computePose = true
-        let vs = valid.sorted()
-        let gs = Geom.verifyBatch(vs.map { (kp[pairs[$0].a]!, kp[pairs[$0].b]!, pairs[$0].matches) }, lens: newLens, calibrated: true, o, seeds: vs.map { UInt64(Match.DB.pairId(pairs[$0].a, pairs[$0].b)) &+ 7 })
-        for (k, i) in vs.enumerated() { pairs[i].g = gs[k] }
+        let toRedo = valid.sorted()
+        let inputs = toRedo.map { (kp[pairs[$0].a]!, kp[pairs[$0].b]!, pairs[$0].matches) }
+        let seeds = toRedo.map { UInt64(Match.DB.pairId(pairs[$0].a, pairs[$0].b)) &+ 7 }
+        let geometries = Geom.verifyBatch(inputs, lens: newLens, calibrated: true, o, seeds: seeds)
+        for (k, i) in toRedo.enumerated() { pairs[i].g = geometries[k] }
         return newLens
     }
 
     /// Poses for pairs that lack them (like MaybeDecomposeRelativePoses in global_mapper): calibrated/uncalibrated from E or F -> E,
     /// planar/panoramic from H (which also decides planar vs. panoramic); t normalized. Returns (succeeded, failed).
     static func decomposePoses(_ pairs: inout [Pair], kp: [UInt32: [P2]], lens: Geom.Lens) -> (Int, Int) {
-        let todo = pairs.indices.filter { pairs[$0].g.R == nil && [.calibrated, .uncalibrated, .planar, .panoramic, .planarOrPanoramic].contains(pairs[$0].g.config) && !pairs[$0].g.inliers.isEmpty }
+        let withPose: [Geom.Config] = [.calibrated, .uncalibrated, .planar, .panoramic, .planarOrPanoramic]
+        let todo = pairs.indices.filter { pairs[$0].g.R == nil && withPose.contains(pairs[$0].g.config) && !pairs[$0].g.inliers.isEmpty }
         var okFlags = [Bool](repeating: false, count: todo.count)
         okFlags.withUnsafeMutableBufferPointer { flags in
             pairs.withUnsafeMutableBufferPointer { ps in
@@ -125,7 +134,8 @@ enum Mapper {
         let a = 2 * atan2(n, q[0]); return (q[1] / n * a, q[2] / n * a, q[3] / n * a)
     }
     static func expRot(_ w: V3) -> M3 { BA.leftRot([w.0, w.1, w.2], Geom.I3) }
-    static func angleDeg(_ A: M3, _ B: M3) -> Double { let M = Geom.mul(Geom.tr(A), B); return acos(min(1, max(-1, (M[0] + M[4] + M[8] - 1) / 2))) * 180 / .pi }
+    /// Angle between two rotations in degrees (from the trace of Aᵀ B).
+    static func angleDeg(_ A: M3, _ B: M3) -> Double { let M = Geom.mul(Geom.tr(A), B); return Geom.acosClamped((M[0] + M[4] + M[8] - 1) / 2) * 180 / .pi }
 
     /// Pose graph edge: i < j (node indices), R = cam_j_from_cam_i, weight = inlier count.
     struct Edge { let i: Int, j: Int; let R: M3; let w: Double }
@@ -144,66 +154,72 @@ enum Mapper {
 
     /// Rotation averaging on a component (active nodes): returns cam_from_world for the active ones (nil for the rest).
     static func rotationAveraging(_ n: Int, _ edges: [Edge], valid: [Bool], active: [Int], initial: [M3?], skipInit: Bool, log: (String) -> Void) -> [M3?] {
-        let act = Set(active), ids = active.sorted(), local = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+        let activeSet = Set(active), ids = active.sorted(), localIndex = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
         let m = ids.count
-        let E = edges.enumerated().filter { valid[$0.offset] && act.contains($0.element.i) && act.contains($0.element.j) }
-            .map { (i: local[$0.element.i]!, j: local[$0.element.j]!, R: $0.element.R, w: $0.element.w) }
-        if m == 0 || E.isEmpty { return initial }
+        // valid edges between active nodes, re-indexed to local node indices 0..<m
+        let localEdges = edges.enumerated().filter { valid[$0.offset] && activeSet.contains($0.element.i) && activeSet.contains($0.element.j) }
+            .map { (i: localIndex[$0.element.i]!, j: localIndex[$0.element.j]!, R: $0.element.R, w: $0.element.w) }
+        if m == 0 || localEdges.isEmpty { return initial }
         // start: maximum spanning tree (Kruskal), BFS from the root
         var R = [M3](repeating: Geom.I3, count: m)
         if skipInit { for (k, id) in ids.enumerated() { R[k] = initial[id] ?? Geom.I3 } } else {
             var parent = Array(0..<m)
             func find(_ x: Int) -> Int { var x = x; while parent[x] != x { parent[x] = parent[parent[x]]; x = parent[x] }; return x }
             var adj = [[(Int, M3)]](repeating: [], count: m)                  // (neighbor, R_neighbor_from_this)
-            for e in E.sorted(by: { $0.w > $1.w }) {
+            for e in localEdges.sorted(by: { $0.w > $1.w }) {
                 let a = find(e.i), b = find(e.j); if a == b { continue }; parent[a] = b
                 adj[e.i].append((e.j, e.R)); adj[e.j].append((e.i, Geom.tr(e.R)))
             }
             let root = (0..<m).max { adj[$0].count < adj[$1].count }!
-            var seen = [Bool](repeating: false, count: m), queue = [root], q = 0; seen[root] = true
-            while q < queue.count { let u = queue[q]; q += 1
-                for (v, Rvu) in adj[u] where !seen[v] { seen[v] = true; R[v] = Geom.mul(Rvu, R[u]); queue.append(v) } }
+            var seen = [Bool](repeating: false, count: m), queue = [root], head = 0; seen[root] = true
+            while head < queue.count {
+                let u = queue[head]; head += 1
+                for (v, Rvu) in adj[u] where !seen[v] { seen[v] = true; R[v] = Geom.mul(Rvu, R[u]); queue.append(v) }
+            }
         }
-        let fixed = 0, fixedR = R[0]
-        let nr = 3 * E.count + 3                                                  // residuals: 3 per edge + 3 for the gauge
+        let gaugeNode = 0, gaugeR = R[0]
+        let numRes = 3 * localEdges.count + 3                                    // residuals: 3 per edge + 3 for the gauge
         func residuals() -> [Double] {
-            var r = [Double](repeating: 0, count: nr)
-            for (e, ed) in E.enumerated() {
+            var r = [Double](repeating: 0, count: numRes)
+            for (e, ed) in localEdges.enumerated() {
                 let v = logRot(Geom.mul(Geom.mul(Geom.tr(R[ed.j]), ed.R), R[ed.i]))
                 r[3 * e] = -v.0; r[3 * e + 1] = -v.1; r[3 * e + 2] = -v.2
             }
-            let g = logRot(Geom.mul(Geom.tr(fixedR), R[fixed])); r[nr - 3] = g.0; r[nr - 2] = g.1; r[nr - 1] = g.2
+            let g = logRot(Geom.mul(Geom.tr(gaugeR), R[gaugeNode])); r[numRes - 3] = g.0; r[numRes - 2] = g.1; r[numRes - 1] = g.2
             return r
         }
-        func Amul(_ x: [Double]) -> [Double] {                                  // A x: edge: x_j - x_i; gauge: x_fixed
-            var y = [Double](repeating: 0, count: nr)
-            for (e, ed) in E.enumerated() { for k in 0..<3 { y[3 * e + k] = x[3 * ed.j + k] - x[3 * ed.i + k] } }
-            for k in 0..<3 { y[nr - 3 + k] = x[3 * fixed + k] }
+        func applyA(_ x: [Double]) -> [Double] {                                // A x: edge: x_j - x_i; gauge: x_gauge
+            var y = [Double](repeating: 0, count: numRes)
+            for (e, ed) in localEdges.enumerated() { for k in 0..<3 { y[3 * e + k] = x[3 * ed.j + k] - x[3 * ed.i + k] } }
+            for k in 0..<3 { y[numRes - 3 + k] = x[3 * gaugeNode + k] }
             return y
         }
-        func Atmul(_ y: [Double], _ w: [Double]?) -> [Double] {                 // Aᵀ W y
+        func applyAtW(_ y: [Double], _ w: [Double]?) -> [Double] {              // Aᵀ W y (W = per-edge weights, nil = 1)
             var x = [Double](repeating: 0, count: 3 * m)
-            for (e, ed) in E.enumerated() { let we = w?[e] ?? 1; for k in 0..<3 { let v = we * y[3 * e + k]; x[3 * ed.j + k] += v; x[3 * ed.i + k] -= v } }
-            for k in 0..<3 { x[3 * fixed + k] += y[nr - 3 + k] }
+            for (e, ed) in localEdges.enumerated() {
+                let we = w?[e] ?? 1
+                for k in 0..<3 { let v = we * y[3 * e + k]; x[3 * ed.j + k] += v; x[3 * ed.i + k] -= v }
+            }
+            for k in 0..<3 { x[3 * gaugeNode + k] += y[numRes - 3 + k] }
             return x
         }
         // Weighted Laplacian (AᵀWA) in CSC (lower triangle, scalar); fixed structure
-        var nbr = [[Int]](repeating: [], count: m)
-        for ed in E { nbr[ed.i].append(ed.j); nbr[ed.j].append(ed.i) }
-        var colStart = [Int](), rowIdx = [Int32](), posOf = [[Int: Int]](repeating: [:], count: m)
+        var neighbors = [[Int]](repeating: [], count: m)
+        for ed in localEdges { neighbors[ed.i].append(ed.j); neighbors[ed.j].append(ed.i) }
+        var colStart = [Int](), rowIdx = [Int32](), offDiagPos = [[Int: Int]](repeating: [:], count: m)
         for a in 0..<m {
             colStart.append(rowIdx.count); rowIdx.append(Int32(a))
-            for b in Set(nbr[a]).sorted() where b > a { posOf[a][b] = rowIdx.count; rowIdx.append(Int32(b)) }
+            for b in Set(neighbors[a]).sorted() where b > a { offDiagPos[a][b] = rowIdx.count; rowIdx.append(Int32(b)) }
         }
         colStart.append(rowIdx.count)
         func laplacian(_ w: [Double]?, ridge: Double) -> [Double] {
             var V = [Double](repeating: 0, count: rowIdx.count)
             for a in 0..<m { V[colStart[a]] = ridge }
-            V[colStart[fixed]] += 1
-            for (e, ed) in E.enumerated() {
+            V[colStart[gaugeNode]] += 1
+            for (e, ed) in localEdges.enumerated() {
                 let we = w?[e] ?? 1
                 V[colStart[ed.i]] += we; V[colStart[ed.j]] += we
-                let (a, b) = ed.i < ed.j ? (ed.i, ed.j) : (ed.j, ed.i); V[posOf[a][b]!] -= we
+                let (a, b) = ed.i < ed.j ? (ed.i, ed.j) : (ed.j, ed.i); V[offDiagPos[a][b]!] -= we
             }
             return V
         }
@@ -225,45 +241,55 @@ enum Mapper {
             } } }
             return ok ? x : nil
         }
-        func update(_ step: [Double]) -> Double {
+        /// Applies the step (R_i ← R_i exp(-step_i)); returns the mean step length.
+        func applyStep(_ step: [Double]) -> Double {
             var total = 0.0
-            for i in 0..<m { let s = (step[3 * i], step[3 * i + 1], step[3 * i + 2]); R[i] = Geom.mul(R[i], expRot((-s.0, -s.1, -s.2))); total += Geom.norm(s) }
+            for i in 0..<m {
+                let s = (step[3 * i], step[3 * i + 1], step[3 * i + 2])
+                R[i] = Geom.mul(R[i], expRot((-s.0, -s.1, -s.2))); total += Geom.norm(s)
+            }
             return total / Double(m)
         }
+        func norm(_ v: [Double]) -> Double { v.reduce(0) { $0 + $1 * $1 }.squareRoot() }
         // L1 (ADMM on |A x - r|₁; AᵀA once)
         let ridge = 1e-9, L1 = laplacian(nil, ridge: ridge)
         var admmIters = 10, prevNorm = 0.0
-        for it in 0..<5 {
+        for _ in 0..<5 {
             let r = residuals()
-            var z = [Double](repeating: 0, count: nr), u = [Double](repeating: 0, count: nr), x = [Double](repeating: 0, count: 3 * m)
-            let bn = r.reduce(0) { $0 + $1 * $1 }.squareRoot(), epsPri = Double(nr).squareRoot() * 1e-4, epsDual = Double(3 * m).squareRoot() * 1e-4
+            var z = [Double](repeating: 0, count: numRes), u = [Double](repeating: 0, count: numRes), x = [Double](repeating: 0, count: 3 * m)
+            let rNorm = norm(r), epsPri = Double(numRes).squareRoot() * 1e-4, epsDual = Double(3 * m).squareRoot() * 1e-4
             var failed = false
             for _ in 0..<admmIters {
-                var v = [Double](repeating: 0, count: nr); for i in 0..<nr { v[i] = r[i] + z[i] - u[i] }
-                guard let xs = solve(L1, Atmul(v, nil)) else { failed = true; break }
+                var v = [Double](repeating: 0, count: numRes); for i in 0..<numRes { v[i] = r[i] + z[i] - u[i] }
+                guard let xs = solve(L1, applyAtW(v, nil)) else { failed = true; break }
                 x = xs
-                let Ax = Amul(x); var zOld = z
-                for i in 0..<nr { let a = Ax[i] - r[i] + u[i]; z[i] = min(a + 1, 0) + max(a - 1, 0) }   // shrinkage, κ = 1/ρ = 1
-                for i in 0..<nr { u[i] += Ax[i] - z[i] - r[i] }
-                var rn = 0.0, sn = 0.0; for i in 0..<nr { rn += (Ax[i] - z[i] - r[i]) * (Ax[i] - z[i] - r[i]); zOld[i] = z[i] - zOld[i] }
-                let sv = Atmul(zOld, nil); for v in sv { sn += v * v }
-                let axn = Ax.reduce(0) { $0 + $1 * $1 }.squareRoot(), zn = z.reduce(0) { $0 + $1 * $1 }.squareRoot()
-                let atu = Atmul(u, nil).reduce(0) { $0 + $1 * $1 }.squareRoot()
-                if rn.squareRoot() < epsPri + 1e-2 * max(bn, max(axn, zn)) && sn.squareRoot() < epsDual + 1e-2 * atu { break }
+                let Ax = applyA(x); var zChange = z                             // holds the previous z until updated below
+                for i in 0..<numRes { let a = Ax[i] - r[i] + u[i]; z[i] = min(a + 1, 0) + max(a - 1, 0) }   // shrinkage, κ = 1/ρ = 1
+                for i in 0..<numRes { u[i] += Ax[i] - z[i] - r[i] }
+                // stopping criterion (Boyd et al.): primal residual Ax - z - r, dual residual Aᵀ (z - zPrev)
+                var primalSq = 0.0, dualSq = 0.0
+                for i in 0..<numRes { primalSq += (Ax[i] - z[i] - r[i]) * (Ax[i] - z[i] - r[i]); zChange[i] = z[i] - zChange[i] }
+                for v in applyAtW(zChange, nil) { dualSq += v * v }
+                let AxNorm = norm(Ax), zNorm = norm(z), AtuNorm = norm(applyAtW(u, nil))
+                if primalSq.squareRoot() < epsPri + 1e-2 * max(rNorm, max(AxNorm, zNorm)) && dualSq.squareRoot() < epsDual + 1e-2 * AtuNorm { break }
             }
             if failed { log("rotation averaging: L1 factorization failed"); break }
-            let curNorm = x.reduce(0) { $0 + $1 * $1 }.squareRoot(), avg = update(x)
+            let curNorm = norm(x), avg = applyStep(x)
             if avg < 0.001 || abs(prevNorm - curNorm) < 1e-12 { break }
-            prevNorm = curNorm; admmIters = min(admmIters * 2, 100); _ = it
+            prevNorm = curNorm; admmIters = min(admmIters * 2, 100)
         }
         // IRLS (Geman-McClure)
         let sigma = 5.0 * .pi / 180
         for _ in 0..<100 {
             let r = residuals()
-            var w = [Double](repeating: 0, count: E.count)
-            for e in 0..<E.count { let e2 = r[3 * e] * r[3 * e] + r[3 * e + 1] * r[3 * e + 1] + r[3 * e + 2] * r[3 * e + 2]; let t = e2 + sigma * sigma; w[e] = sigma * sigma / (t * t) }
-            guard let x = solve(laplacian(w, ridge: ridge), Atmul(r, w)) else { log("rotation averaging: IRLS factorization failed"); break }
-            if update(x) < 0.001 { break }
+            var w = [Double](repeating: 0, count: localEdges.count)
+            for e in 0..<localEdges.count {
+                let errSq = r[3 * e] * r[3 * e] + r[3 * e + 1] * r[3 * e + 1] + r[3 * e + 2] * r[3 * e + 2]
+                let t = errSq + sigma * sigma
+                w[e] = sigma * sigma / (t * t)
+            }
+            guard let x = solve(laplacian(w, ridge: ridge), applyAtW(r, w)) else { log("rotation averaging: IRLS factorization failed"); break }
+            if applyStep(x) < 0.001 { break }
         }
         var out = initial
         for (k, id) in ids.enumerated() { out[id] = R[k] }
@@ -278,9 +304,10 @@ enum Mapper {
         for pass in 0..<2 {
             let comps = components(n, edges, valid: valid)
             guard let active = comps.first, active.count >= MIN_MODEL else { log("rotation averaging: no component"); return (rot, valid) }
-            if pass == 0 { for i in 0..<n where !Set(active).contains(i) { rot[i] = nil } }
+            let activeSet = Set(active)
+            if pass == 0 { for i in 0..<n where !activeSet.contains(i) { rot[i] = nil } }
             rot = rotationAveraging(n, edges, valid: valid, active: active, initial: rot, skipInit: false, log: log)   // like COLMAP: both passes start from the spanning tree
-            let act = Set(active); for i in 0..<n where !act.contains(i) { rot[i] = nil }
+            for i in 0..<n where !activeSet.contains(i) { rot[i] = nil }
             var bad = 0
             for (e, ed) in edges.enumerated() where valid[e] {
                 guard let Ri = rot[ed.i], let Rj = rot[ed.j] else { valid[e] = false; continue }
@@ -296,6 +323,7 @@ enum Mapper {
     // MARK: 4. tracks (GlobalMapper::EstablishTracks)
 
     static func tracks(_ pairs: [Pair], valid: [Bool], kp: [UInt32: [P2]], registered: Set<UInt32>) -> [[(UInt32, UInt32)]] {
+        // union-find over observations (image, feature), keyed as image << 32 | feature
         var parent = [UInt64: UInt64]()
         func key(_ i: UInt32, _ f: UInt32) -> UInt64 { UInt64(i) << 32 | UInt64(f) }
         func find(_ x: UInt64) -> UInt64 { var x = x; while let p = parent[x], p != x { x = p }; return x }
@@ -304,18 +332,26 @@ enum Mapper {
             if ra < rb { parent[rb] = ra } else { parent[ra] = rb }
         }
         for (e, p) in pairs.enumerated() where valid[e] && registered.contains(p.a) && registered.contains(p.b) {
-            for (x, y) in p.g.inliers { let ka = key(p.a, x), kb = key(p.b, y)
-                if parent[ka] == nil { parent[ka] = ka }; if parent[kb] == nil { parent[kb] = kb }; union(ka, kb) }
+            for (x, y) in p.g.inliers {
+                let ka = key(p.a, x), kb = key(p.b, y)
+                if parent[ka] == nil { parent[ka] = ka }
+                if parent[kb] == nil { parent[kb] = kb }
+                union(ka, kb)
+            }
         }
         var groups = [UInt64: [(UInt32, UInt32)]]()
         for k in parent.keys { groups[find(k), default: []].append((UInt32(k >> 32), UInt32(k & 0xffffffff))) }
         var out = [[(UInt32, UInt32)]]()
-        let th2 = TRACK_CONSISTENCY * TRACK_CONSISTENCY
+        let maxDistSq = TRACK_CONSISTENCY * TRACK_CONSISTENCY
         for (_, obs) in groups {
+            // inconsistent when two features of the same image are farther apart than TRACK_CONSISTENCY
             var perImage = [UInt32: [P2]](), ok = true
             for (img, f) in obs {
                 let xy = kp[img]![Int(f)]
-                if let prev = perImage[img] { for q in prev where (q.0 - xy.0) * (q.0 - xy.0) + (q.1 - xy.1) * (q.1 - xy.1) > th2 { ok = false; break }; if !ok { break } }
+                if let prev = perImage[img] {
+                    for q in prev where (q.0 - xy.0) * (q.0 - xy.0) + (q.1 - xy.1) * (q.1 - xy.1) > maxDistSq { ok = false; break }
+                    if !ok { break }
+                }
                 perImage[img, default: []].append(xy)
             }
             if !ok || perImage.count < TRACK_MIN_VIEWS || perImage.count > TRACK_MAX_VIEWS { continue }
@@ -326,6 +362,20 @@ enum Mapper {
 
     // MARK: pipeline
 
+    /// Empty model with the single OPENCV camera (id 1) of the lens.
+    static func emptyModel(_ lens: Geom.Lens) -> BA.Model {
+        var m = BA.Model(); m.camId = 1; m.camModel = 4; m.w = UInt64(lens.w); m.h = UInt64(lens.h); m.K = lens.K
+        return m
+    }
+    /// Model image with rotation R, zero translation and no observed points.
+    static func image(_ id: UInt32, R: M3, kp: [UInt32: [P2]], names: [UInt32: String]) -> BA.Img {
+        BA.Img(q: quat(R), t: [0, 0, 0], cam: 1, name: names[id] ?? "\(id)", xy: kp[id]!, pid: [Int64](repeating: -1, count: kp[id]!.count))
+    }
+    static func countConfigs(_ pairs: [Pair]) -> [Geom.Config: Int] {
+        var counts = [Geom.Config: Int](); for p in pairs { counts[p.g.config, default: 0] += 1 }
+        return counts
+    }
+
     /// From features, matches and camera (without a known focal length) to a model with rotations and tracks; pairs after verification and calibration
     /// (for saving to the database and for the retriangulation graph).
     /// verified: after pair verification (step progress is tracked by the caller; the log is for humans only).
@@ -334,38 +384,38 @@ enum Mapper {
         var t = Date()
         var pairs = verify(matches.filter { $0.2.count >= MIN_INLIERS }, kp: kp, lens: lens, calibrated: false)
         verified()
-        var cfg = [Geom.Config: Int](); for p in pairs { cfg[p.g.config, default: 0] += 1 }
+        var cfg = countConfigs(pairs)
         log(String(format: "verification: %d pairs: uncalibrated %d, planar/panoramic %d, watermark %d, degenerate %d; %.0f s", pairs.count,
                    cfg[.uncalibrated] ?? 0, cfg[.planarOrPanoramic] ?? 0, cfg[.watermark] ?? 0, cfg[.degenerate] ?? 0, Date().timeIntervalSince(t)))
         t = Date()
         let newLens = calibrate(&pairs, kp: kp, lens: lens, log: log)
-        cfg = [:]; for p in pairs { cfg[p.g.config, default: 0] += 1 }
+        cfg = countConfigs(pairs)
         log(String(format: "after calibration: calibrated %d, planar %d, panoramic %d, degenerate %d, with pose %d; %.0f s",
                    cfg[.calibrated] ?? 0, cfg[.planar] ?? 0, cfg[.panoramic] ?? 0, cfg[.degenerate] ?? 0, pairs.filter { $0.g.R != nil }.count, Date().timeIntervalSince(t)))
         t = Date()
-        let dec = decomposePoses(&pairs, kp: kp, lens: newLens)
-        log("pose decomposition for pairs without a pose (from H or F): \(dec.0) succeeded, \(dec.1) failed")
-        let ids = kp.keys.sorted(), idx = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
-        var edges = [Edge](), edgePair = [Int]()
-        for (k, p) in pairs.enumerated() { guard let R = p.g.R, p.g.inliers.count >= MIN_INLIERS else { continue }
-            edges.append(Edge(i: idx[p.a]!, j: idx[p.b]!, R: R, w: Double(p.g.inliers.count))); edgePair.append(k) }
+        let (decomposed, failed) = decomposePoses(&pairs, kp: kp, lens: newLens)
+        log("pose decomposition for pairs without a pose (from H or F): \(decomposed) succeeded, \(failed) failed")
+        let ids = kp.keys.sorted(), nodeOf = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+        var edges = [Edge](), edgePair = [Int]()                                // edgePair[e] = index in pairs of edge e
+        for (k, p) in pairs.enumerated() {
+            guard let R = p.g.R, p.g.inliers.count >= MIN_INLIERS else { continue }
+            edges.append(Edge(i: nodeOf[p.a]!, j: nodeOf[p.b]!, R: R, w: Double(p.g.inliers.count))); edgePair.append(k)
+        }
         let (rot, valid) = rotations(ids.count, edges, log: log)
         let registered = Set(ids.enumerated().filter { rot[$0.offset] != nil }.map { $0.element })
         log(String(format: "rotations: %d / %d images in the largest component, edges %d (valid %d); %.0f s", registered.count, ids.count, edges.count, valid.filter { $0 }.count, Date().timeIntervalSince(t)))
         t = Date()
         var pairValid = [Bool](repeating: false, count: pairs.count)
         for (e, k) in edgePair.enumerated() where valid[e] { pairValid[k] = true }
-        let tr = tracks(pairs, valid: pairValid, kp: kp, registered: registered)
-        var m = BA.Model(); m.camId = 1; m.camModel = 4; m.w = UInt64(newLens.w); m.h = UInt64(newLens.h); m.K = newLens.K
-        for id in ids where registered.contains(id) {
-            m.images[id] = BA.Img(q: quat(rot[idx[id]!]!), t: [0, 0, 0], cam: 1, name: names[id] ?? "\(id)", xy: kp[id]!, pid: [Int64](repeating: -1, count: kp[id]!.count))
-        }
-        for (k, track) in tr.enumerated() {
+        let trackList = tracks(pairs, valid: pairValid, kp: kp, registered: registered)
+        var m = emptyModel(newLens)
+        for id in ids where registered.contains(id) { m.images[id] = image(id, R: rot[nodeOf[id]!]!, kp: kp, names: names) }
+        for (k, track) in trackList.enumerated() {
             let pid = Int64(k + 1); m.points[pid] = BA.Pt(X: [0, 0, 0], rgb: [0, 0, 0], err: 0, track: track)
             for (img, f) in track { m.images[img]!.pid[Int(f)] = pid }
         }
         m.frames = BA.framesData(m)
-        log(String(format: "tracks: %d with %d observations; %.0f s", tr.count, tr.reduce(0) { $0 + $1.count }, Date().timeIntervalSince(t)))
+        log(String(format: "tracks: %d with %d observations; %.0f s", trackList.count, trackList.reduce(0) { $0 + $1.count }, Date().timeIntervalSince(t)))
         return (m, pairs, newLens)
     }
 
@@ -378,16 +428,18 @@ enum Mapper {
         let (kp, names) = try d.keypoints(), cam = try d.camera()
         let lens = Geom.Lens(K: cam.params, w: Double(cam.w), h: Double(cam.h))
         var pairs = try d.geometries().filter { $0.g.inliers.count >= MIN_INLIERS && $0.g.config != .undefined && $0.g.config != .degenerate }
-        let dec = decomposePoses(&pairs, kp: kp, lens: lens)
-        log("pairs \(pairs.count), with pose in database \(pairs.count - dec.0 - dec.1), decomposed \(dec.0) (failed \(dec.1)), focal length \(Int(lens.f)) px")
-        let ids = kp.keys.sorted(), idx = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+        let (decomposed, failed) = decomposePoses(&pairs, kp: kp, lens: lens)
+        log("pairs \(pairs.count), with pose in database \(pairs.count - decomposed - failed), decomposed \(decomposed) (failed \(failed)), focal length \(Int(lens.f)) px")
+        let ids = kp.keys.sorted(), nodeOf = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
         var edges = [Edge]()
-        for p in pairs { guard let R = p.g.R, p.g.config != .watermark, p.g.config != .multiple else { continue }
-            edges.append(Edge(i: idx[p.a]!, j: idx[p.b]!, R: R, w: Double(p.g.inliers.count))) }
+        for p in pairs {
+            guard let R = p.g.R, p.g.config != .watermark, p.g.config != .multiple else { continue }
+            edges.append(Edge(i: nodeOf[p.a]!, j: nodeOf[p.b]!, R: R, w: Double(p.g.inliers.count)))
+        }
         let (rot, valid) = rotations(ids.count, edges, log: log)
         log("rotations: \(rot.filter { $0 != nil }.count) / \(ids.count) images, edges \(edges.count) (valid \(valid.filter { $0 }.count))")
-        var m = BA.Model(); m.camId = 1; m.camModel = 4; m.w = UInt64(lens.w); m.h = UInt64(lens.h); m.K = lens.K
-        for id in ids { if let R = rot[idx[id]!] { m.images[id] = BA.Img(q: quat(R), t: [0, 0, 0], cam: 1, name: names[id] ?? "\(id)", xy: kp[id]!, pid: [Int64](repeating: -1, count: kp[id]!.count)) } }
+        var m = emptyModel(lens)
+        for id in ids { if let R = rot[nodeOf[id]!] { m.images[id] = image(id, R: R, kp: kp, names: names) } }
         m.frames = BA.framesData(m)
         try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
         try BA.save(m, out, rigs: nil)

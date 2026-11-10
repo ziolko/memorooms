@@ -23,10 +23,11 @@ func tr(_ m: M3) -> M3 { (0..<3).map { i in (0..<3).map { j in m[j][i] } } }
 func eigSym(_ a0: M3) -> (vals: V3, vecs: [V3]) {
     var a = a0; var v: M3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
     for _ in 0..<100 {
-        var p = 0, q = 1; var big = abs(a[0][1])
+        var p = 0, q = 1; var big = abs(a[0][1])                              // largest off-diagonal element (p, q)
         if abs(a[0][2]) > big { big = abs(a[0][2]); p = 0; q = 2 }
         if abs(a[1][2]) > big { big = abs(a[1][2]); p = 1; q = 2 }
         if big < 1e-300 { break }
+        // Jacobi rotation (c, s) zeroing a[p][q]
         let th = (a[q][q] - a[p][p]) / (2 * a[p][q]); let t = (th >= 0 ? 1.0 : -1.0) / (abs(th) + (th * th + 1).squareRoot())
         let c = 1 / (t * t + 1).squareRoot(), s = t * c
         for k in 0..<3 { let akp = a[k][p], akq = a[k][q]; a[k][p] = c * akp - s * akq; a[k][q] = s * akp + c * akq }
@@ -39,14 +40,17 @@ func eigSym(_ a0: M3) -> (vals: V3, vecs: [V3]) {
 
 /// Smallest-angle rotation taking unit vector a to b (Rodrigues).
 func alignRot(from a: V3, to b: V3) -> M3 {
-    let ax = cross(a, b), s = norm(ax), c = dot(a, b)
-    if s < 1e-15 { return c > 0 ? [[1, 0, 0], [0, 1, 0], [0, 0, 1]] : [[1, 0, 0], [0, -1, 0], [0, 0, -1]] }
-    let k = scale(ax, 1 / s), th = atan2(s, c), K: M3 = [[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]]
+    let axis = cross(a, b), s = norm(axis), c = dot(a, b)                      // s = sin, c = cos of the angle
+    if s < 1e-15 { return c > 0 ? [[1, 0, 0], [0, 1, 0], [0, 0, 1]] : [[1, 0, 0], [0, -1, 0], [0, 0, -1]] }   // parallel / opposite
+    let k = scale(axis, 1 / s), angle = atan2(s, c), K: M3 = [[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]]   // K = [k]×
     let K2 = mm(K, K)
-    var R: M3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
-    for i in 0..<3 { for j in 0..<3 { R[i][j] += sin(th) * K[i][j] + (1 - cos(th)) * K2[i][j] } }
+    var R: M3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]                             // R = I + sin θ K + (1 - cos θ) K²
+    for i in 0..<3 { for j in 0..<3 { R[i][j] += sin(angle) * K[i][j] + (1 - cos(angle)) * K2[i][j] } }
     return R
 }
 
 /// Median (mean of the two middle values for an even count).
-func median(_ a: [Double]) -> Double { let s = a.sorted(); let n = s.count; return n % 2 == 1 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2 }
+func median(_ a: [Double]) -> Double {
+    let s = a.sorted(), n = s.count
+    return n % 2 == 1 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2
+}

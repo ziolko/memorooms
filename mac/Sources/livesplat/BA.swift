@@ -30,17 +30,18 @@ enum BA {
         device float* j = J + (ulong)JS * i;
         if (Xc.z < 1e-6f) { R[i] = float2(0); W[i] = 0; cost[i] = 0; if (P.jac) for (uint k = 0; k < JS; k++) j[k] = 0; return; }
         const float fx = K[0], fy = K[1], cx = K[2], cy = K[3], k1 = K[4], k2 = K[5], p1 = K[6], p2 = K[7];
-        const float iz = 1 / Xc.z, x = Xc.x * iz, y = Xc.y * iz, r2 = x * x + y * y, rad = 1 + k1 * r2 + k2 * r2 * r2;
-        const float xd = x * rad + 2 * p1 * x * y + p2 * (r2 + 2 * x * x), yd = y * rad + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y;
+        const float invZ = 1 / Xc.z, x = Xc.x * invZ, y = Xc.y * invZ, r2 = x * x + y * y, rad = 1 + k1 * r2 + k2 * r2 * r2;
+        const float xd = x * rad + 2 * p1 * x * y + p2 * (r2 + 2 * x * x), yd = y * rad + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y;   // distorted
         const float2 r = float2(fx * xd + cx, fy * yd + cy) - ox[i];
-        float s = dot(r, r), w = 1, rho = s;
-        if (P.huber && s > P.delta * P.delta) { float n = sqrt(s); w = P.delta / n; rho = 2 * P.delta * n - P.delta * P.delta; }
+        float sqErr = dot(r, r), w = 1, rho = sqErr;
+        if (P.huber && sqErr > P.delta * P.delta) { float n = sqrt(sqErr); w = P.delta / n; rho = 2 * P.delta * n - P.delta * P.delta; }
         R[i] = r; W[i] = w; cost[i] = 0.5f * rho;
         if (!P.jac) return;
-        const float dk = k1 + 2 * k2 * r2;
-        const float a11 = fx * (rad + 2 * x * x * dk + 2 * p1 * y + 6 * p2 * x), a12 = fx * (2 * x * y * dk + 2 * p1 * x + 2 * p2 * y);
-        const float a21 = fy * (2 * x * y * dk + 2 * p1 * x + 2 * p2 * y), a22 = fy * (rad + 2 * y * y * dk + 6 * p1 * y + 2 * p2 * x);
-        const float A[6] = {a11 * iz, a12 * iz, -(a11 * x + a12 * y) * iz, a21 * iz, a22 * iz, -(a21 * x + a22 * y) * iz};   // d(u, v)/d(Xc)
+        const float dRad = k1 + 2 * k2 * r2;                                  // d(rad)/d(r2)
+        // a = d(u, v)/d(x, y) (2×2), then A = a · d(x, y)/d(Xc) (2×3)
+        const float a11 = fx * (rad + 2 * x * x * dRad + 2 * p1 * y + 6 * p2 * x), a12 = fx * (2 * x * y * dRad + 2 * p1 * x + 2 * p2 * y);
+        const float a21 = fy * (2 * x * y * dRad + 2 * p1 * x + 2 * p2 * y), a22 = fy * (rad + 2 * y * y * dRad + 6 * p1 * y + 2 * p2 * x);
+        const float A[6] = {a11 * invZ, a12 * invZ, -(a11 * x + a12 * y) * invZ, a21 * invZ, a22 * invZ, -(a21 * x + a22 * y) * invZ};   // d(u, v)/d(Xc)
         for (uint k = 0; k < 2; k++) {
             const float b0 = A[3 * k], b1 = A[3 * k + 1], b2 = A[3 * k + 2];
             j[6 * k + 0] = P.rotFixed ? 0 : (-b1 * q.z + b2 * q.y);          // left-multiplied rotation: dXc/dω = -[q]×
@@ -49,6 +50,7 @@ enum BA {
             j[6 * k + 3] = b0; j[6 * k + 4] = b1; j[6 * k + 5] = b2;
             for (uint m = 0; m < 3; m++) j[12 + 3 * k + m] = b0 * c[m] + b1 * c[3 + m] + b2 * c[6 + m];   // point: A R
         }
+        // lens Jacobian, columns: fx, fy, k1, k2, p1, p2
         j[18] = xd; j[19] = 0; j[20] = fx * x * r2; j[21] = fx * x * r2 * r2; j[22] = fx * 2 * x * y; j[23] = fx * (r2 + 2 * x * x);
         j[24] = 0; j[25] = yd; j[26] = fy * y * r2; j[27] = fy * y * r2 * r2; j[28] = fy * (r2 + 2 * y * y); j[29] = fy * 2 * x * y;
     }
@@ -60,15 +62,15 @@ enum BA {
                     uint i [[thread_position_in_grid]]) {
         if (i >= P.nObs) return;
         const float w = W[i]; if (w == 0) { out[i] = 0; return; }
-        device const float* j = J + (ulong)JS * i; device const float* xc = x + 6 * oc[i]; device const float* xi = x + 6 * P.nCam;
-        device const float* d = dp + 3 * op[i]; const float2 r = R[i]; float n = 0;
+        device const float* j = J + (ulong)JS * i; device const float* camStep = x + 6 * oc[i]; device const float* lensStep = x + 6 * P.nCam;
+        device const float* ptStep = dp + 3 * op[i]; const float2 r = R[i]; float newSq = 0;   // newSq = |r + JΔ|²
         for (uint k = 0; k < 2; k++) {
             float u = k == 0 ? r.x : r.y;
-            for (uint m = 0; m < 6; m++) u += j[6 * k + m] * xc[m] + j[18 + 6 * k + m] * xi[m];
-            u += j[12 + 3 * k] * d[0] + j[13 + 3 * k] * d[1] + j[14 + 3 * k] * d[2];
-            n += u * u;
+            for (uint m = 0; m < 6; m++) u += j[6 * k + m] * camStep[m] + j[18 + 6 * k + m] * lensStep[m];
+            u += j[12 + 3 * k] * ptStep[0] + j[13 + 3 * k] * ptStep[1] + j[14 + 3 * k] * ptStep[2];
+            newSq += u * u;
         }
-        out[i] = 0.5f * w * (dot(r, r) - n);
+        out[i] = 0.5f * w * (dot(r, r) - newSq);
     }
     """
 
@@ -142,19 +144,23 @@ enum BA {
         }
         try d.write(to: URL(fileURLWithPath: "\(dir)/points3D.bin")); d = Data()
         // frames.bin: frame pose = image pose (one camera per frame, sensor = frame)
-        var r = m.frames, o = 0
-        func get<T>(_: T.Type) -> T { let v = r.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: o, as: T.self) }; o += MemoryLayout<T>.size; return v }
-        let nf = get(UInt64.self)
-        for _ in 0..<nf {
-            _ = get(UInt32.self); _ = get(UInt32.self); let at = o; o += 7 * 8
-            let nd = get(UInt32.self); var img: UInt32? = nil
-            for _ in 0..<nd { let ty = get(Int32.self); _ = get(UInt32.self); let did = get(UInt64.self); if ty == 0 { img = UInt32(did) } }
+        var frames = m.frames, offset = 0
+        func get<T>(_: T.Type) -> T { let v = frames.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: T.self) }; offset += MemoryLayout<T>.size; return v }
+        let numFrames = get(UInt64.self)
+        for _ in 0..<numFrames {
+            _ = get(UInt32.self); _ = get(UInt32.self)                        // frame id, rig id
+            let poseOffset = offset; offset += 7 * 8                          // pose: qvec (4) + tvec (3) doubles, patched below
+            let numData = get(UInt32.self); var img: UInt32? = nil
+            for _ in 0..<numData {
+                let sensorType = get(Int32.self); _ = get(UInt32.self); let dataId = get(UInt64.self)
+                if sensorType == 0 { img = UInt32(dataId) }                   // camera sensor: data id = image id
+            }
             if let img, let im = m.images[img] {
                 let v = im.q + im.t
-                r.withUnsafeMutableBytes { b in for k in 0..<7 { b.storeBytes(of: v[k], toByteOffset: at + 8 * k, as: Double.self) } }
+                frames.withUnsafeMutableBytes { b in for k in 0..<7 { b.storeBytes(of: v[k], toByteOffset: poseOffset + 8 * k, as: Double.self) } }
             }
         }
-        try r.write(to: URL(fileURLWithPath: "\(dir)/frames.bin"))
+        try frames.write(to: URL(fileURLWithPath: "\(dir)/frames.bin"))
         if let rigs, rigs != "\(dir)/rigs.bin" {
             if fm.fileExists(atPath: "\(dir)/rigs.bin") { try fm.removeItem(atPath: "\(dir)/rigs.bin") }
             try fm.copyItem(atPath: rigs, toPath: "\(dir)/rigs.bin")
@@ -210,7 +216,8 @@ enum BA {
         var bufOC: MTLBuffer!, bufOP: MTLBuffer!, bufOX: MTLBuffer!, bufPOff: MTLBuffer!, bufPObs: MTLBuffer!, bufCOff: MTLBuffer!
         var bufR: MTLBuffer!, bufW: MTLBuffer!, bufJ: MTLBuffer!, bufCost: MTLBuffer!, bufCam: MTLBuffer!, bufX: MTLBuffer!
         var bufXv: MTLBuffer!, bufDP: MTLBuffer!, bufR0: MTLBuffer!, bufW0: MTLBuffer!
-        var ocH = [UInt32](), pOffH = [UInt32](), pObsH = [UInt32]()                // CPU copies: observation image, point observations
+        // CPU copies: image of each observation, CSR offsets of each point's observations, observation indices per point
+        var ocH = [UInt32](), pOffH = [UInt32](), pObsH = [UInt32]()
         var Bobs = [Double]()                                                        // Σ w Jcᵀ Jp of observations (6×3), computed once per step
         var colStart = [Int](), rowIdx = [Int32]()
 
@@ -221,24 +228,34 @@ enum BA {
             for id in imgIds { let im = m.images[id]!; Rd += BA.rot(im.q); td += im.t }
             Kd = m.K
             // observations in point order (ids ascending - reproducible), then a stable bucket sort by image (points ascending within an image)
-            var oc0 = [UInt32](), op0 = [UInt32](), xy0 = [Float]()
+            var obsCam0 = [UInt32](), obsPt0 = [UInt32](), obsXY0 = [Float]()        // per observation, in point order
             for pid in m.points.keys.sorted() {
                 let p = m.points[pid]!; if p.track.count < minTrack { continue }
                 let k = UInt32(ptIds.count); ptIds.append(pid); Xd += p.X
-                for (img, idx) in p.track { let xy = m.images[img]!.xy[Int(idx)]; oc0.append(UInt32(ci[img]!)); op0.append(k); xy0.append(Float(xy.0)); xy0.append(Float(xy.1)) }
+                for (img, idx) in p.track {
+                    let xy = m.images[img]!.xy[Int(idx)]
+                    obsCam0.append(UInt32(ci[img]!)); obsPt0.append(k); obsXY0.append(Float(xy.0)); obsXY0.append(Float(xy.1))
+                }
             }
-            nPt = ptIds.count; nObs = oc0.count
-            var cOff = [UInt32](repeating: 0, count: nCam + 1), pCnt = [UInt32](repeating: 0, count: nPt + 1)
-            for i in 0..<nObs { cOff[Int(oc0[i]) + 1] += 1; pCnt[Int(op0[i]) + 1] += 1 }
-            for i in 0..<nCam { cOff[i + 1] += cOff[i] }
-            for i in 0..<nPt { pCnt[i + 1] += pCnt[i] }
-            var fillC = Array(cOff.prefix(nCam)), ocS = [UInt32](repeating: 0, count: nObs), opS = [UInt32](repeating: 0, count: nObs), xyS = [Float](repeating: 0, count: 2 * nObs)
-            for i in 0..<nObs { let c = Int(oc0[i]), j = Int(fillC[c]); fillC[c] += 1; ocS[j] = oc0[i]; opS[j] = op0[i]; xyS[2 * j] = xy0[2 * i]; xyS[2 * j + 1] = xy0[2 * i + 1] }
-            var fillP = Array(pCnt.prefix(nPt)), pObs = [UInt32](repeating: 0, count: nObs)
-            for j in 0..<nObs { let q = Int(opS[j]); pObs[Int(fillP[q])] = UInt32(j); fillP[q] += 1 }
-            bufOC = gpu.buf(ocS); bufOP = gpu.buf(opS); bufOX = gpu.buf(xyS)
-            bufPOff = gpu.buf(pCnt); bufPObs = gpu.buf(pObs); bufCOff = gpu.buf(cOff)
-            ocH = ocS; pOffH = pCnt; pObsH = pObs
+            nPt = ptIds.count; nObs = obsCam0.count
+            // CSR offsets: camStart[c]..<camStart[c + 1] = observations of image c (after sorting), likewise ptStart for points
+            var camStart = [UInt32](repeating: 0, count: nCam + 1), ptStart = [UInt32](repeating: 0, count: nPt + 1)
+            for i in 0..<nObs { camStart[Int(obsCam0[i]) + 1] += 1; ptStart[Int(obsPt0[i]) + 1] += 1 }
+            for i in 0..<nCam { camStart[i + 1] += camStart[i] }
+            for i in 0..<nPt { ptStart[i + 1] += ptStart[i] }
+            // bucket sort by image: obsCam/obsPt/obsXY are the observation arrays used from here on
+            var nextCamSlot = Array(camStart.prefix(nCam))
+            var obsCam = [UInt32](repeating: 0, count: nObs), obsPt = [UInt32](repeating: 0, count: nObs), obsXY = [Float](repeating: 0, count: 2 * nObs)
+            for i in 0..<nObs {
+                let c = Int(obsCam0[i]), j = Int(nextCamSlot[c]); nextCamSlot[c] += 1
+                obsCam[j] = obsCam0[i]; obsPt[j] = obsPt0[i]; obsXY[2 * j] = obsXY0[2 * i]; obsXY[2 * j + 1] = obsXY0[2 * i + 1]
+            }
+            // ptObs[ptStart[p]..<ptStart[p + 1]] = indices (into the sorted observations) of point p's observations
+            var nextPtSlot = Array(ptStart.prefix(nPt)), ptObs = [UInt32](repeating: 0, count: nObs)
+            for j in 0..<nObs { let q = Int(obsPt[j]); ptObs[Int(nextPtSlot[q])] = UInt32(j); nextPtSlot[q] += 1 }
+            bufOC = gpu.buf(obsCam); bufOP = gpu.buf(obsPt); bufOX = gpu.buf(obsXY)
+            bufPOff = gpu.buf(ptStart); bufPObs = gpu.buf(ptObs); bufCOff = gpu.buf(camStart)
+            ocH = obsCam; pOffH = ptStart; pObsH = ptObs
             Bobs = [Double](repeating: 0, count: 18 * nObs)
             bufR = gpu.zeros(8 * nObs); bufW = gpu.zeros(4 * nObs); bufJ = gpu.zeros(4 * 30 * nObs); bufCost = gpu.zeros(4 * nObs)
             bufCam = gpu.zeros(4 * 12 * nCam); bufX = gpu.zeros(4 * 3 * nPt)
@@ -246,27 +263,31 @@ enum BA {
             bufR0 = gpu.zeros(8 * nObs); bufW0 = gpu.zeros(4 * nObs)
             // structure of S (6×6 blocks, lower triangle, block columns): column a - rows a, images cf > a sharing a point, lens;
             // parallel over columns (a track may contain the same image twice - then it is the diagonal block, no separate pair)
-            var col = [[Int32]](repeating: [], count: nCam)
-            let T = 16, chunkC = (nCam + T - 1) / T, cOffL = cOff
-            col.withUnsafeMutableBufferPointer { cp in ocS.withUnsafeBufferPointer { oc in opS.withUnsafeBufferPointer { op in
-            pCnt.withUnsafeBufferPointer { pOff in pObs.withUnsafeBufferPointer { pO in
+            var col = [[Int32]](repeating: [], count: nCam)                    // col[a]: images > a sharing a point with a (sorted, unique)
+            let T = 16, chunkC = (nCam + T - 1) / T, camStartL = camStart
+            col.withUnsafeMutableBufferPointer { cp in obsCam.withUnsafeBufferPointer { oc in obsPt.withUnsafeBufferPointer { op in
+            ptStart.withUnsafeBufferPointer { pOff in ptObs.withUnsafeBufferPointer { pO in
                 DispatchQueue.concurrentPerform(iterations: T) { t in
-                    var tmp = [Int32]()
+                    var others = [Int32]()
                     for a in min(nCam, t * chunkC)..<min(nCam, (t + 1) * chunkC) {
-                        tmp.removeAll(keepingCapacity: true)
-                        for o in Int(cOffL[a])..<Int(cOffL[a + 1]) { let q = Int(op[o])
-                            for e in Int(pOff[q])..<Int(pOff[q + 1]) { let cf = Int32(oc[Int(pO[e])]); if cf > Int32(a) { tmp.append(cf) } } }
-                        tmp.sort(); var u = [Int32](); u.reserveCapacity(tmp.count); var last: Int32 = -1
-                        for v in tmp where v != last { u.append(v); last = v }
-                        cp[a] = u
+                        others.removeAll(keepingCapacity: true)
+                        for o in Int(camStartL[a])..<Int(camStartL[a + 1]) {
+                            let q = Int(op[o])
+                            for e in Int(pOff[q])..<Int(pOff[q + 1]) { let otherCam = Int32(oc[Int(pO[e])]); if otherCam > Int32(a) { others.append(otherCam) } }
+                        }
+                        others.sort(); var unique = [Int32](); unique.reserveCapacity(others.count); var last: Int32 = -1
+                        for v in others where v != last { unique.append(v); last = v }
+                        cp[a] = unique
                     }
                 }
             } } } } }
+            // block column a: diagonal block, blocks of col[a], lens block (row nCam); last column: the lens diagonal block
             colStart = [0]
             for a in 0..<nCam { rowIdx.append(Int32(a)); rowIdx += col[a]; rowIdx.append(Int32(nCam)); colStart.append(rowIdx.count) }
             rowIdx.append(Int32(nCam)); colStart.append(rowIdx.count)
         }
 
+        /// Kernel parameters (the Par struct of the Metal source).
         func par(mu: Float, rotFixed: Bool, jac: Bool, o: Opts) -> Data {
             var p = [UInt32(nObs), UInt32(nPt), UInt32(nCam)].withUnsafeBytes { Data($0) }
             withUnsafeBytes(of: o.delta) { p.append(contentsOf: $0) }; withUnsafeBytes(of: mu) { p.append(contentsOf: $0) }
@@ -301,8 +322,9 @@ enum BA {
             let J = bufJ.contents().assumingMemoryBound(to: Float.self), Rb = bufR.contents().assumingMemoryBound(to: Float.self)
             let Wb = bufW.contents().assumingMemoryBound(to: Float.self)
             let nb = rowIdx.count, nv = 6 * nCam + 6, T = 16, tA0 = Date()
-            let dampP = { (d: Double) in mu * min(max(d, 1e-6), 1e32) }
-            // phase 1: points
+            let dampP = { (d: Double) in mu * min(max(d, 1e-6), 1e32) }        // LM damping of a diagonal entry d
+            // phase 1: points. Per point p: Hi = Hpp⁻¹ (3×3), Hg = Hpp⁻¹ g, QH = Q Hpp⁻¹ with Q = Σ w Jiᵀ Jp (lens × point, 6×3);
+            // okP = Hpp invertible. lensS/lensB: per-task partial sums of the points' contribution to the lens block and right-hand side.
             var Hi = [Double](repeating: 0, count: 9 * nPt), Hg = [Double](repeating: 0, count: 3 * nPt), QH = [Double](repeating: 0, count: 18 * nPt)
             var okP = [Bool](repeating: false, count: nPt), lensS = [Double](repeating: 0, count: 36 * T), lensB = [Double](repeating: 0, count: 6 * T)
             let chunkP = (nPt + T - 1) / T
@@ -344,7 +366,8 @@ enum BA {
                     }
                 }
             } } } } } } } } }
-            // phase 2: image columns
+            // phase 2: image columns. V: values of the block-sparse S (36 per block, column-major within a block), b: right-hand side,
+            // D: diag JᵀJ for damping; lensD/lensB2/lensS2: per-task partial sums for the lens rows.
             var V = [Double](repeating: 0, count: 36 * nb), b = [Double](repeating: 0, count: nv), D = [Double](repeating: 0, count: nv)
             var lensD = [Double](repeating: 0, count: 6 * T), lensB2 = [Double](repeating: 0, count: 6 * T), lensS2 = [Double](repeating: 0, count: 36 * T)
             let chunkC = (nCam + T - 1) / T
@@ -357,7 +380,7 @@ enum BA {
                 DispatchQueue.concurrentPerform(iterations: T) { t in
                     var BH = [Double](repeating: 0, count: 18)
                     for a in min(nCam, t * chunkC)..<min(nCam, (t + 1) * chunkC) {
-                        let dpos = cst[a], kpos = cst[a + 1] - 1
+                        let diagPos = cst[a], lensPos = cst[a + 1] - 1                  // block positions: (a, a) and (lens, a)
                         for o in Int(cOff[a])..<Int(cOff[a + 1]) {
                             let w = Double(Wb[o]); if w == 0 { continue }
                             let j = J + 30 * o, p = Int(op[o]), Bo = bob + 18 * o
@@ -368,8 +391,8 @@ enum BA {
                                     bp[6 * a + m] -= w * jc * r; lb2[6 * t + m] -= w * ji * r
                                     dpp[6 * a + m] += w * jc * jc; ldp[6 * t + m] += w * ji * ji
                                     for n in 0..<6 {
-                                        vp[36 * dpos + 6 * n + m] += w * jc * Double(j[6 * k + n])
-                                        vp[36 * kpos + 6 * n + m] += w * ji * Double(j[6 * k + n])
+                                        vp[36 * diagPos + 6 * n + m] += w * jc * Double(j[6 * k + n])
+                                        vp[36 * lensPos + 6 * n + m] += w * ji * Double(j[6 * k + n])
                                         ls2[36 * t + 6 * n + m] += w * ji * Double(j[18 + 6 * k + n])
                                     }
                                 }
@@ -379,15 +402,15 @@ enum BA {
                             for m in 0..<6 {
                                 for q in 0..<3 { BH[3 * m + q] = Bo[3 * m] * H[q] + Bo[3 * m + 1] * H[3 + q] + Bo[3 * m + 2] * H[6 + q] }
                                 bp[6 * a + m] += Bo[3 * m] * hg[0] + Bo[3 * m + 1] * hg[1] + Bo[3 * m + 2] * hg[2]
-                                for n in 0..<6 { vp[36 * kpos + 6 * n + m] -= qh[3 * m] * Bo[3 * n] + qh[3 * m + 1] * Bo[3 * n + 1] + qh[3 * m + 2] * Bo[3 * n + 2] }
+                                for n in 0..<6 { vp[36 * lensPos + 6 * n + m] -= qh[3 * m] * Bo[3 * n] + qh[3 * m + 1] * Bo[3 * n + 1] + qh[3 * m + 2] * Bo[3 * n + 2] }
                             }
                             // blocks (cf, a) for track observations f with image cf >= a (cf == a: diagonal block, also f == o)
                             for e in Int(pOff[p])..<Int(pOff[p + 1]) {
                                 let f = Int(pObs[e]), cf = Int(oc[f]); if cf < a { continue }
                                 if Wb[f] == 0 { continue }
                                 let Bf = bob + 18 * f
-                                var pos = dpos
-                                if cf != a {
+                                var pos = diagPos
+                                if cf != a {                                     // binary search for row cf among column a's off-diagonal blocks
                                     var lo = cst[a] + 1, hi = cst[a + 1] - 2
                                     while lo < hi { let mid = (lo + hi) / 2; if rix[mid] < Int32(cf) { lo = mid + 1 } else { hi = mid } }
                                     pos = lo
@@ -399,12 +422,17 @@ enum BA {
                     }
                 }
             } } } } } } } } } } } } } } } }
-            for t in 0..<T { for m in 0..<6 { b[nv - 6 + m] += lensB2[6 * t + m] + lensB[6 * t + m]; D[nv - 6 + m] += lensD[6 * t + m]
-                for n in 0..<6 { V[36 * (nb - 1) + 6 * n + m] += lensS2[36 * t + 6 * n + m] + lensS[36 * t + 6 * n + m] } } }
-            // damping, fixed dimensions
+            // add the per-task lens partial sums (in task order) to the lens rows and the lens diagonal block (the last block)
+            for t in 0..<T {
+                for m in 0..<6 {
+                    b[nv - 6 + m] += lensB2[6 * t + m] + lensB[6 * t + m]; D[nv - 6 + m] += lensD[6 * t + m]
+                    for n in 0..<6 { V[36 * (nb - 1) + 6 * n + m] += lensS2[36 * t + 6 * n + m] + lensS[36 * t + 6 * n + m] }
+                }
+            }
+            // damping, fixed dimensions (entry 7 m of a 6×6 block is diagonal entry m; fixed dimensions become identity rows)
             for a in 0...nCam {
-                let dpos = colStart[a]
-                for m in 0..<6 { V[36 * dpos + 7 * m] += dampP(D[6 * a + m]) }
+                let diagPos = colStart[a]
+                for m in 0..<6 { V[36 * diagPos + 7 * m] += dampP(D[6 * a + m]) }
                 for pos in colStart[a]..<colStart[a + 1] {
                     let r = Int(rowIdx[pos])
                     for m in 0..<6 { for n in 0..<6 where !mask[6 * r + m] || !mask[6 * a + n] { V[36 * pos + 6 * n + m] = 0 } }
@@ -414,11 +442,18 @@ enum BA {
             for i in 0..<nv where !mask[i] { b[i] = 0 }
             // Jacobi scaling (like Ceres jacobi_scaling): S' = D S D, D = 1 / √diag S - otherwise focal length, distortion
             // and rotations differ by orders of magnitude and Cholesky in double loses definiteness
-            var sc = [Double](repeating: 1, count: nv)
-            for a in 0...nCam { let dpos = colStart[a]; for m in 0..<6 { let d = V[36 * dpos + 7 * m]; sc[6 * a + m] = d > 0 ? 1 / d.squareRoot() : 1 } }
-            for a in 0...nCam { for pos in colStart[a]..<colStart[a + 1] { let r = Int(rowIdx[pos])
-                for m in 0..<6 { for n in 0..<6 { V[36 * pos + 6 * n + m] *= sc[6 * r + m] * sc[6 * a + n] } } } }
-            for i in 0..<nv { b[i] *= sc[i] }
+            var jacobiScale = [Double](repeating: 1, count: nv)
+            for a in 0...nCam {
+                let diagPos = colStart[a]
+                for m in 0..<6 { let d = V[36 * diagPos + 7 * m]; jacobiScale[6 * a + m] = d > 0 ? 1 / d.squareRoot() : 1 }
+            }
+            for a in 0...nCam {
+                for pos in colStart[a]..<colStart[a + 1] {
+                    let r = Int(rowIdx[pos])
+                    for m in 0..<6 { for n in 0..<6 { V[36 * pos + 6 * n + m] *= jacobiScale[6 * r + m] * jacobiScale[6 * a + n] } }
+                }
+            }
+            for i in 0..<nv { b[i] *= jacobiScale[i] }
             let tF0 = Date()
             // sparse Cholesky
             var x = [Double](repeating: 0, count: nv)
@@ -437,7 +472,7 @@ enum BA {
             } } }
             if BA.debug { print(String(format: "      assembly %.2f s, factorization+solve %.2f s", tF0.timeIntervalSince(tA0), Date().timeIntervalSince(tF0))) }
             if !ok || x.contains(where: { !$0.isFinite }) { return nil }
-            for i in 0..<nv { x[i] *= sc[i] }
+            for i in 0..<nv { x[i] *= jacobiScale[i] }
             // points: δp = -Hpp⁻¹ g - Hpp⁻¹ Σ w Jpᵀ (Jc δc + Ji δK)
             var dp = [Double](repeating: 0, count: 3 * nPt)
             dp.withUnsafeMutableBufferPointer { dpp in Hi.withUnsafeBufferPointer { hip in Hg.withUnsafeBufferPointer { hgp in okP.withUnsafeBufferPointer { okp in
@@ -470,18 +505,21 @@ enum BA {
             // translation coordinate with the largest baseline component is fixed (translation of T1 · T2⁻¹)
             for k in 0..<6 { mask[6 * fixed + k] = false }
             for j in 0..<nCam where j != fixed {
-                var base = [Double](repeating: 0, count: 3)
+                var baseline = [Double](repeating: 0, count: 3)                // t_fixed - R_fixed R_jᵀ t_j
                 for a in 0..<3 {
                     var s = td[3 * fixed + a]
-                    for b in 0..<3 { var rr = 0.0; for k in 0..<3 { rr += Rd[9 * fixed + 3 * a + k] * Rd[9 * j + 3 * b + k] }; s -= rr * td[3 * j + b] }
-                    base[a] = s
+                    for b in 0..<3 {
+                        var RRt = 0.0; for k in 0..<3 { RRt += Rd[9 * fixed + 3 * a + k] * Rd[9 * j + 3 * b + k] }   // (R_fixed R_jᵀ)[a][b]
+                        s -= RRt * td[3 * j + b]
+                    }
+                    baseline[a] = s
                 }
-                let am = (0..<3).max { abs(base[$0]) < abs(base[$1]) }!
-                if abs(base[am]) > 1e-9 { mask[6 * j + 3 + am] = false; break }
+                let axis = (0..<3).max { abs(baseline[$0]) < abs(baseline[$1]) }!
+                if abs(baseline[axis]) > 1e-9 { mask[6 * j + 3 + axis] = false; break }
             }
             if rotFixed { for i in 0..<nCam { for k in 0..<3 { mask[6 * i + k] = false } } }
             if !o.refineK { for k in 0..<6 { mask[6 * nCam + k] = false } }
-            var radius = 1e4, vfac = 2.0, it = 0, cgTotal = 0, needLin = true, cost0 = 0.0, first = -1.0, tPre = 0.0, tCG = 0.0
+            var radius = 1e4, decreaseFactor = 2.0, it = 0, cgTotal = 0, needLin = true, cost0 = 0.0, first = -1.0, tPre = 0.0, tCG = 0.0
             while it < o.maxIter {
                 it += 1
                 let mu = Float(1 / radius), tl0 = Date()
@@ -493,7 +531,7 @@ enum BA {
                 }
                 let tc0 = Date(); tPre += tc0.timeIntervalSince(tl0)
                 guard let (x, dpD) = directStep(mu: Double(mu), mask: mask) else {
-                    radius /= vfac; vfac *= 2; if radius < 1e-32 { break }; continue
+                    radius /= decreaseFactor; decreaseFactor *= 2; if radius < 1e-32 { break }; continue
                 }
                 tCG += Date().timeIntervalSince(tc0)
                 let xv = bufXv.contents().assumingMemoryBound(to: Float.self); for i in 0..<nv { xv[i] = Float(x[i]) }
@@ -505,7 +543,7 @@ enum BA {
                     for k in 0..<3 { t1[3 * i + k] += x[6 * i + 3 + k] }
                 }
                 for i in 0..<(3 * nPt) { X1[i] += dpD[i] }
-                let ki = [0, 1, 4, 5, 6, 7]; for k in 0..<6 { K1[ki[k]] += x[nv - 6 + k] }
+                let lensParam = [0, 1, 4, 5, 6, 7]; for k in 0..<6 { K1[lensParam[k]] += x[nv - 6 + k] }   // fx, fy, k1, k2, p1, p2 (cx, cy fixed)
                 upload(R1, t1, X1)
                 let cost1 = evalCost(K1, par(mu: mu, rotFixed: rotFixed, jac: false, o: o))
                 // predicted decrease at the linearization point (R0, W0; J untouched by evaluating the candidate)
@@ -515,11 +553,11 @@ enum BA {
                 if rho > 1e-3 {
                     let dec = cost0 - cost1
                     R = R1; t = t1; X = X1; K = K1; needLin = true
-                    radius = min(1e16, radius / max(1.0 / 3, 1 - pow(2 * rho - 1, 3))); vfac = 2
+                    radius = min(1e16, radius / max(1.0 / 3, 1 - pow(2 * rho - 1, 3))); decreaseFactor = 2
                     if dec <= o.ftol * cost0 { cost0 = cost1; break }
                     cost0 = cost1
                 } else {
-                    radius /= vfac; vfac *= 2
+                    radius /= decreaseFactor; decreaseFactor *= 2
                     upload(R, t, X); _ = evalCost(K, par(mu: mu, rotFixed: rotFixed, jac: true, o: o))   // restore the linearization
                     if radius < 1e-32 { break }
                 }
@@ -554,14 +592,15 @@ enum BA {
         let k1 = K[4], k2 = K[5], p1 = K[6], p2 = K[7], x0 = (px.0 - K[2]) / K[0], y0 = (px.1 - K[3]) / K[1]
         var u = x0, v = y0
         for _ in 0..<100 {
+            // (du, dv) = distortion offset d(u, v); j = Jacobian of (u, v) + d(u, v)
             let r2 = u * u + v * v, rad = k1 * r2 + k2 * r2 * r2, dr = 2 * k1 + 4 * k2 * r2
             let du = u * rad + 2 * p1 * u * v + p2 * (r2 + 2 * u * u), dv = v * rad + 2 * p2 * u * v + p1 * (r2 + 2 * v * v)
             let j00 = 1 + rad + u * u * dr + 2 * p1 * v + 6 * p2 * u, j01 = u * v * dr + 2 * p1 * u + 2 * p2 * v
             let j10 = u * v * dr + 2 * p2 * v + 2 * p1 * u, j11 = 1 + rad + v * v * dr + 2 * p2 * u + 6 * p1 * v
-            let fx = u + du - x0, fy = v + dv - y0, det = j00 * j11 - j01 * j10
-            var sx = (j11 * fx - j01 * fy) / det, sy = (-j10 * fx + j00 * fy) / det
-            let rad2 = max((u * u + v * v) * 0.01, 0.01), n2 = sx * sx + sy * sy
-            if n2 > rad2 { let k = (rad2 / n2).squareRoot(); sx *= k; sy *= k }
+            let resX = u + du - x0, resY = v + dv - y0, det = j00 * j11 - j01 * j10
+            var sx = (j11 * resX - j01 * resY) / det, sy = (-j10 * resX + j00 * resY) / det   // Newton step j⁻¹ res
+            let maxStepSq = max((u * u + v * v) * 0.01, 0.01), stepSq = sx * sx + sy * sy
+            if stepSq > maxStepSq { let k = (maxStepSq / stepSq).squareRoot(); sx *= k; sy *= k }
             u -= sx; v -= sy
             if sx * sx + sy * sy < 1e-10 { return (u, v) }
         }
@@ -575,12 +614,19 @@ enum BA {
         for (id, im) in m.images { R[id] = rot(im.q); und[id] = im.xy.map { undistort(m.K, $0) } }
         for pid in Array(m.points.keys) {
             var p = m.points[pid]!; var keep = [(UInt32, UInt32)](), del = [(UInt32, UInt32)](), errs = 0.0
-            if p.track.count < 2 { removed += p.track.count; for (img, idx) in p.track { m.images[img]!.pid[Int(idx)] = -1 }; m.points[pid] = nil; continue }
+            if p.track.count < 2 {
+                removed += p.track.count
+                for (img, idx) in p.track { m.images[img]!.pid[Int(idx)] = -1 }
+                m.points[pid] = nil; continue
+            }
             for (img, idx) in p.track {
                 let Rm = R[img]!, t = m.images[img]!.t
                 let Xc = (0..<3).map { Rm[3 * $0] * p.X[0] + Rm[3 * $0 + 1] * p.X[1] + Rm[3 * $0 + 2] * p.X[2] + t[$0] }
                 var e = Double.infinity
-                if Xc[2] >= 1e-12, let c = und[img]![Int(idx)] { e = ((Xc[0] / Xc[2] - c.0) * (Xc[0] / Xc[2] - c.0) + (Xc[1] / Xc[2] - c.1) * (Xc[1] / Xc[2] - c.1)).squareRoot() }
+                if Xc[2] >= 1e-12, let c = und[img]![Int(idx)] {
+                    let dx = Xc[0] / Xc[2] - c.0, dy = Xc[1] / Xc[2] - c.1          // in normalized image coordinates
+                    e = (dx * dx + dy * dy).squareRoot()
+                }
                 if e > maxN { del.append((img, idx)) } else { keep.append((img, idx)); errs += e }
             }
             if del.count >= p.track.count - 1 {
@@ -596,11 +642,15 @@ enum BA {
     /// Like Reconstruction::Normalize (extent 10, percentiles 0.1-0.9 of camera centers): X' = s (X - c), t' = s t + s R c.
     static func normalize(_ m: inout Model) {
         let ids = m.images.keys.sorted(); if ids.count < 2 { return }
-        var co = [[Double]](repeating: [], count: 3)
-        for id in ids { let im = m.images[id]!, R = rot(im.q); for k in 0..<3 { co[k].append(-(R[k] * im.t[0] + R[3 + k] * im.t[1] + R[6 + k] * im.t[2])) } }
-        let e = ids.count - 1, lo = min(e, Int(floor(0.1 * Double(e)))), hi = min(e, Int(ceil(0.9 * Double(e))))
+        var centerCoord = [[Double]](repeating: [], count: 3)                 // centerCoord[k] = k-th coordinate of every camera center
+        for id in ids {
+            let im = m.images[id]!, R = rot(im.q)
+            for k in 0..<3 { centerCoord[k].append(-(R[k] * im.t[0] + R[3 + k] * im.t[1] + R[6 + k] * im.t[2])) }   // C = -Rᵀ t
+        }
+        let last = ids.count - 1, lo = min(last, Int(floor(0.1 * Double(last)))), hi = min(last, Int(ceil(0.9 * Double(last))))
+        // per axis: c = mean of the 10-90 % percentile range, d2 = squared extent of that range
         var c = [0.0, 0, 0], d2 = 0.0
-        for k in 0..<3 { let v = co[k].sorted(); c[k] = v[lo...hi].reduce(0, +) / Double(hi - lo + 1); d2 += (v[hi] - v[lo]) * (v[hi] - v[lo]) }
+        for k in 0..<3 { let v = centerCoord[k].sorted(); c[k] = v[lo...hi].reduce(0, +) / Double(hi - lo + 1); d2 += (v[hi] - v[lo]) * (v[hi] - v[lo]) }
         let s = d2 > 0 ? 10 / d2.squareRoot() : 1
         for id in ids {
             let R = rot(m.images[id]!.q), t = m.images[id]!.t
@@ -616,7 +666,10 @@ enum BA {
         let cmin = cos(minDeg * .pi / 180); var removed = 0
         for pid in Array(m.points.keys) {
             let p = m.points[pid]!
-            let rays = p.track.map { (img, _) -> [Double] in let c = C[img]!, d = (0..<3).map { p.X[$0] - c[$0] }, n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).squareRoot(); return d.map { $0 / n } }
+            let rays = p.track.map { (img, _) -> [Double] in                 // unit directions from each camera center to the point
+                let c = C[img]!, d = (0..<3).map { p.X[$0] - c[$0] }, n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).squareRoot()
+                return d.map { $0 / n }
+            }
             var ok = false
             // like CalculateTriangulationAngle: min(angle, π - angle) - too small also for nearly opposite rays
             outer: for a in 0..<rays.count { for b in (a + 1)..<rays.count {
@@ -642,20 +695,21 @@ enum BA {
             print(String(format: "  %@: %d images, %d points, %d observations; cost %.4g -> %.4g, LM %d, CG %d; %.1f s",
                          tag, pr.nCam, pr.nPt, pr.nObs, c0, c1, it, cg, Date().timeIntervalSince(t)))
         }
-        var ite = 0
-        while ite < NUM_ITER {
-            try lm(true, "BA \(ite + 1)/\(NUM_ITER) fixed rotations")
-            try lm(false, "BA \(ite + 1)/\(NUM_ITER) everything")
+        var iter = 0
+        while iter < NUM_ITER {
+            try lm(true, "BA \(iter + 1)/\(NUM_ITER) fixed rotations")
+            try lm(false, "BA \(iter + 1)/\(NUM_ITER) everything")
             normalize(&m)
-            var status = true, filtered = 0
-            while status && ite < NUM_ITER {
-                let scaling = Double(max(3 - ite, 1))
+            // reject with a threshold shrinking per iteration; re-run BA as soon as more than 0.1 % of the points were affected
+            var fewRejected = true, filtered = 0
+            while fewRejected && iter < NUM_ITER {
+                let scaling = Double(max(3 - iter, 1))
                 filtered += filterReproj(&m, scaling * MAX_NORM_ERR)
-                if Double(filtered) > 1e-3 * Double(m.points.count) { status = false } else { ite += 1 }
+                if Double(filtered) > 1e-3 * Double(m.points.count) { fewRejected = false } else { iter += 1 }
             }
             print("  rejected observations: \(filtered)")
-            if status { print("  less than 0.1 % rejected - done"); break }
-            ite += 1
+            if fewRejected { print("  less than 0.1 % rejected - done"); break }
+            iter += 1
         }
         let a = filterReproj(&m, MAX_NORM_ERR), b = filterAngle(&m, MIN_TRI_DEG)
         print("  final rejection: observations \(a), points with small angle \(b); \(m.points.count) points remain")
@@ -694,12 +748,13 @@ enum BA {
         func gauss() -> Double { (-2 * log(max(u(), 1e-12))).squareRoot() * cos(2 * .pi * u()) }
         var Rs = [[Double]](), ts = [[Double]]()
         for k in 0..<nc {
+            // camera center C on a half circle; look-at rotation with rows x (right), y = z × x, z (towards the origin)
             let a = 2 * Double.pi * Double(k) / Double(nc) * 0.5, C = [4 * sin(a), 0.3 * sin(3 * a), -4 * cos(a)]
-            let z = C.map { -$0 / 4.0 }, zn = (z[0] * z[0] + z[1] * z[1] + z[2] * z[2]).squareRoot(), zz = z.map { $0 / zn }
-            let up = [0.0, 1, 0], xx0 = [up[1] * zz[2] - up[2] * zz[1], up[2] * zz[0] - up[0] * zz[2], up[0] * zz[1] - up[1] * zz[0]]
-            let xn = (xx0[0] * xx0[0] + xx0[1] * xx0[1] + xx0[2] * xx0[2]).squareRoot(), xx = xx0.map { $0 / xn }
-            let yy = [zz[1] * xx[2] - zz[2] * xx[1], zz[2] * xx[0] - zz[0] * xx[2], zz[0] * xx[1] - zz[1] * xx[0]]
-            let R = xx + yy + zz, t = (0..<3).map { r in -(R[3 * r] * C[0] + R[3 * r + 1] * C[1] + R[3 * r + 2] * C[2]) }
+            let z = C.map { -$0 / 4.0 }, zn = (z[0] * z[0] + z[1] * z[1] + z[2] * z[2]).squareRoot(), axisZ = z.map { $0 / zn }
+            let up = [0.0, 1, 0], x0 = [up[1] * axisZ[2] - up[2] * axisZ[1], up[2] * axisZ[0] - up[0] * axisZ[2], up[0] * axisZ[1] - up[1] * axisZ[0]]
+            let xn = (x0[0] * x0[0] + x0[1] * x0[1] + x0[2] * x0[2]).squareRoot(), axisX = x0.map { $0 / xn }
+            let axisY = [axisZ[1] * axisX[2] - axisZ[2] * axisX[1], axisZ[2] * axisX[0] - axisZ[0] * axisX[2], axisZ[0] * axisX[1] - axisZ[1] * axisX[0]]
+            let R = axisX + axisY + axisZ, t = (0..<3).map { r in -(R[3 * r] * C[0] + R[3 * r + 1] * C[1] + R[3 * r + 2] * C[2]) }
             Rs.append(R); ts.append(t)
             m.images[UInt32(k + 1)] = Img(q: quat(R), t: t, cam: 1, name: "s\(k)", xy: [], pid: [])
         }

@@ -32,14 +32,15 @@ enum Colmap {
         }
     }
 
+    /// Sequential reader of a COLMAP binary file.
     struct Reader {
-        let d: Data; var o = 0
+        let data: Data; var offset = 0
         init(_ path: String) throws {
             guard let x = FileManager.default.contents(atPath: path) else { throw Fail("missing \(path)") }
-            d = x
+            data = x
         }
         mutating func get<T>(_: T.Type) -> T {
-            let v = d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: o, as: T.self) }; o += MemoryLayout<T>.size; return v
+            let v = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: T.self) }; offset += MemoryLayout<T>.size; return v
         }
         mutating func str() -> String {
             var b = [UInt8]()
@@ -48,13 +49,15 @@ enum Colmap {
         }
     }
 
+    static let SIMPLE_PINHOLE: Int32 = 0, OPENCV: Int32 = 4                 // COLMAP camera model ids
+
     static func load(_ dir: String) throws -> Model {
         var m = Model()
         var r = try Reader("\(dir)/cameras.bin")
-        let nparams: [Int32: Int] = [0: 3, 1: 4, 2: 4, 3: 5, 4: 8, 5: 8, 6: 12, 7: 5, 8: 4, 9: 5, 10: 12]
+        let paramCount: [Int32: Int] = [0: 3, 1: 4, 2: 4, 3: 5, 4: 8, 5: 8, 6: 12, 7: 5, 8: 4, 9: 5, 10: 12]   // per camera model id
         for _ in 0..<r.get(UInt64.self) {
             let id = r.get(UInt32.self), model = r.get(Int32.self), w = r.get(UInt64.self), h = r.get(UInt64.self)
-            m.cameras[id] = Camera(model: model, w: w, h: h, params: (0..<nparams[model]!).map { _ in r.get(Double.self) })
+            m.cameras[id] = Camera(model: model, w: w, h: h, params: (0..<paramCount[model]!).map { _ in r.get(Double.self) })
         }
         r = try Reader("\(dir)/images.bin")
         for _ in 0..<r.get(UInt64.self) {
@@ -64,20 +67,25 @@ enum Colmap {
             var xy = [(Double, Double)](), pid = [Int64]()
             xy.reserveCapacity(n); pid.reserveCapacity(n)
             for _ in 0..<n { let x = r.get(Double.self), y = r.get(Double.self); xy.append((x, y)); pid.append(r.get(Int64.self)) }
-            if let c = m.cameras[cam], c.model == 4 {                        // OPENCV: observations in the undistorted image (lens f, cx, cy)
-                let p = c.params, fn = (p[0] + p[1]) / 2
-                xy = xy.map { let (x, y) = undistortNorm((($0.0 - p[2]) / p[0], ($0.1 - p[3]) / p[1]), p); return (fn * x + p[2], fn * y + p[3]) }
+            if let c = m.cameras[cam], c.model == OPENCV {                   // observations moved to the undistorted image (lens f, cx, cy)
+                let p = c.params, fMean = (p[0] + p[1]) / 2
+                xy = xy.map { pixel in
+                    let distorted = ((pixel.0 - p[2]) / p[0], (pixel.1 - p[3]) / p[1])
+                    let (x, y) = undistortNorm(distorted, p)
+                    return (fMean * x + p[2], fMean * y + p[3])
+                }
             }
             m.images[id] = Image(id: id, q: q, t: t, cam: cam, name: name, xy: xy, pid: pid)
         }
-        for (id, c) in m.cameras where c.model == 4 {
-            m.cameras[id] = Camera(model: 0, w: c.w, h: c.h, params: [(c.params[0] + c.params[1]) / 2, c.params[2], c.params[3]], dist: c.params)
+        for (id, c) in m.cameras where c.model == OPENCV {
+            let fMean = (c.params[0] + c.params[1]) / 2
+            m.cameras[id] = Camera(model: SIMPLE_PINHOLE, w: c.w, h: c.h, params: [fMean, c.params[2], c.params[3]], dist: c.params)
         }
         r = try Reader("\(dir)/points3D.bin")
         for _ in 0..<r.get(UInt64.self) {
             let id = Int64(r.get(UInt64.self)); let x = r.get(Double.self), y = r.get(Double.self), z = r.get(Double.self)
-            r.o += 3 + 8                                                        // color (3 bytes), error (double)
-            let tl = Int(r.get(UInt64.self)); r.o += tl * 8                     // track: (image_id, point2D_idx)
+            r.offset += 3 + 8                                                   // skip color (3 bytes), error (double)
+            let trackLength = Int(r.get(UInt64.self)); r.offset += trackLength * 8   // skip track: (image_id, point2D_idx)
             m.points[id] = (x, y, z)
         }
         return m
@@ -100,25 +108,28 @@ enum Colmap {
     /// Image undistortion (W×H of this camera or downscaled by s): output pixel -> lens f, cx, cy -> distortion -> source
     /// pixel (COLMAP convention: pixel center +0.5). nearest: masks; outside the image / outside rows (bands): 0, valid = false.
     static func undistort(_ im: Image8, _ p: [Double], s: Double, rows: (Int, Int), nearest: Bool) -> (Image8, [Bool]) {
-        let W = im.w, H = im.h, c = im.c, fn = (p[0] + p[1]) / 2 * s, cx = p[2] * s, cy = p[3] * s
+        let W = im.w, H = im.h, c = im.c, fMean = (p[0] + p[1]) / 2 * s, cx = p[2] * s, cy = p[3] * s
         var out = Image8(w: W, h: H, c: c), ok = [Bool](repeating: false, count: W * H)
-        let r0 = Double(rows.0), r1 = Double(rows.1) - 1
-        out.px.withUnsafeMutableBufferPointer { op in ok.withUnsafeMutableBufferPointer { okp in im.px.withUnsafeBufferPointer { ip in
+        let firstRow = Double(rows.0), lastRow = Double(rows.1) - 1
+        out.px.withUnsafeMutableBufferPointer { dstPx in ok.withUnsafeMutableBufferPointer { okPx in im.px.withUnsafeBufferPointer { srcPx in
             DispatchQueue.concurrentPerform(iterations: H) { j in
                 for i in 0..<W {
-                    let (xd, yd) = distortNorm(((Double(i) + 0.5 - cx) / fn, (Double(j) + 0.5 - cy) / fn), p)
-                    let us = p[0] * s * xd + cx - 0.5, vs = p[1] * s * yd + cy - 0.5
-                    guard us >= 0, us <= Double(W - 1), vs >= r0, vs <= r1 else { continue }
-                    okp[j * W + i] = true
+                    let (xd, yd) = distortNorm(((Double(i) + 0.5 - cx) / fMean, (Double(j) + 0.5 - cy) / fMean), p)
+                    let us = p[0] * s * xd + cx - 0.5, vs = p[1] * s * yd + cy - 0.5   // source pixel (0-based)
+                    guard us >= 0, us <= Double(W - 1), vs >= firstRow, vs <= lastRow else { continue }
+                    okPx[j * W + i] = true
+                    let dst = (j * W + i) * c
                     if nearest {
-                        let q = (Int(vs.rounded()) * W + Int(us.rounded())) * c
-                        for k in 0..<c { op[(j * W + i) * c + k] = ip[q + k] }
+                        let src = (Int(vs.rounded()) * W + Int(us.rounded())) * c
+                        for k in 0..<c { dstPx[dst + k] = srcPx[src + k] }
                     } else {
                         let x0 = min(Int(us), W - 2), y0 = min(Int(vs), H - 2), ax = us - Double(x0), ay = vs - Double(y0)
+                        let src00 = (y0 * W + x0) * c, src01 = (y0 * W + x0 + 1) * c, src10 = ((y0 + 1) * W + x0) * c, src11 = ((y0 + 1) * W + x0 + 1) * c
                         for k in 0..<c {
-                            let a = Double(ip[(y0 * W + x0) * c + k]), b = Double(ip[(y0 * W + x0 + 1) * c + k])
-                            let d = Double(ip[((y0 + 1) * W + x0) * c + k]), e = Double(ip[((y0 + 1) * W + x0 + 1) * c + k])
-                            op[(j * W + i) * c + k] = UInt8(max(0, min(255, ((a * (1 - ax) + b * ax) * (1 - ay) + (d * (1 - ax) + e * ax) * ay).rounded())))
+                            let p00 = Double(srcPx[src00 + k]), p01 = Double(srcPx[src01 + k])
+                            let p10 = Double(srcPx[src10 + k]), p11 = Double(srcPx[src11 + k])
+                            let value = ((p00 * (1 - ax) + p01 * ax) * (1 - ay) + (p10 * (1 - ax) + p11 * ax) * ay).rounded()
+                            dstPx[dst + k] = UInt8(max(0, min(255, value)))
                         }
                     }
                 }
@@ -139,53 +150,57 @@ enum Colmap {
     }
 
     static func run(D: String) throws {
-        let O = "\(D)/colmap", fm = FileManager.default, t0 = Date()
+        let colmapDir = "\(D)/colmap", fm = FileManager.default, t0 = Date()
         func log(_ s: String) { print("\(s); \(Int(Date().timeIntervalSince(t0))) s") }
         var video = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/video.json"))) as! [String: Any]
-        let fr = video["frames"] as! [[String: Any]]
-        let key = try JSONDecoder().decode(Masks.Keyframes.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/keyframes.json"))).key
-        if fm.fileExists(atPath: O) { try fm.removeItem(atPath: O) }
-        try fm.createDirectory(atPath: "\(O)/images", withIntermediateDirectories: true); try fm.createDirectory(atPath: "\(O)/masks", withIntermediateDirectories: true)
+        let frames = video["frames"] as! [[String: Any]]
+        let keyframes = try JSONDecoder().decode(Masks.Keyframes.self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/keyframes.json"))).key
+        if fm.fileExists(atPath: colmapDir) { try fm.removeItem(atPath: colmapDir) }
+        try fm.createDirectory(atPath: "\(colmapDir)/images", withIntermediateDirectories: true); try fm.createDirectory(atPath: "\(colmapDir)/masks", withIntermediateDirectories: true)
         let W = video["width"] as! Int, H = video["height"] as! Int
-        for k in key {
-            let n = fr[k]["file"] as! String
-            try fm.createSymbolicLink(atPath: "\(O)/images/\(n)", withDestinationPath: URL(fileURLWithPath: "\(D)/video/\(n)").standardizedFileURL.path)
-            let m = try Image8.read("\(D)/masks/\(n.dropLast(4)).png", channels: 1)  // as in COLMAP: black = skip (mask: 0 = person / band)
+        for k in keyframes {
+            let file = frames[k]["file"] as! String
+            try fm.createSymbolicLink(atPath: "\(colmapDir)/images/\(file)", withDestinationPath: URL(fileURLWithPath: "\(D)/video/\(file)").standardizedFileURL.path)
+            let mask = try Image8.read("\(D)/masks/\(file.dropLast(4)).png", channels: 1)  // as in COLMAP: black = skip (mask: 0 = person / band)
             var big = Image8(w: W, h: H, c: 1)                                    // nearest neighbor to full resolution
-            for y in 0..<H { let sy = y * m.h / H; for x in 0..<W { big.px[y * W + x] = m.px[sy * m.w + x * m.w / W] } }
-            try big.write("\(O)/masks/\(n).png")
+            for y in 0..<H { let sy = y * mask.h / H; for x in 0..<W { big.px[y * W + x] = mask.px[sy * mask.w + x * mask.w / W] } }
+            try big.write("\(colmapDir)/masks/\(file).png")
         }
-        log("images: \(key.count) of \(fr.count) frames")
-        let db = "\(O)/database.db"
+        log("images: \(keyframes.count) of \(frames.count) frames")
+        let db = "\(colmapDir)/database.db"
         let f0 = video["f"] as! Double, cx0 = video["cx"] as! Double, cy0 = video["cy"] as! Double
         // database in the COLMAP layout (a single OPENCV camera without the known-focal-length flag) and SIFT features on the GPU (Sift.swift = VLFeat/COLMAP CPU,
         // 99.9 % of the same points); then matching (Match.swift: sequential pairs + loops on the GPU, matching on the GPU) -> matches table
-        let imgNames = key.map { fr[$0]["file"] as! String }.sorted()
+        let imgNames = keyframes.map { frames[$0]["file"] as! String }.sorted()
         try Match.DB.create(db, w: W, h: H, params: [f0, f0, cx0, cy0, 0, 0, 0, 0], prior: false, names: imgNames)
-        try Sift.runDB(db: db, images: "\(O)/images", masks: "\(O)/masks", Sift.Opts(peak: Double(PEAK)!, maxFeatures: Int(NFEAT)!), progress: { Progress.report(0.2 * $0) }) { log($0) }
+        try Sift.runDB(db: db, images: "\(colmapDir)/images", masks: "\(colmapDir)/masks", Sift.Opts(peak: Double(PEAK)!, maxFeatures: Int(NFEAT)!), progress: { Progress.report(0.2 * $0) }) { log($0) }
         try Match.matchDB(db) { Progress.report(0.2 + 0.45 * $0) }
         // focal length from the data, not from a camera assumption (a fixed field-of-view start can converge to a wrong minimum): verification via the F matrix,
         // focal length from the view graph (Fetzer), pair poses, rotation averaging and tracks - our own (Mapper.swift, same as COLMAP's geometric_verifier,
         // view_graph_calibrator and global_mapper); geometries and camera written back to the database
-        let d = try Match.DB(db)
-        let (kp, names) = try d.keypoints(), cam = try d.camera()
+        let database = try Match.DB(db)
+        let (kp, names) = try database.keypoints(), cam = try database.camera()
         let lens = Geom.Lens(K: [f0, f0, cx0, cy0, 0, 0, 0, 0], w: Double(cam.w), h: Double(cam.h))
-        let matches = try d.matches()
-        var m = try Mapper.front(kp: kp, names: names, matches: matches, lens: lens, log: log, verified: { Progress.report(0.7) })
-        try d.writeGeometries(m.1); try d.updateCamera(m.2)
-        log(String(format: "focal length from the view graph: %.0f px (start %.0f)", m.2.f, f0)); Progress.report(0.72)
-        try fm.createDirectory(atPath: "\(O)/sparse/0", withIntermediateDirectories: true)
+        let matches = try database.matches()
+        let front = try Mapper.front(kp: kp, names: names, matches: matches, lens: lens, log: log, verified: { Progress.report(0.7) })
+        var model = front.0
+        let pairs = front.1, calibratedLens = front.2
+        try database.writeGeometries(pairs); try database.updateCamera(calibratedLens)
+        log(String(format: "focal length from the view graph: %.0f px (start %.0f)", calibratedLens.f, f0)); Progress.report(0.72)
+        try fm.createDirectory(atPath: "\(colmapDir)/sparse/0", withIntermediateDirectories: true)
         // global positioning, bundle adjustment and retriangulation (GP.swift, BA.swift, Tri.swift - same as global_mapper), written to sparse/0
-        guard m.0.images.count >= MIN_REG else { throw Fail("too few images with rotations: \(m.0.images.count) of \(key.count) keyframes (required >= \(MIN_REG))") }
-        log("model 0: \(m.0.images.count) images, global positioning"); Progress.report(0.75)
-        try GP.solve(&m.0); GP.postFilter(&m.0)
+        guard model.images.count >= MIN_REG else { throw Fail("too few images with rotations: \(model.images.count) of \(keyframes.count) keyframes (required >= \(MIN_REG))") }
+        log("model 0: \(model.images.count) images, global positioning"); Progress.report(0.75)
+        try GP.solve(&model); GP.postFilter(&model)
         log("model 0: bundle adjustment"); Progress.report(0.8)
-        try BA.iterative(&m.0)
+        try BA.iterative(&model)
         log("model 0: retriangulation"); Progress.report(0.9)
-        try Tri.run(&m.0, graph: Tri.Graph(model: m.0, matches: m.1.filter { $0.g.config != .degenerate && $0.g.config != .undefined }.map { (Match.DB.pairId($0.a, $0.b), $0.a, $0.b, $0.g.inliers) }))
-        try BA.save(m.0, "\(O)/sparse/0", rigs: nil)
+        let usablePairs = pairs.filter { $0.g.config != .degenerate && $0.g.config != .undefined }
+        let triMatches = usablePairs.map { (Match.DB.pairId($0.a, $0.b), $0.a, $0.b, $0.g.inliers) }
+        try Tri.run(&model, graph: Tri.Graph(model: model, matches: triMatches))
+        try BA.save(model, "\(colmapDir)/sparse/0", rigs: nil)
         Progress.report(1)
-        try finish(D: D, video: &video, nKey: key.count, f0: f0)
+        try finish(D: D, video: &video, nKey: keyframes.count, f0: f0)
     }
 
     /// Abort the pipeline when the result is unreliable: too few images with a pose (< MIN_REG or < MIN_REG_FRAC of keyframes) or
@@ -202,6 +217,7 @@ enum Colmap {
             let x = (u - p[2]) / p[0], y = (v - p[3]) / p[1]; r2max = max(r2max, x * x + y * y)
         }
         let k1 = p[4], k2 = p[5], shift = abs(k1 * r2max + k2 * r2max * r2max)
+        // monotonic: d/dr of r·(1 + k1 r² + k2 r⁴) = 1 + 3 k1 r² + 5 k2 r⁴ > 0 up to the farthest corner
         let mono = stride(from: 0.0, through: r2max, by: r2max / 50).allSatisfy { 1 + 3 * k1 * $0 + 5 * k2 * $0 * $0 > 0 }
         if !mono || shift > MAX_SHIFT {
             throw Fail(String(format: "unreliable self-calibration: k1 %.4f, k2 %.4f (corner shift %.0f %%%@)", k1, k2, shift * 100, mono ? "" : ", non-monotonic"))
@@ -210,23 +226,23 @@ enum Colmap {
 
     /// Pick the largest model, image points, lens to video.json.
     static func finish(D: String, video: inout [String: Any], nKey: Int, f0: Double) throws {
-        let O = "\(D)/colmap", fm = FileManager.default
-        let dirs = try fm.contentsOfDirectory(atPath: "\(O)/sparse").filter { Int($0) != nil }.sorted()
+        let colmapDir = "\(D)/colmap", fm = FileManager.default
+        let dirs = try fm.contentsOfDirectory(atPath: "\(colmapDir)/sparse").filter { Int($0) != nil }.sorted()
         var best: (Model, String)? = nil
         for d in dirs {
-            let m = try load("\(O)/sparse/\(d)"); print("model \(d): \(m.images.count) images, \(m.points.count) points")
+            let m = try load("\(colmapDir)/sparse/\(d)"); print("model \(d): \(m.images.count) images, \(m.points.count) points")
             if best == nil || m.images.count > best!.0.images.count { best = (m, d) }
         }
         guard let (m, d) = best else { throw Fail("COLMAP did not build a model") }
         try check(m, nKey)
-        if fm.fileExists(atPath: "\(O)/model") { try fm.removeItem(atPath: "\(O)/model") }
-        try fm.copyItem(atPath: "\(O)/sparse/\(d)", toPath: "\(O)/model")
-        try writePoints(m, "\(O)/points_colmap.json")
+        if fm.fileExists(atPath: "\(colmapDir)/model") { try fm.removeItem(atPath: "\(colmapDir)/model") }
+        try fm.copyItem(atPath: "\(colmapDir)/sparse/\(d)", toPath: "\(colmapDir)/model")
+        try writePoints(m, "\(colmapDir)/points_colmap.json")
         let p = m.cameras.values.first!.params
         video["f"] = p[0]; video["cx"] = p[1]; video["cy"] = p[2]
         try JSONSerialization.data(withJSONObject: video).write(to: URL(fileURLWithPath: "\(D)/video.json"))
-        let ds = m.cameras.values.first!.dist.map { String(format: " (distortion: fx %.1f fy %.1f, k1 %.4f k2 %.4f p1 %.5f p2 %.5f)", $0[0], $0[1], $0[4], $0[5], $0[6], $0[7]) } ?? ""
-        print(String(format: "DONE: model %@, %d/%d images, focal length %.0f -> %.0f px", d, m.images.count, nKey, f0, p[0]) + ds)
+        let distNote = m.cameras.values.first!.dist.map { String(format: " (distortion: fx %.1f fy %.1f, k1 %.4f k2 %.4f p1 %.5f p2 %.5f)", $0[0], $0[1], $0[4], $0[5], $0[6], $0[7]) } ?? ""
+        print(String(format: "DONE: model %@, %d/%d images, focal length %.0f -> %.0f px", d, m.images.count, nKey, f0, p[0]) + distNote)
     }
 
     static func writePoints(_ m: Model, _ path: String) throws {

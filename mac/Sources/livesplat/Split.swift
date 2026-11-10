@@ -13,18 +13,18 @@ enum Split {
     /// Indices of frames whose poses are outliers relative to the local trajectory (see header).
     static func poseOutliers(_ ims: [Session.Img]) -> [Int] {
         let n = ims.count, C = ims.map { [$0.c2w[3], $0.c2w[7], $0.c2w[11]] }, t = ims.map { $0.t }
-        var dev = [Double?](repeating: nil, count: n)
+        var deviation = [Double?](repeating: nil, count: n)
         for k in 0..<n {
-            let b = (0..<k).filter { t[k] - t[$0] <= OUT_S }, a = ((k + 1)..<n).filter { t[$0] - t[k] <= OUT_S }
-            guard b.count >= OUT_N, a.count >= OUT_N else { continue }
-            let m = min(b.count, a.count), nb = Array(b.suffix(m)) + Array(a.prefix(m))
-            var med = [0.0, 0.0, 0.0]
-            for j in 0..<3 { let v = nb.map { C[$0][j] }.sorted(); med[j] = v.count % 2 == 1 ? v[v.count / 2] : 0.5 * (v[v.count / 2 - 1] + v[v.count / 2]) }
-            dev[k] = ((0..<3).map { (C[k][$0] - med[$0]) * (C[k][$0] - med[$0]) }.reduce(0, +)).squareRoot()
+            let before = (0..<k).filter { t[k] - t[$0] <= OUT_S }, after = ((k + 1)..<n).filter { t[$0] - t[k] <= OUT_S }
+            guard before.count >= OUT_N, after.count >= OUT_N else { continue }
+            let m = min(before.count, after.count), window = Array(before.suffix(m)) + Array(after.prefix(m))
+            var med = [0.0, 0.0, 0.0]                                         // per-axis median of the symmetric window
+            for j in 0..<3 { let v = window.map { C[$0][j] }.sorted(); med[j] = v.count % 2 == 1 ? v[v.count / 2] : 0.5 * (v[v.count / 2 - 1] + v[v.count / 2]) }
+            deviation[k] = ((0..<3).map { (C[k][$0] - med[$0]) * (C[k][$0] - med[$0]) }.reduce(0, +)).squareRoot()
         }
-        let d = dev.compactMap { $0 }.sorted(); guard !d.isEmpty else { return [] }
+        let d = deviation.compactMap { $0 }.sorted(); guard !d.isEmpty else { return [] }
         let thr = max(OUT_K * d[d.count / 2], OUT_M)
-        return (0..<n).filter { dev[$0] != nil && dev[$0]! > thr }
+        return (0..<n).filter { deviation[$0] != nil && deviation[$0]! > thr }
     }
 
     struct Good: Codable { let good: [String]; let agree: [String: Double?]; let thr: Double }
@@ -36,52 +36,54 @@ enum Split {
     }
 
     static func run(D: String) throws {
-        let Se = "\(D)/session"
-        let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(Se)/index.json")))
-        let W = idx.tex[0], H = idx.tex[1], N = idx.images.count
-        let fx = Float(idx.K[0]), fy = Float(idx.K[1]), cx = Float(idx.K[2]), cy = Float(idx.K[3])
-        let Z = try idx.images.map { try readDepth("\(Se)/depth/da3p/\($0.name.dropLast(4)).bin", W * H) }
-        let M = idx.images.map { $0.c2w.map { Float($0) } }                     // c2w by rows (4×4)
+        let sessionDir = "\(D)/session"
+        let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: "\(sessionDir)/index.json")))
+        let W = index.tex[0], H = index.tex[1], N = index.images.count
+        let fx = Float(index.K[0]), fy = Float(index.K[1]), cx = Float(index.K[2]), cy = Float(index.K[3])
+        let Z = try index.images.map { try readDepth("\(sessionDir)/depth/da3p/\($0.name.dropLast(4)).bin", W * H) }
+        let M = index.images.map { $0.c2w.map { Float($0) } }                     // c2w by rows (4×4)
         let Mi: [[Float]] = M.map { m in                                         // inverse: [Rᵀ | -Rᵀ c]
             let R = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], c = [m[3], m[7], m[11]]
             var o = [Float](repeating: 0, count: 12)
             for i in 0..<3 { for j in 0..<3 { o[4 * i + j] = R[j][i] }; o[4 * i + 3] = -(R[0][i] * c[0] + R[1][i] * c[1] + R[2][i] * c[2]) }
             return o
         }
-        var rng = SplitMix(0); var agr = [Double?](repeating: nil, count: N)
+        var rng = SplitMix(0); var agreement = [Double?](repeating: nil, count: N)
         let refs = Array(stride(from: 0, to: N, by: 3))
         for k in 0..<N {
-            let z = Z[k]; var ii = [Int](); for (p, v) in z.enumerated() where v > 0.1 { ii.append(p) }
-            if ii.count < 500 { continue }
-            let samp = (0..<2000).map { _ in ii[Int(rng.next() % UInt64(ii.count))] }
+            let z = Z[k]; var validPixels = [Int](); for (p, v) in z.enumerated() where v > 0.1 { validPixels.append(p) }
+            if validPixels.count < 500 { continue }
+            let samples = (0..<2000).map { _ in validPixels[Int(rng.next() % UInt64(validPixels.count))] }
             let m = M[k]
-            let X: [(Float, Float, Float)] = samp.map { p in
+            let X: [(Float, Float, Float)] = samples.map { p in
                 let z0 = z[p], xc = (Float(p % W) + 0.5 - cx) / fx * z0, yc = (Float(p / W) + 0.5 - cy) / fy * z0
                 return (m[0] * xc + m[1] * yc + m[2] * z0 + m[3], m[4] * xc + m[5] * yc + m[6] * z0 + m[7], m[8] * xc + m[9] * yc + m[10] * z0 + m[11])
             }
-            var nv = 0, na = 0
+            var visible = 0, agreeing = 0
             for j in refs where abs(j - k) >= 40 {
-                let q = Mi[j], zj = Z[j]
+                let w2c = Mi[j], depthJ = Z[j]
                 for x in X {
-                    let yz = q[8] * x.0 + q[9] * x.1 + q[10] * x.2 + q[11]
-                    let qz = max(yz, 1e-3)
-                    let u = Int((fx * (q[0] * x.0 + q[1] * x.1 + q[2] * x.2 + q[3]) / qz + cx).rounded(.towardZero))
-                    let v = Int((fy * (q[4] * x.0 + q[5] * x.1 + q[6] * x.2 + q[7]) / qz + cy).rounded(.towardZero))
-                    guard yz > 0.1, u >= 0, u < W, v >= 0, v < H else { continue }
-                    let d = zj[v * W + u]; if d <= 0 { continue }
-                    let lr = log(max(yz, 1e-3) / max(d, 1e-3))
-                    if lr < 0.05 { nv += 1; if abs(lr) < 0.05 { na += 1 } }
+                    let zInJ = w2c[8] * x.0 + w2c[9] * x.1 + w2c[10] * x.2 + w2c[11]
+                    let zInJClamped = max(zInJ, 1e-3)
+                    let u = Int((fx * (w2c[0] * x.0 + w2c[1] * x.1 + w2c[2] * x.2 + w2c[3]) / zInJClamped + cx).rounded(.towardZero))
+                    let v = Int((fy * (w2c[4] * x.0 + w2c[5] * x.1 + w2c[6] * x.2 + w2c[7]) / zInJClamped + cy).rounded(.towardZero))
+                    guard zInJ > 0.1, u >= 0, u < W, v >= 0, v < H else { continue }
+                    let dj = depthJ[v * W + u]; if dj <= 0 { continue }
+                    let logRatio = log(max(zInJ, 1e-3) / max(dj, 1e-3))
+                    if logRatio < 0.05 {                                         // visible: not behind j's surface
+                        visible += 1; if abs(logRatio) < 0.05 { agreeing += 1 }
+                    }
                 }
             }
-            if nv >= 500 { agr[k] = Double(na) / Double(nv) }
+            if visible >= 500 { agreement[k] = Double(agreeing) / Double(visible) }
         }
-        let outl = Set(poseOutliers(idx.images))
-        let good = (0..<N).filter { (agr[$0] == nil || agr[$0]! >= THR) && !outl.contains($0) }
-        var ag = [String: Double?](); for k in 0..<N { ag[idx.images[k].name] = agr[k] }
-        try JSONEncoder().encode(Good(good: good.map { idx.images[$0].name }, agree: ag, thr: THR)).write(to: URL(fileURLWithPath: "\(Se)/good_frames.json"))
-        try JSONSerialization.data(withJSONObject: ["train": good]).write(to: URL(fileURLWithPath: "\(Se)/split.json"))
-        let a = agr.compactMap { $0 }.sorted(); let pc = { (p: Double) in a.isEmpty ? .nan : a[Int(p * Double(a.count - 1))] }
-        print(String(format: "DONE: agreement p10/p50/p90 %.2f/%.2f/%.2f; without comparison %d; outlier poses %d%@; good frames (>= %.1f): %d/%d", pc(0.1), pc(0.5), pc(0.9),
-                     N - a.count, outl.count, outl.isEmpty ? "" : " (" + outl.sorted().map { idx.images[$0].name } .joined(separator: ", ") + ")", THR, good.count, N))
+        let outliers = Set(poseOutliers(index.images))
+        let good = (0..<N).filter { (agreement[$0] == nil || agreement[$0]! >= THR) && !outliers.contains($0) }
+        var agreementByName = [String: Double?](); for k in 0..<N { agreementByName[index.images[k].name] = agreement[k] }
+        try JSONEncoder().encode(Good(good: good.map { index.images[$0].name }, agree: agreementByName, thr: THR)).write(to: URL(fileURLWithPath: "\(sessionDir)/good_frames.json"))
+        try JSONSerialization.data(withJSONObject: ["train": good]).write(to: URL(fileURLWithPath: "\(sessionDir)/split.json"))
+        let a = agreement.compactMap { $0 }.sorted(); let percentile = { (p: Double) in a.isEmpty ? .nan : a[Int(p * Double(a.count - 1))] }
+        print(String(format: "DONE: agreement p10/p50/p90 %.2f/%.2f/%.2f; without comparison %d; outlier poses %d%@; good frames (>= %.1f): %d/%d", percentile(0.1), percentile(0.5), percentile(0.9),
+                     N - a.count, outliers.count, outliers.isEmpty ? "" : " (" + outliers.sorted().map { index.images[$0].name } .joined(separator: ", ") + ")", THR, good.count, N))
     }
 }

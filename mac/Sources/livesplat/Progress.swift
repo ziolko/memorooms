@@ -11,14 +11,14 @@ enum Progress {
     struct Step: Codable { var progress: Double? = nil; var error: String? = nil }
     static let file = ProcessInfo.processInfo.environment["LIVESPLAT_STEP_FILE"]
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var state = Step(), last = Date.distantPast
+    nonisolated(unsafe) private static var state = Step(), lastWrite = Date.distantPast
     /// Fraction 0...1 of the current step (written at most every 0.25 s, the end always).
-    static func report(_ f: Double) {
+    static func report(_ fraction: Double) {
         guard let file else { return }
         lock.withLock {
-            state.progress = min(max(f, 0), 1)
-            guard state.progress == 1 || Date().timeIntervalSince(last) > 0.25 else { return }
-            last = Date(); write(state, file)
+            state.progress = min(max(fraction, 0), 1)
+            guard state.progress == 1 || Date().timeIntervalSince(lastWrite) > 0.25 else { return }
+            lastWrite = Date(); write(state, file)
         }
     }
     /// Step error message (main.swift on an exception), for the window: Details › Problem.
@@ -26,8 +26,12 @@ enum Progress {
         guard let file else { return }
         lock.withLock { state.error = message; write(state, file) }
     }
-    static func read(_ path: String) -> Step? { (try? Data(contentsOf: URL(fileURLWithPath: path))).flatMap { try? JSONDecoder().decode(Step.self, from: $0) } }
-    private static func write(_ s: Step, _ path: String) { try? JSONEncoder().encode(s).write(to: URL(fileURLWithPath: path), options: .atomic) }
+    /// nil if the file is missing or invalid.
+    static func read(_ path: String) -> Step? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        return try? JSONDecoder().decode(Step.self, from: data)
+    }
+    private static func write(_ step: Step, _ path: String) { try? JSONEncoder().encode(step).write(to: URL(fileURLWithPath: path), options: .atomic) }
 }
 
 /// Run state in <D>/status.json: written only by Pipeline.run, read by the window (Job, RunReport). Times of finished steps carry over to later
@@ -42,7 +46,10 @@ struct RunStatus: Codable {
     var steps = [String: Step]()
     var code: Int32? = nil, signal: Int32? = nil, message: String? = nil       // failed step: exit code or signal, step message
     static func path(_ D: String) -> String { "\(D)/status.json" }
-    static func load(_ D: String) -> RunStatus? { (try? Data(contentsOf: URL(fileURLWithPath: path(D)))).flatMap { try? JSONDecoder().decode(RunStatus.self, from: $0) } }
+    static func load(_ D: String) -> RunStatus? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path(D))) else { return nil }
+        return try? JSONDecoder().decode(RunStatus.self, from: data)
+    }
     func save(_ D: String) { try? JSONEncoder().encode(self).write(to: URL(fileURLWithPath: RunStatus.path(D)), options: .atomic) }
 }
 
@@ -51,36 +58,38 @@ struct RunStatus: Codable {
 enum Paths {
     /// The real home directory (in the sandbox homeDirectoryForCurrentUser is the app container).
     static let home: URL = {
-        if let pw = getpwuid(getuid()), let d = String(validatingCString: pw.pointee.pw_dir) { return URL(fileURLWithPath: d) }
+        if let user = getpwuid(getuid()), let dir = String(validatingCString: user.pointee.pw_dir) { return URL(fileURLWithPath: dir) }
         return FileManager.default.homeDirectoryForCurrentUser
     }()
     /// A path saved in place.json / video.json, but the place folder has moved (e.g. Application Support moved into the sandbox
     /// container): the same path relative to the place folder D.
-    static func relocate(_ p: String, D: String) -> String {
-        if FileManager.default.fileExists(atPath: p) { return p }
-        let key = "/" + (D as NSString).lastPathComponent + "/"
-        guard let r = p.range(of: key, options: .backwards) else { return p }
-        let q = D + "/" + p[r.upperBound...]
-        return FileManager.default.fileExists(atPath: q) ? q : p
+    static func relocate(_ path: String, D: String) -> String {
+        if FileManager.default.fileExists(atPath: path) { return path }
+        // ".../old/location/<place folder name>/rest" -> "<D>/rest"
+        let placeFolder = "/" + (D as NSString).lastPathComponent + "/"
+        guard let match = path.range(of: placeFolder, options: .backwards) else { return path }
+        let relocated = D + "/" + path[match.upperBound...]
+        return FileManager.default.fileExists(atPath: relocated) ? relocated : path
     }
+    /// Project root: this file is <root>/mac/Sources/livesplat/Progress.swift.
     static let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().path
-    static func find(_ env: String, _ rel: String) -> String {
-        if let e = ProcessInfo.processInfo.environment[env] { return e }
-        let cwd = FileManager.default.currentDirectoryPath + "/" + rel
-        return FileManager.default.fileExists(atPath: cwd) ? cwd : root + "/" + rel
+    static func find(_ envVariable: String, _ relativePath: String) -> String {
+        if let value = ProcessInfo.processInfo.environment[envVariable] { return value }
+        let inCurrentDir = FileManager.default.currentDirectoryPath + "/" + relativePath
+        return FileManager.default.fileExists(atPath: inCurrentDir) ? inCurrentDir : root + "/" + relativePath
     }
     /// Models: LIVESPLAT_MODELS, the project directory (development version, if it exists), otherwise ~/Library/Application Support/Memorooms/Models
     /// (downloaded on the first run, ModelStore.swift).
     static var models: String {
-        let p = find("LIVESPLAT_MODELS", "mac/models")
-        if ProcessInfo.processInfo.environment["LIVESPLAT_MODELS"] != nil || FileManager.default.fileExists(atPath: p) { return p }
+        let projectModels = find("LIVESPLAT_MODELS", "mac/models")
+        if ProcessInfo.processInfo.environment["LIVESPLAT_MODELS"] != nil || FileManager.default.fileExists(atPath: projectModels) { return projectModels }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Memorooms/Models").path
     }
     /// Kernel source (project, raster, util): embedded in the program; LIVESPLAT_KERNELS=<directory> - from files (experiments without rebuilding).
     static func kernel(_ name: String) throws -> String {
-        if let d = ProcessInfo.processInfo.environment["LIVESPLAT_KERNELS"] { return try String(contentsOfFile: "\(d)/\(name).metal", encoding: .utf8) }
-        guard let s = EmbeddedKernels.files[name] else { throw Fail("no embedded kernel \(name)") }
-        return s
+        if let dir = ProcessInfo.processInfo.environment["LIVESPLAT_KERNELS"] { return try String(contentsOfFile: "\(dir)/\(name).metal", encoding: .utf8) }
+        guard let source = EmbeddedKernels.files[name] else { throw Fail("no embedded kernel \(name)") }
+        return source
     }
 }

@@ -10,104 +10,130 @@ enum ModelStore {
 
     /// A model is present if a compiled .mlmodelc sits in the models directory.
     static func present(_ name: String, in dir: String = Paths.models) -> Bool {
-        let fm = FileManager.default
-        return fm.fileExists(atPath: "\(dir)/\(name).mlmodelc")
+        FileManager.default.fileExists(atPath: "\(dir)/\(name).mlmodelc")
     }
     static var missing: [ModelManifest.File] { ModelManifest.files.filter { !present($0.name) } }
     static var ready: Bool { missing.isEmpty }
     static var totalBytes: Int64 { ModelManifest.files.reduce(0) { $0 + $1.bytes } }
     /// Size for the user, rounded to 100 MB: "about 900 MB".
-    static var sizeText: String { "about \(max(1, Int((Double(totalBytes) / 1e8).rounded())) * 100) MB" }
+    static var sizeText: String {
+        let hundredsOfMB = max(1, Int((Double(totalBytes) / 1e8).rounded()))
+        return "about \(hundredsOfMB * 100) MB"
+    }
 
     /// The "models" step: download missing models with progress (Progress.report, in total bytes). 100 MB parts stay in .download
     /// after checksum verification, so an interrupted download (Pause, no network) resumes from the first missing part.
     static func run() throws {
-        let todo = missing
-        if todo.isEmpty { print("models present: \(Paths.models)"); return }
+        let missingModels = missing
+        if missingModels.isEmpty { print("models present: \(Paths.models)"); return }
         guard !base.isEmpty else { throw Fail("no models URL (ModelManifest.base or LIVESPLAT_MODELS_URL)") }
-        let fm = FileManager.default, dir = Paths.models, tmp = "\(dir)/.download"
-        try fm.createDirectory(atPath: tmp, withIntermediateDirectories: true)
-        let parts = todo.flatMap { $0.parts }, total = parts.reduce(0) { $0 + $1.bytes }
-        func have(_ p: ModelManifest.Part) -> Bool { ((try? fm.attributesOfItem(atPath: "\(tmp)/\(p.file)")[.size] as? Int64) ?? -1) == p.bytes }
-        var done = parts.filter(have).reduce(0) { $0 + $1.bytes }              // parts downloaded in previous attempts (checksum verified before saving)
-        if done > 0 { print(String(format: "resuming: %.0f of %.0f MB already downloaded", Double(done) / 1e6, Double(total) / 1e6)) }
-        Progress.report(Double(done) / Double(total))
-        for f in todo {
-            print(String(format: "downloading %@ (%.0f MB, %d parts)", f.name, Double(f.bytes) / 1e6, f.parts.count))
-            for p in f.parts where !have(p) {
-                let url = URL(string: base.hasSuffix("/") ? base + p.file : base + "/" + p.file)!
-                let part = URL(fileURLWithPath: "\(tmp)/\(p.file)"), dl = URL(fileURLWithPath: "\(tmp)/\(p.file).tmp"), start = done
-                var err: Error? = nil
+        let fm = FileManager.default, modelsDir = Paths.models, downloadDir = "\(modelsDir)/.download"
+        try fm.createDirectory(atPath: downloadDir, withIntermediateDirectories: true)
+        let parts = missingModels.flatMap { $0.parts }, bytesToDownload = parts.reduce(0) { $0 + $1.bytes }
+        func partPath(_ part: ModelManifest.Part) -> String { "\(downloadDir)/\(part.file)" }
+        /// A part counts as downloaded if its file has the expected size (it is only saved after checksum verification).
+        func isDownloaded(_ part: ModelManifest.Part) -> Bool {
+            let size = (try? fm.attributesOfItem(atPath: partPath(part))[.size] as? Int64) ?? -1
+            return size == part.bytes
+        }
+        func reportProgress(_ bytes: Int64) { Progress.report(Double(bytes) / Double(bytesToDownload)) }
+        var bytesDone = parts.filter(isDownloaded).reduce(0) { $0 + $1.bytes }   // parts downloaded in previous attempts
+        if bytesDone > 0 {
+            print(String(format: "resuming: %.0f of %.0f MB already downloaded", Double(bytesDone) / 1e6, Double(bytesToDownload) / 1e6))
+        }
+        reportProgress(bytesDone)
+        for model in missingModels {
+            print(String(format: "downloading %@ (%.0f MB, %d parts)", model.name, Double(model.bytes) / 1e6, model.parts.count))
+            for part in model.parts where !isDownloaded(part) {
+                let url = URL(string: base.hasSuffix("/") ? base + part.file : base + "/" + part.file)!
+                let partURL = URL(fileURLWithPath: partPath(part)), tempURL = URL(fileURLWithPath: partPath(part) + ".tmp")
+                let bytesBefore = bytesDone
+                var lastError: Error? = nil
                 for attempt in 1...3 {                                          // transient network errors: up to 3 attempts per part
                     do {
-                        try download(url, to: dl) { got in Progress.report(Double(start + min(got, p.bytes)) / Double(total)) }
-                        let sum = try sha256(dl)
-                        guard sum == p.sha256 else { throw Fail("bad SHA-256 checksum of part \(p.file): \(sum), expected \(p.sha256)") }
-                        err = nil; break
-                    } catch { err = error; try? fm.removeItem(at: dl); print("attempt \(attempt): \(error)") }
+                        try download(url, to: tempURL) { got in reportProgress(bytesBefore + min(got, part.bytes)) }
+                        let sum = try sha256(tempURL)
+                        guard sum == part.sha256 else { throw Fail("bad SHA-256 checksum of part \(part.file): \(sum), expected \(part.sha256)") }
+                        lastError = nil; break
+                    } catch {
+                        lastError = error; try? fm.removeItem(at: tempURL); print("attempt \(attempt): \(error)")
+                    }
                 }
-                if let err { throw err }
-                try? fm.removeItem(at: part); try fm.moveItem(at: dl, to: part)
-                done += p.bytes; Progress.report(Double(done) / Double(total))
+                if let lastError { throw lastError }
+                try? fm.removeItem(at: partURL); try fm.moveItem(at: tempURL, to: partURL)
+                bytesDone += part.bytes; reportProgress(bytesDone)
             }
             // join the parts into a zip, checksum of the whole, unpack, move the finished model into place
-            let zip = URL(fileURLWithPath: "\(tmp)/\(f.name).mlmodelc.zip")
+            let zip = URL(fileURLWithPath: "\(downloadDir)/\(model.name).mlmodelc.zip")
             fm.createFile(atPath: zip.path, contents: nil)
-            let w = try FileHandle(forWritingTo: zip)
-            for p in f.parts {
-                let r = try FileHandle(forReadingFrom: URL(fileURLWithPath: "\(tmp)/\(p.file)"))
-                while let d = try r.read(upToCount: 8 << 20), !d.isEmpty { w.write(d) }
-                try r.close()
+            let zipWriter = try FileHandle(forWritingTo: zip)
+            for part in model.parts {
+                let partReader = try FileHandle(forReadingFrom: URL(fileURLWithPath: partPath(part)))
+                while let chunk = try partReader.read(upToCount: 8 << 20), !chunk.isEmpty { zipWriter.write(chunk) }
+                try partReader.close()
             }
-            try w.close()
+            try zipWriter.close()
             let sum = try sha256(zip)
-            guard sum == f.sha256 else { try? fm.removeItem(at: zip); throw Fail("bad SHA-256 checksum of model \(f.name): \(sum), expected \(f.sha256)") }
-            let out = "\(tmp)/\(f.name)"
-            try? fm.removeItem(atPath: out)
-            let x = Process(); x.executableURL = URL(fileURLWithPath: "/usr/bin/ditto"); x.arguments = ["-x", "-k", zip.path, out]
-            try x.run(); x.waitUntilExit()
-            guard x.terminationStatus == 0, fm.fileExists(atPath: "\(out)/\(f.name).mlmodelc") else { throw Fail("failed to unpack model \(f.name)") }
-            let dst = "\(dir)/\(f.name).mlmodelc"
-            try? fm.removeItem(atPath: dst)
-            try fm.moveItem(atPath: "\(out)/\(f.name).mlmodelc", toPath: dst)
-            try? fm.removeItem(atPath: out); try? fm.removeItem(at: zip)
-            for p in f.parts { try? fm.removeItem(atPath: "\(tmp)/\(p.file)") }
-            print("done: \(dst)")
+            guard sum == model.sha256 else {
+                try? fm.removeItem(at: zip)
+                throw Fail("bad SHA-256 checksum of model \(model.name): \(sum), expected \(model.sha256)")
+            }
+            let unpackDir = "\(downloadDir)/\(model.name)", unpacked = "\(unpackDir)/\(model.name).mlmodelc"
+            try? fm.removeItem(atPath: unpackDir)
+            let ditto = Process()
+            ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto"); ditto.arguments = ["-x", "-k", zip.path, unpackDir]
+            try ditto.run(); ditto.waitUntilExit()
+            guard ditto.terminationStatus == 0, fm.fileExists(atPath: unpacked) else { throw Fail("failed to unpack model \(model.name)") }
+            let destination = "\(modelsDir)/\(model.name).mlmodelc"
+            try? fm.removeItem(atPath: destination)
+            try fm.moveItem(atPath: unpacked, toPath: destination)
+            try? fm.removeItem(atPath: unpackDir); try? fm.removeItem(at: zip)
+            for part in model.parts { try? fm.removeItem(atPath: partPath(part)) }
+            print("done: \(destination)")
         }
-        try? fm.removeItem(atPath: tmp)
+        try? fm.removeItem(atPath: downloadDir)
     }
 
     /// Download a file (synchronously, in the step process); progress: number of bytes downloaded.
     static func download(_ url: URL, to dst: URL, progress: @escaping (Int64) -> Void) throws {
-        let d = Fetch(dst: dst, progress: progress)
-        let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 60; cfg.timeoutIntervalForResource = 6 * 3600
-        let s = URLSession(configuration: cfg, delegate: d, delegateQueue: nil)
-        s.downloadTask(with: url).resume()
-        d.done.wait(); s.finishTasksAndInvalidate()
-        if let e = d.error { throw e }
+        let delegate = Fetch(dst: dst, progress: progress)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 60; config.timeoutIntervalForResource = 6 * 3600
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        session.downloadTask(with: url).resume()
+        delegate.done.wait(); session.finishTasksAndInvalidate()
+        if let error = delegate.error { throw error }
     }
 
-    static func sha256(_ u: URL) throws -> String {
-        let h = try FileHandle(forReadingFrom: u); defer { try? h.close() }
+    /// Hex SHA-256 of a file, read in 8 MB chunks.
+    static func sha256(_ url: URL) throws -> String {
+        let file = try FileHandle(forReadingFrom: url); defer { try? file.close() }
         var sha = SHA256()
-        while let d = try h.read(upToCount: 8 << 20), !d.isEmpty { sha.update(data: d) }
+        while let chunk = try file.read(upToCount: 8 << 20), !chunk.isEmpty { sha.update(data: chunk) }
         return sha.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    /// URLSession delegate for one download: moves the file to dst, keeps the first error, signals `done` at the end.
     private final class Fetch: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         let dst: URL, progress: (Int64) -> Void, done = DispatchSemaphore(value: 0)
         var error: Error? = nil
-        var last = Date.distantPast
+        var lastProgress = Date.distantPast
         init(dst: URL, progress: @escaping (Int64) -> Void) { self.dst = dst; self.progress = progress }
-        func urlSession(_ s: URLSession, downloadTask t: URLSessionDownloadTask, didWriteData _: Int64, totalBytesWritten got: Int64, totalBytesExpectedToWrite _: Int64) {
-            if Date().timeIntervalSince(last) > 0.5 { last = Date(); progress(got) }   // every half second, not on every chunk
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64, totalBytesWritten got: Int64, totalBytesExpectedToWrite _: Int64) {
+            if Date().timeIntervalSince(lastProgress) > 0.5 { lastProgress = Date(); progress(got) }   // every half second, not on every chunk
         }
-        func urlSession(_ s: URLSession, downloadTask t: URLSessionDownloadTask, didFinishDownloadingTo loc: URL) {
-            if let r = t.response as? HTTPURLResponse, r.statusCode != 200 { error = Fail("download \(t.originalRequest?.url?.absoluteString ?? ""): HTTP \(r.statusCode)"); return }
-            do { try? FileManager.default.removeItem(at: dst); try FileManager.default.moveItem(at: loc, to: dst) } catch { self.error = error }   // the temporary file disappears after returning
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+            if let response = downloadTask.response as? HTTPURLResponse, response.statusCode != 200 {
+                error = Fail("download \(downloadTask.originalRequest?.url?.absoluteString ?? ""): HTTP \(response.statusCode)")
+                return
+            }
+            do {                                                                // the temporary file disappears after returning
+                try? FileManager.default.removeItem(at: dst)
+                try FileManager.default.moveItem(at: location, to: dst)
+            } catch { self.error = error }
         }
-        func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError e: Error?) {
-            if let e, error == nil { error = Fail("download \(task.originalRequest?.url?.absoluteString ?? ""): \(e.localizedDescription)") }
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError taskError: Error?) {
+            if let taskError, error == nil { error = Fail("download \(task.originalRequest?.url?.absoluteString ?? ""): \(taskError.localizedDescription)") }
             done.signal()
         }
     }

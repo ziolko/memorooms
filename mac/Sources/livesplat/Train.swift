@@ -60,10 +60,11 @@ final class Trainer {
     inline float3 gmapAt(int x, int y, int W, int H, constant float* gm) {
         float u = (float)x * (GX_ - 1) / (float)(W - 1), v = (float)y * (GY_ - 1) / (float)(H - 1);
         int i0 = min((int)u, GX_ - 2), j0 = min((int)v, GY_ - 2); float fu = u - i0, fv = v - j0;
-        int a = 3 * (j0 * GX_ + i0), b = a + 3, c = 3 * ((j0 + 1) * GX_ + i0), d = c + 3;
-        float3 g = (1 - fu) * (1 - fv) * float3(gm[a], gm[a + 1], gm[a + 2]) + fu * (1 - fv) * float3(gm[b], gm[b + 1], gm[b + 2])
-                 + (1 - fu) * fv * float3(gm[c], gm[c + 1], gm[c + 2]) + fu * fv * float3(gm[d], gm[d + 1], gm[d + 2]);
-        return exp(g);
+        // offsets of the 4 surrounding nodes: top-left, top-right, bottom-left, bottom-right
+        int tl = 3 * (j0 * GX_ + i0), tr = tl + 3, bl = 3 * ((j0 + 1) * GX_ + i0), br = bl + 3;
+        float3 logGain = (1 - fu) * (1 - fv) * float3(gm[tl], gm[tl + 1], gm[tl + 2]) + fu * (1 - fv) * float3(gm[tr], gm[tr + 1], gm[tr + 2])
+                 + (1 - fu) * fv * float3(gm[bl], gm[bl + 1], gm[bl + 2]) + fu * fv * float3(gm[br], gm[br + 1], gm[br + 2]);
+        return exp(logGain);
     }
     kernel void compact(device const char* vis [[buffer(0)]], device const uint* off [[buffer(1)]], device int* sel [[buffer(2)]], constant int& n [[buffer(3)]],
                         uint i [[thread_position_in_grid]]) { if ((int)i < n && vis[i]) sel[off[i]] = int(i); }
@@ -72,11 +73,12 @@ final class Trainer {
     kernel void gather_xyz(device const float* opac [[buffer(0)]], device const int* sel [[buffer(1)]], device const float* col [[buffer(2)]],
                            device const float* means [[buffer(3)]], device float* op [[buffer(4)]], device float* ft [[buffer(5)]], constant int& n [[buffer(6)]],
                            uint i [[thread_position_in_grid]]) {
-        if ((int)i >= n) return; int g = sel[i];
-        op[i] = 1.0f / (1.0f + exp(-opac[g]));
-        for (int k = 0; k < 3; k++) { ft[6 * i + k] = col[3 * i + k]; ft[6 * i + 3 + k] = means[3 * g + k]; }
+        if ((int)i >= n) return; int src = sel[i];
+        op[i] = 1.0f / (1.0f + exp(-opac[src]));
+        for (int k = 0; k < 3; k++) { ft[6 * i + k] = col[3 * i + k]; ft[6 * i + 3 + k] = means[3 * src + k]; }
     }
-    // image pixel (x, y) -> index in the tile layout
+    // image pixel (x, y) -> index in the tile layout (16×16 tiles, 256 consecutive pixels each); `s` below is always such an index
+    // render outputs per tile-layout pixel: out (6: rgb, position·A), outz (8, see fwd4), T (transmittance, A = 1 - T)
     inline int tidx(int x, int y, int tw) { return ((y / 16) * tw + x / 16) * 256 + (y % 16) * 16 + x % 16; }
 
     // lens vignetting: photo ≈ render · G, G = 1 + a·r² + b·r⁴, r² = 2((x-cx)/W)² + 2((y-cy)/H)² (frame corner ≈ 1), a and b
@@ -92,15 +94,15 @@ final class Trainer {
                      constant float* vg [[buffer(7)]], uint p [[thread_position_in_grid]]) {
         if ((int)p >= W * H) return;
         int x = p % W, y = p / W, s = tidx(x, y, tw);
-        float m = (mbits[p >> 3] >> (7 - (p & 7))) & 1; if (m <= 0) return;
+        float m = (mbits[p >> 3] >> (7 - (p & 7))) & 1; if (m <= 0) return;    // mask: 1 bit per pixel, MSB first
         float G = vig(vigr2(x, y, W, H, vg[2], vg[3]), vg[0], vg[1]);
-        float l0 = G * (0.299f * out[6 * s] + 0.587f * out[6 * s + 1] + 0.114f * out[6 * s + 2]);
-        float lg = (0.299f * gt8[3 * p] + 0.587f * gt8[3 * p + 1] + 0.114f * gt8[3 * p + 2]) / 255.0f;
-        if (l0 <= 0.05f || lg <= 0.05f || l0 >= 0.97f || lg >= 0.97f) return;
+        float lumRender = G * (0.299f * out[6 * s] + 0.587f * out[6 * s + 1] + 0.114f * out[6 * s + 2]);
+        float lumPhoto = (0.299f * gt8[3 * p] + 0.587f * gt8[3 * p + 1] + 0.114f * gt8[3 * p + 2]) / 255.0f;
+        if (lumRender <= 0.05f || lumPhoto <= 0.05f || lumRender >= 0.97f || lumPhoto >= 0.97f) return;
         int cell = (y * GY_ / H) * GX_ + x * GX_ / W;
         for (int c = 0; c < 3; c++) {
-            float lr = clamp(log(max(float(gt8[3 * p + c]) / 255.0f, 1e-3f) / max(G * out[6 * s + c], 1e-3f)), -0.5f, 0.5f);
-            atomic_fetch_add_explicit(&acc[16 + 3 * cell + c], lr, memory_order_relaxed);
+            float logRatio = clamp(log(max(float(gt8[3 * p + c]) / 255.0f, 1e-3f) / max(G * out[6 * s + c], 1e-3f)), -0.5f, 0.5f);
+            atomic_fetch_add_explicit(&acc[16 + 3 * cell + c], logRatio, memory_order_relaxed);
         }
         atomic_fetch_add_explicit(&acc[16 + 3 * GN_ + cell], 1.0f, memory_order_relaxed);
     }
@@ -116,8 +118,8 @@ final class Trainer {
         float a = max(1 - T[s], 1e-4f); float l1 = 0;
         float3 G = vig(vigr2(x, y, W, H, vg[2], vg[3]), vg[0], vg[1]) * gmapAt(x, y, W, H, gm);
         for (int c = 0; c < 3; c++) {
-            float r = G[c] * out[6 * s + c], g = float(gt8[3 * p + c]) / 255.0f;
-            X[c * W * H + p] = r * m + g * (1 - m); Y[c * W * H + p] = g; l1 += fabs(r - g) * m;
+            float rendered = G[c] * out[6 * s + c], photo = float(gt8[3 * p + c]) / 255.0f;
+            X[c * W * H + p] = rendered * m + photo * (1 - m); Y[c * W * H + p] = photo; l1 += fabs(rendered - photo) * m;
         }
         Mf[p] = m;
         atomic_fetch_add_explicit(&acc[0], m, memory_order_relaxed);
@@ -183,7 +185,10 @@ final class Trainer {
         int c = i / nm, r = i % nm, y = r / Wo, x = r % Wo; float mx = 0, my = 0, exx = 0, eyy = 0, exy = 0;
         device const float* Xc = X + c * W * H; device const float* Yc = Y + c * W * H;
         for (int a = 0; a < 11; a++) { float ga = g[a]; int row = (y + a) * W + x;
-            for (int b = 0; b < 11; b++) { float w = ga * g[b], xv = Xc[row + b], yv = Yc[row + b]; mx += w * xv; my += w * yv; exx += w * xv * xv; eyy += w * yv * yv; exy += w * xv * yv; } }
+            for (int b = 0; b < 11; b++) {
+                float w = ga * g[b], xv = Xc[row + b], yv = Yc[row + b];
+                mx += w * xv; my += w * yv; exx += w * xv * xv; eyy += w * yv * yv; exy += w * xv * yv;
+            } }
         float c1 = 0.0001f, c2 = 0.0009f, vx = exx - mx * mx, vy = eyy - my * my, cxy = exy - mx * my;
         float A1 = 2 * mx * my + c1, A2 = 2 * cxy + c2, B1 = mx * mx + my * my + c1, B2 = vx + vy + c2, S = A1 * A2 / (B1 * B2);
         atomic_fetch_add_explicit(&acc[3], S, memory_order_relaxed);
@@ -207,7 +212,7 @@ final class Trainer {
                        device float* v [[buffer(4)]], constant float& lr [[buffer(5)]], constant float& bc1 [[buffer(6)]], constant float& bc2s [[buffer(7)]],
                        constant int& n [[buffer(8)]], constant int& k [[buffer(9)]], uint i [[thread_position_in_grid]]) {
         if ((int)i >= n * k) return;
-        int r = i / k, j = inv[r]; float gg = j >= 0 ? gs[j * k + i % k] : 0.0f;
+        int row = i / k, visRow = inv[row]; float gg = visRow >= 0 ? gs[visRow * k + i % k] : 0.0f;
         m[i] = 0.9f * m[i] + 0.1f * gg; v[i] = 0.999f * v[i] + 0.001f * gg * gg;
         p[i] -= lr / bc1 * m[i] / (sqrt(v[i]) / bc2s + 1e-15f);
     }
@@ -242,7 +247,7 @@ final class Trainer {
                         constant int& tw [[buffer(10)]], constant int* sc [[buffer(11)]], constant float& tol [[buffer(12)]], constant float* edge [[buffer(13)]],
                         uint p [[thread_position_in_grid]]) {       // edge = [EDGE_REL, EDGE_ABS]
         if ((int)p >= W * H) return;
-        int x = p % W, y = p / W; float w0 = wsmap[p] * Mf[p], lossv = 0;
+        int x = p % W, y = p / W; float w0 = wsmap[p] * Mf[p], loss = 0;
         for (int k = 0; k < 12; k++) C[12 * p + k] = 0;
         if (w0 <= 0.05f) return;
         int s0 = tidx(x, y, tw); float a0 = 1 - T[s0]; if (a0 <= 0.5f) return;
@@ -250,28 +255,29 @@ final class Trainer {
         float P0[3]; for (int c = 0; c < 3; c++) P0[c] = out[6 * s0 + 3 + c] / a0;
         float cap = edge[0] * D + edge[1];
         for (int si = 0; si < 2; si++) { int s = sc[si];
-            for (int d = 0; d < 2; d++) {
-                int x1 = x - (d == 0 ? s : 0), y1 = y - (d == 1 ? s : 0), x2 = x + (d == 0 ? s : 0), y2 = y + (d == 1 ? s : 0);
+            for (int d = 0; d < 2; d++) {                                      // d = 0: along x, d = 1: along y
+                int sx = d == 0 ? s : 0, sy = d == 1 ? s : 0;
+                int x1 = x - sx, y1 = y - sy, x2 = x + sx, y2 = y + sy;
                 if (x1 < 0 || y1 < 0 || x2 >= W || y2 >= H) continue;
                 int p1 = y1 * W + x1, p2 = y2 * W + x2; if (Mf[p1] <= 0 || Mf[p2] <= 0) continue;
                 int s1 = tidx(x1, y1, tw), s2 = tidx(x2, y2, tw); float a1 = 1 - T[s1], a2 = 1 - T[s2];
                 if (a1 <= 0.5f || a2 <= 0.5f) continue;
                 // an edge between stencil points disables it: segment samples every s/8 - min of photo smoothness and the prior depth edge mask (XC = 0)
-                float w = w0; bool ok = true;
-                for (int k = 0; k <= 16 && ok; k++) {
+                float w = w0; bool noEdge = true;
+                for (int k = 0; k <= 16 && noEdge; k++) {
                     int xs = x1 + (x2 - x1) * k / 16, ys = y1 + (y2 - y1) * k / 16; w = min(w, wsmap[ys * W + xs]);
-                    if (float(XC[(ys * 240 / H) * 320 + xs * 320 / W]) <= 0) ok = false;
+                    if (float(XC[(ys * 240 / H) * 320 + xs * 320 / W]) <= 0) noEdge = false;   // XC: 320×240 prior confidence
                 }
-                if (!ok || w <= 0.05f) continue;
-                float e[3], n2 = 0;
-                for (int c = 0; c < 3; c++) { e[c] = out[6 * s1 + 3 + c] / a1 + out[6 * s2 + 3 + c] / a2 - 2 * P0[c]; n2 += e[c] * e[c]; }
-                float nrm = sqrt(n2), r = nrm / D;
+                if (!noEdge || w <= 0.05f) continue;
+                float e[3], normSq = 0;
+                for (int c = 0; c < 3; c++) { e[c] = out[6 * s1 + 3 + c] / a1 + out[6 * s2 + 3 + c] / a2 - 2 * P0[c]; normSq += e[c] * e[c]; }
+                float nrm = sqrt(normSq), r = nrm / D;
                 if (r <= tol || nrm >= cap || nrm <= 0) continue;
-                lossv += w * (r - tol);
+                loss += w * (r - tol);
                 for (int c = 0; c < 3; c++) C[12 * p + (si * 2 + d) * 3 + c] = w * e[c] / nrm / D;
             }
         }
-        if (lossv > 0) atomic_fetch_add_explicit(&acc[11], lossv, memory_order_relaxed);
+        if (loss > 0) atomic_fetch_add_explicit(&acc[11], loss, memory_order_relaxed);
     }
     // flatness gradient at pixel q: -2·C(q) + C(q - s) + C(q + s) (stencils where q is the center / a neighbor) -> gi (features 3..5), gT
     kernel void plane_g(device const float* C [[buffer(0)]], device const float* out [[buffer(1)]], device const float* T [[buffer(2)]],
@@ -279,19 +285,20 @@ final class Trainer {
                         constant int& tw [[buffer(7)]], constant int* sc [[buffer(8)]], constant float& wp [[buffer(9)]],
                         uint p [[thread_position_in_grid]]) {
         if ((int)p >= W * H) return;
-        int x = p % W, y = p / W; float g[3] = {0, 0, 0};
+        int x = p % W, y = p / W; float grad[3] = {0, 0, 0};
         for (int si = 0; si < 2; si++) { int s = sc[si];
-            for (int d = 0; d < 2; d++) { int k = (si * 2 + d) * 3;
-                for (int c = 0; c < 3; c++) g[c] -= 2 * C[12 * p + k + c];
-                int xa = x - (d == 0 ? s : 0), ya = y - (d == 1 ? s : 0), xb = x + (d == 0 ? s : 0), yb = y + (d == 1 ? s : 0);
-                if (xa >= 0 && ya >= 0) { int q = ya * W + xa; for (int c = 0; c < 3; c++) g[c] += C[12 * q + k + c]; }
-                if (xb < W && yb < H) { int q = yb * W + xb; for (int c = 0; c < 3; c++) g[c] += C[12 * q + k + c]; }
+            for (int d = 0; d < 2; d++) { int k = (si * 2 + d) * 3;            // offset of this stencil's 3 floats in C
+                for (int c = 0; c < 3; c++) grad[c] -= 2 * C[12 * p + k + c];
+                int sx = d == 0 ? s : 0, sy = d == 1 ? s : 0;
+                int xa = x - sx, ya = y - sy, xb = x + sx, yb = y + sy;
+                if (xa >= 0 && ya >= 0) { int q = ya * W + xa; for (int c = 0; c < 3; c++) grad[c] += C[12 * q + k + c]; }
+                if (xb < W && yb < H) { int q = yb * W + xb; for (int c = 0; c < 3; c++) grad[c] += C[12 * q + k + c]; }
             }
         }
-        if (g[0] == 0 && g[1] == 0 && g[2] == 0) return;
-        int s0 = tidx(x, y, tw); float a = max(1 - T[s0], 1e-4f), aw = (1 - T[s0] > 1e-4f) ? 1.0f : 0.0f, gt_ = 0;
-        for (int c = 0; c < 3; c++) { float gP = wp * g[c]; gi[6 * s0 + 3 + c] += gP / a; gt_ += gP * out[6 * s0 + 3 + c] / (a * a); }
-        gT[s0] += gt_ * aw;
+        if (grad[0] == 0 && grad[1] == 0 && grad[2] == 0) return;
+        int s0 = tidx(x, y, tw); float a = max(1 - T[s0], 1e-4f), aw = (1 - T[s0] > 1e-4f) ? 1.0f : 0.0f, gradT = 0;
+        for (int c = 0; c < 3; c++) { float gP = wp * grad[c]; gi[6 * s0 + 3 + c] += gP / a; gradT += gP * out[6 * s0 + 3 + c] / (a * a); }
+        gT[s0] += gradT * aw;
     }
     // loss gradients at a pixel -> tile layout: gi (6 features), gz (8 channels, only 6, 7), gT
     kernel void grads(device const float* out [[buffer(0)]], device const float* outz [[buffer(1)]], device const float* T [[buffer(2)]],
@@ -310,48 +317,53 @@ final class Trainer {
         float r2 = vigr2(x, y, W, H, L.cx, L.cy), V = vig(r2, L.ga, L.gb), dga = 0, dgb = 0;
         float3 Mg = gmapAt(x, y, W, H, gm);
         for (int c = 0; c < 3; c++) {
-            float G = V * Mg[c], r0 = out[6 * s + c], r = G * r0, g = Y[c * n + p], d = r - g;
-            float sg = d > 0 ? 1.0f : (d < 0 ? -1.0f : 0.0f);
-            float gq = L.l1w * sg * m + dX[c * n + p] * m;
-            gi[6 * s + c] = gq * G; dga += gq * r0 * Mg[c] * r2; dgb += gq * r0 * Mg[c] * r2 * r2;
+            float G = V * Mg[c], r0 = out[6 * s + c], r = G * r0, photo = Y[c * n + p], d = r - photo;
+            float signD = d > 0 ? 1.0f : (d < 0 ? -1.0f : 0.0f);
+            float dLdx = L.l1w * signD * m + dX[c * n + p] * m;               // L1 + SSIM gradient w.r.t. the corrected render
+            gi[6 * s + c] = dLdx * G; dga += dLdx * r0 * Mg[c] * r2; dgb += dLdx * r0 * Mg[c] * r2 * r2;
         }
         if (m > 0) { atomic_fetch_add_explicit(&acc[9], dga, memory_order_relaxed); atomic_fetch_add_explicit(&acc[10], dgb, memory_order_relaxed); }
         // depth range
         float D = outz[8 * s] / a, zn = outz[8 * s + 6], zf = outz[8 * s + 7];
-        bool okr = zf > 0 && zn > 0;
+        bool hasRange = zf > 0 && zn > 0;
         float wsm = wsmap[p];                                                // photo smoothness / share of interpolated - computed on the CPU in the background
-        float Dc = max(D, 0.05f), rel = okr ? (zf - zn) / Dc : 0.0f;
-        float wr = covm * (okr ? 1.0f : 0.0f) * wsm, gr = (rel - L.tolr >= 0 && okr) ? wr / Dc / max(L.nCov, 1.0f) : 0.0f;
+        float Dc = max(D, 0.05f), rel = hasRange ? (zf - zn) / Dc : 0.0f;    // depth range relative to the depth
+        float wr = covm * (hasRange ? 1.0f : 0.0f) * wsm;
+        float gradRange = (rel - L.tolr >= 0 && hasRange) ? wr / Dc / max(L.nCov, 1.0f) : 0.0f;
         atomic_fetch_add_explicit(&acc[4], max(rel - L.tolr, 0.0f) * wr, memory_order_relaxed);
         for (int c = 0; c < 8; c++) gz[8 * s + c] = 0;
-        gz[8 * s + 6] = -gr; gz[8 * s + 7] = gr;
+        gz[8 * s + 6] = -gradRange; gz[8 * s + 7] = gradRange;
         // free space: the pixel's nearest gaussian no closer than FREE × da3c depth (also where the depth is uncertain and the XYZ anchor
         // does not act); one-sided penalty with a wide margin - DA3 errors do not trigger it
         {
-            float zd = FZ[(y * 240 / H) * 320 + x * 320 / W];
-            if (zd > 0 && zn > 0 && m > 0 && zn < L.free * zd) {
-                float gf = m / zd / max(L.nM, 1.0f);
-                atomic_fetch_add_explicit(&acc[8], (L.free * zd - zn) / zd * m, memory_order_relaxed);
-                gz[8 * s + 6] -= gf;
+            float zPrior = FZ[(y * 240 / H) * 320 + x * 320 / W];           // FZ: 320×240 da3c depth
+            if (zPrior > 0 && zn > 0 && m > 0 && zn < L.free * zPrior) {
+                float gradFree = m / zPrior / max(L.nM, 1.0f);
+                atomic_fetch_add_explicit(&acc[8], (L.free * zPrior - zn) / zPrior * m, memory_order_relaxed);
+                gz[8 * s + 6] -= gradFree;
             }
         }
         // XYZ anchor: P = F / A, target = camera + Rᵀ (ray · z)
-        float gt_ = 0; for (int c = 0; c < 3; c++) gi[6 * s + 3 + c] = 0;
+        float gradT = 0; for (int c = 0; c < 3; c++) gi[6 * s + 3 + c] = 0;
         if (L.hasX) {
+            // XZ, XC: 320×240 prior depth and its confidence; cf: this pixel's anchor weight
             int q = (y * 240 / H) * 320 + x * 320 / W; float zt = float(XZ[q]), cf = float(XC[q]) * m * (zt > 0 ? 1.0f : 0.0f) * (a > 0.5f ? 1.0f : 0.0f);
             if (cf > 0) {
                 float rx = ((float)x + 0.5f - L.cx) / L.fx * zt, ry = ((float)y + 0.5f - L.cy) / L.fy * zt, rz = zt;
                 float Pt[3], P[3], dd[3], e2 = 0;
-                for (int c = 0; c < 3; c++) { Pt[c] = L.campos[c] + rx * L.R[c] + ry * L.R[3 + c] + rz * L.R[6 + c]; P[c] = out[6 * s + 3 + c] / a; dd[c] = P[c] - Pt[c]; e2 += dd[c] * dd[c]; }
+                for (int c = 0; c < 3; c++) {
+                    Pt[c] = L.campos[c] + rx * L.R[c] + ry * L.R[3 + c] + rz * L.R[6 + c]; P[c] = out[6 * s + 3 + c] / a;
+                    dd[c] = P[c] - Pt[c]; e2 += dd[c] * dd[c];
+                }
                 float nrm = sqrt(e2), e = nrm - (L.xtol * (1 + L.xsm * wsm) * zt + L.xabs);   // looser on smooth areas (the DA3 prior undulates)
                 atomic_fetch_add_explicit(&acc[5], max(e, 0.0f) * cf, memory_order_relaxed);
                 atomic_fetch_add_explicit(&acc[6], cf, memory_order_relaxed);
                 if (e >= 0 && nrm > 0) {
-                    for (int c = 0; c < 3; c++) { float gP = cf * dd[c] / nrm; gi[6 * s + 3 + c] = gP / a; gt_ += gP * out[6 * s + 3 + c] / (a * a); }
+                    for (int c = 0; c < 3; c++) { float gP = cf * dd[c] / nrm; gi[6 * s + 3 + c] = gP / a; gradT += gP * out[6 * s + 3 + c] / (a * a); }
                 }
             }
         }
-        gT[s] = gt_ * aw;                                                    // dL/dT = -dL/dA, dL/dA = -Σ gP·F/A²
+        gT[s] = gradT * aw;                                                    // dL/dT = -dL/dA, dL/dA = -Σ gP·F/A²
     }
     kernel void ssim_dx(device const float* d [[buffer(0)]], device const float* X [[buffer(1)]], device const float* Y [[buffer(2)]],
                         device float* o [[buffer(3)]], constant int& n [[buffer(4)]], uint i [[thread_position_in_grid]]) {
@@ -382,9 +394,9 @@ final class Trainer {
     kernel void post2(device const int* sel [[buffer(0)]], device const float* dft [[buffer(1)]], device float* dmeans [[buffer(2)]],
                       device const float* dm2 [[buffer(3)]], device float* gacc [[buffer(4)]], device float* gcnt [[buffer(5)]],
                       constant int& n [[buffer(6)]], constant float& hw [[buffer(7)]], uint i [[thread_position_in_grid]]) {
-        if ((int)i >= n) return; int g = sel[i];
+        if ((int)i >= n) return; int src = sel[i];
         for (int k = 0; k < 3; k++) dmeans[3 * i + k] += dft[6 * i + 3 + k];
-        gacc[g] += sqrt(dm2[2 * i] * dm2[2 * i] + dm2[2 * i + 1] * dm2[2 * i + 1]) * hw; gcnt[g] += 1;
+        gacc[src] += sqrt(dm2[2 * i] * dm2[2 * i] + dm2[2 * i + 1] * dm2[2 * i + 1]) * hw; gcnt[src] += 1;   // screen-space gradient norm (pixels -> NDC)
     }
     // Adam (m, v, bias correction, eps 1e-15)
     kernel void adam(device float* p [[buffer(0)]], device const float* g [[buffer(1)]], device float* m [[buffer(2)]], device float* v [[buffer(3)]],
@@ -394,12 +406,13 @@ final class Trainer {
         float gg = g[i]; m[i] = 0.9f * m[i] + 0.1f * gg; v[i] = 0.999f * v[i] + 0.001f * gg * gg;
         p[i] -= lr / bc1 * m[i] / (sqrt(v[i]) / bc2s + 1e-15f);
     }
+    // clamp log-thickness (3rd log-scale) to [lo, larger of the two other log-scales]
     kernel void thick3(device float* ls3 [[buffer(0)]], constant int& n [[buffer(1)]], constant float& lo [[buffer(2)]], uint i [[thread_position_in_grid]]) {
         if ((int)i >= n) return; ls3[3 * i + 2] = min(max(ls3[3 * i + 2], lo), max(ls3[3 * i], ls3[3 * i + 1]));
     }
     """
 
-    struct LP {                                                                 // like struct LP in the kernels
+    struct LP {                                                                 // like struct LP in the kernels (field order = memory layout)
         var tolr, rsm, xtol, xabs, fx, fy, cx, cy: Float
         var R: (Float, Float, Float, Float, Float, Float, Float, Float, Float); var t: (Float, Float, Float); var campos: (Float, Float, Float)
         var hasX: Int32; var l1w, nM, nCov, free, ga, gb, xsm: Float
@@ -457,11 +470,24 @@ final class Trainer {
 
     func params() -> [(String, MTLBuffer)] { [("means", model.means), ("ls3", model.ls3), ("quats", model.quats), ("opac", model.opac), ("dc", model.dc), ("rest", model.rest)] }
 
-    /// One step: render, losses, gradients, Adam. Returns (L1, SSIM, flatness) for the log.
-    func step(_ k: Int, _ it: Int, _ steps: Int, _ ext: Float) throws -> (Float, Float, Float) {
-        let W = Trainer.W, H = Trainer.H, n = model.n, c = cams[k]
-        let R: [Float] = [c[0], c[4], c[8], c[1], c[5], c[9], c[2], c[6], c[10]].map { Float($0) }
-        let t: [Float] = (0..<3).map { i in Float(-(c[i] * c[3] + c[4 + i] * c[7] + c[8 + i] * c[11])) }
+    /// Learning rate of a parameter group; positions decay exponentially from LR_MEAN·ext to LR_MEAN·ext·LR_FINAL.
+    @inline(__always) func learningRate(_ name: String, _ it: Int, _ steps: Int, _ ext: Float) -> Float {
+        switch name {
+        case "means": return Trainer.LR_MEAN * ext * pow(Trainer.LR_FINAL, Float(it) / Float(steps))
+        case "ls3": return Trainer.LR_SCALE
+        case "quats": return Trainer.LR_ROT
+        case "opac": return Trainer.LR_OPAC
+        case "dc": return Trainer.LR_DC
+        default: return Trainer.LR_DC / 20                                      // "rest": higher SH bands
+        }
+    }
+
+    /// One step on frame `frame` (iteration `it`): render, losses, gradients, Adam. Returns (L1, SSIM, flatness) for the log.
+    func step(_ frame: Int, _ it: Int, _ steps: Int, _ ext: Float) throws -> (Float, Float, Float) {
+        let W = Trainer.W, H = Trainer.H, n = model.n, c2w = cams[frame]
+        // world -> camera: R = rotation of c2w transposed, t = -R·(camera center)
+        let R: [Float] = [c2w[0], c2w[4], c2w[8], c2w[1], c2w[5], c2w[9], c2w[2], c2w[6], c2w[10]].map { Float($0) }
+        let t: [Float] = (0..<3).map { i in Float(-(c2w[i] * c2w[3] + c2w[4 + i] * c2w[7] + c2w[8 + i] * c2w[11])) }
         let campos = (0..<3).map { j in -(R[j] * t[0] + R[3 + j] * t[1] + R[6 + j] * t[2]) }
         let cp: [Float] = R + t + K + [Float(W), Float(H)] + campos                // camera constants (setBytes, no buffer)
         // culling and selecting visible ones (scan on the GPU)
@@ -487,8 +513,10 @@ final class Trainer {
         // photo, mask, frame maps
         let fr = photoStream!.take(it - 1); defer { photoStream!.release() }       // frame prepared in the background (Metal buffers, no copy)
         let gt8 = fr.gt, mb = fr.mask, wsmB = fr.wsm, hasX = fr.hasX, XZ = fr.xz, XC = fr.xc
-        let npx = W * H, Wo = W - 10, Ho = H - 10, nm = Wo * Ho
-        let X = buf("X", 12 * npx), Y = buf("Y", 12 * npx), Mf = buf("Mf", 4 * npx), acc = buf("acc", 4 * (16 + 4 * Trainer.GX * Trainer.GY), zero: true)   // loss sums + gain map
+        let npx = W * H, Wo = W - 10, Ho = H - 10, nm = Wo * Ho                 // nm: pixels of the SSIM map (11×11 window, no padding)
+        // acc (GPU sums): 0 ΣM, 1 Σ covered·M, 2 L1, 3 SSIM, 4 depth range, 5 XYZ anchor, 6 Σ anchor weight, 7 needles, 8 free space,
+        // 9-10 dL/d(vignette a, b), 11 flatness, 16.. gain map fit (per cell and channel: Σ log ratio, then per cell: pixel count)
+        let X = buf("X", 12 * npx), Y = buf("Y", 12 * npx), Mf = buf("Mf", 4 * npx), acc = buf("acc", 4 * (16 + 4 * Trainer.GX * Trainer.GY), zero: true)
         let gcf = buf("gcf", 36 * nm)
         let dX = buf("dX", 12 * npx)
         let gi = buf("gi", nt * 256 * F * 4), gz = buf("gz", nt * 256 * 32), gT = buf("gT", nt * 256 * 4)
@@ -497,13 +525,14 @@ final class Trainer {
             gpu.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, zc, imax], cmd: cb)
             if fitMap { gpu.run("gfit", npx, [out, gt8, mb, acc, Int32(W), Int32(H), Int32(tw), vg], cmd: cb) }
         }
-        let NC = NG * Trainer.GC
+        let NC = NG * Trainer.GC                                                // gain map floats per frame
         if fitMap {                                                             // per-channel frame gain map: measurement in cells -> blend with the old one
-            let s = acc.floats(16 + 4 * NG), cellPx = Float(npx) / Float(NG)
-            for c in 0..<NG { for ch in 0..<Trainer.GC {
-                let cnt = s[16 + 3 * NG + c]
-                let fit: Float = cnt > 0.05 * cellPx ? s[16 + 3 * c + ch] / cnt : 0, i = k * NC + 3 * c + ch
-                gmap[i] = min(max((1 - Trainer.GM_BLEND) * gmap[i] + Trainer.GM_BLEND * Trainer.GM_SHRINK * fit, -Trainer.GM_MAX), Trainer.GM_MAX)
+            let sums = acc.floats(16 + 4 * NG), cellPx = Float(npx) / Float(NG)
+            for cell in 0..<NG { for ch in 0..<Trainer.GC {
+                let cnt = sums[16 + 3 * NG + cell]
+                let fit: Float = cnt > 0.05 * cellPx ? sums[16 + 3 * cell + ch] / cnt : 0, i = frame * NC + 3 * cell + ch
+                let blended = (1 - Trainer.GM_BLEND) * gmap[i] + Trainer.GM_BLEND * Trainer.GM_SHRINK * fit
+                gmap[i] = min(max(blended, -Trainer.GM_MAX), Trainer.GM_MAX)
             } }
             // gauge: mean of maps over frames = 0 at every node and channel - the maps carry only differences between frames, and the mean
             // brightness and color of the recording is held by the model (without this the model drifts brighter than the photos, and the maps mask it)
@@ -512,11 +541,11 @@ final class Trainer {
             for j in 0..<NC { mean[j] /= Float(max(nf, 1)) }
             for f in 0..<nf { for j in 0..<NC { gmap[f * NC + j] -= mean[j] } }
         }
-        let gm = Array(gmap[(k * NC)..<(k * NC + NC)])
+        let gm = Array(gmap[(frame * NC)..<(frame * NC + NC)])
         gpu.batch { cb in
             gpu.run("prep", npx, [out, T, gt8, mb, X, Y, Mf, acc, Int32(W), Int32(H), Int32(tw), vg, gm], cmd: cb)
         }
-        let a0 = acc.floats(3); let nM = a0[0], nCov = a0[1]
+        let maskSums = acc.floats(3); let nM = maskSums[0], nCov = maskSums[1]
         let dLdS = Float(-0.2 / Double(3 * nm)); _ = Ho
         var lp = LP(tolr: Trainer.RANGE_TOL, rsm: Trainer.RANGE_SMOOTH, xtol: Trainer.XYZC_TOL, xabs: Trainer.XYZC_ABS, fx: K[0], fy: K[1], cx: K[2], cy: K[3],
                     R: (R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8]), t: (t[0], t[1], t[2]), campos: (campos[0], campos[1], campos[2]), hasX: hasX ? 1 : 0,
@@ -538,8 +567,8 @@ final class Trainer {
         let dpl = buf("dpl", ns * NPL * 4, zero: true), dmabs = buf("dmabs", ns * 8, zero: true), tend = buf("tend", nt * 4)
         let gcol = buf("gcol", ns * 12), zero3 = buf("zero3", ns * 12, zero: true), zero1 = buf("zero1", ns * 4, zero: true)
         var grads = [String: MTLBuffer]()
-        for (nm_, k_) in dims() { grads[nm_] = buf("g_" + nm_, 4 * k_ * ns) }   // compact gradients: visible only (pbwd_c / post write every row)
-        let inv = buf("inv", 4 * n)
+        for (name, width) in dims() { grads[name] = buf("g_" + name, 4 * width * ns) }   // compact gradients: visible only (pbwd_c / post write every row)
+        let inv = buf("inv", 4 * n)                                             // model row -> visible row (-1: not visible)
         gpu.batch { cb in
             gpu.run("tend", nt, [ncon, tend, Int32(nt)], cmd: cb)
             gpu.runGroups("bwd4", nt, 256, [m2, con, op, ft, pl, gidx, starts, tend, gi, gz, gT, T, ncon, dm, dcn, dop, dft, dpl, Int32(tw), Int32(F), cam, zc, imax, dmabs], cmd: cb)
@@ -550,80 +579,92 @@ final class Trainer {
             gpu.run("post2", ns, [sel, dft, grads["means"]!, dm, gacc, gcnt, Int32(ns), Float(W) / 2], cmd: cb)
             // Adam
             let tt = Float(it), bc1 = 1 - pow(Float(0.9), tt), bc2s = sqrt(1 - pow(Float(0.999), tt))
-            for (nm_, b) in params() {
-                let k_ = dims().first { $0.0 == nm_ }!.1
-                let lr: Float = nm_ == "means" ? Trainer.LR_MEAN * ext * pow(Trainer.LR_FINAL, Float(it) / Float(steps)) : nm_ == "ls3" ? Trainer.LR_SCALE :
-                    nm_ == "quats" ? Trainer.LR_ROT : nm_ == "opac" ? Trainer.LR_OPAC : nm_ == "dc" ? Trainer.LR_DC : Trainer.LR_DC / 20
-                if k_ > 0 { gpu.run("adam_s", n * k_, [b, grads[nm_]!, inv, mBufs[nm_]!, vBufs[nm_]!, lr, bc1, bc2s, Int32(n), Int32(k_)], cmd: cb) }
+            for (name, b) in params() {
+                let width = dims().first { $0.0 == name }!.1
+                let lr = learningRate(name, it, steps, ext)
+                if width > 0 { gpu.run("adam_s", n * width, [b, grads[name]!, inv, mBufs[name]!, vBufs[name]!, lr, bc1, bc2s, Int32(n), Int32(width)], cmd: cb) }
             }
             gpu.run("qnorm", n, [model.quats, Int32(n)], cmd: cb)
             gpu.run("thick3", n, [model.ls3, Int32(n), Trainer.LOG_THIN], cmd: cb)
         }
         if let dp = ProcessInfo.processInfo.environment["LSP_DUMP_GRADS"], it == 1 {    // diagnostics: first-step gradients
             let sp = sel.ptr(Int32.self)
-            for (nm_, k_) in dims() {                                            // compact -> full (n rows)
-                var full = [Float](repeating: 0, count: k_ * n); let gp = grads[nm_]!.ptr(Float.self)
-                for i in 0..<ns { for c in 0..<k_ { full[Int(sp[i]) * k_ + c] = gp[i * k_ + c] } }
-                try full.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(dp)_\(nm_).f32")) }
+            for (name, width) in dims() {                                        // compact -> full (n rows)
+                var full = [Float](repeating: 0, count: width * n); let gp = grads[name]!.ptr(Float.self)
+                for i in 0..<ns { for c in 0..<width { full[Int(sp[i]) * width + c] = gp[i * width + c] } }
+                try full.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(dp)_\(name).f32")) }
             }
             try Data(bytes: dm.contents(), count: ns * 8).write(to: URL(fileURLWithPath: "\(dp)_m2.f32"))
             try Data(bytes: gi.contents(), count: nt * 256 * F * 4).write(to: URL(fileURLWithPath: "\(dp)_gi.f32"))
             try Data(bytes: gz.contents(), count: nt * 256 * 32).write(to: URL(fileURLWithPath: "\(dp)_gz.f32"))
             try Data(bytes: gT.contents(), count: nt * 256 * 4).write(to: URL(fileURLWithPath: "\(dp)_gT.f32"))
             try Data(bytes: sel.contents(), count: ns * 4).write(to: URL(fileURLWithPath: "\(dp)_sel.i32"))
-            print("step 1 gradients (frame \(k)) -> \(dp)_*"); exit(0)
+            print("step 1 gradients (frame \(frame)) -> \(dp)_*"); exit(0)
         }
-        let a = acc.floats(12)
+        let sums = acc.floats(12)
         do {                                                                    // Adam for vignetting (a, b) on the CPU
             let tt = Float(it), bc1 = 1 - pow(Float(0.9), tt), bc2s = sqrt(1 - pow(Float(0.999), tt))
             for j in 0..<2 {
-                let g = a[9 + j]; vigM[j] = 0.9 * vigM[j] + 0.1 * g; vigV[j] = 0.999 * vigV[j] + 0.001 * g * g
+                let g = sums[9 + j]; vigM[j] = 0.9 * vigM[j] + 0.1 * g; vigV[j] = 0.999 * vigV[j] + 0.001 * g * g
                 vig[j] -= Trainer.LR_VIG / bc1 * vigM[j] / (sqrt(vigV[j]) / bc2s + 1e-15)
             }
         }
-        return (a[2] / max(nM, 1) / 3, a[3] / Float(3 * nm), a[11] * pw)
+        return (sums[2] / max(nM, 1) / 3, sums[3] / Float(3 * nm), sums[11] * pw)
+    }
+
+    /// Process memory statistics (resident_size = memory in use).
+    static func taskInfo() -> mach_task_basic_info {
+        var ti = mach_task_basic_info(); var cnt = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
+        _ = withUnsafeMutablePointer(to: &ti) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(cnt)) { task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &cnt) } }
+        return ti
     }
 
     /// Training; result <out>/<name>.ply (name nil: splat_<steps>).
     func run(steps: Int, out: String, name: String? = nil, comments: [String] = []) throws {
         let t0 = Date()
         if model.deg < Trainer.SH_DEG {                                         // SH degree 3 (new coefficients 0)
-            let kr = (Trainer.SH_DEG + 1) * (Trainer.SH_DEG + 1) - 1, old = model.restK, nb = gpu.zeros(4 * model.n * kr * 3)
-            if old > 0 { let s = model.rest.ptr(Float.self), d = nb.ptr(Float.self); for i in 0..<model.n { for k in 0..<(old * 3) { d[i * kr * 3 + k] = s[i * old * 3 + k] } } }
-            model.rest = nb; model.restK = kr; model.deg = Trainer.SH_DEG
+            let newK = (Trainer.SH_DEG + 1) * (Trainer.SH_DEG + 1) - 1, oldK = model.restK, newRest = gpu.zeros(4 * model.n * newK * 3)
+            if oldK > 0 {                                                       // copy the existing coefficients to the start of each wider row
+                let src = model.rest.ptr(Float.self), dst = newRest.ptr(Float.self)
+                for i in 0..<model.n { for k in 0..<(oldK * 3) { dst[i * newK * 3 + k] = src[i * oldK * 3 + k] } }
+            }
+            model.rest = newRest; model.restK = newK; model.deg = Trainer.SH_DEG
         }
         // capacity: start × 1.25 (up to MAX_GAUSS, but not less than start - the seed splat is sometimes larger than MAX_GAUSS, then no densification),
         // grows ×1.5 when needed (rarely)
         cap = max(model.n, min(Trainer.MAX_GAUSS, Int(Double(model.n) * 1.25)))
         model.reserve(cap); gacc = gpu.zeros(4 * cap); gcnt = gpu.zeros(4 * cap)
+        // scene extent: 2 × median distance of the gaussians from their centroid
         let mh = model.meansHost(), n0 = model.n
-        var mu = [0.0, 0.0, 0.0]; for i in 0..<n0 { for c in 0..<3 { mu[c] += Double(mh[3 * i + c]) } }; mu = mu.map { $0 / Double(n0) }
+        var centroid = [0.0, 0.0, 0.0]; for i in 0..<n0 { for c in 0..<3 { centroid[c] += Double(mh[3 * i + c]) } }; centroid = centroid.map { $0 / Double(n0) }
         var dist = [Double](repeating: 0, count: n0)
-        for i in 0..<n0 { var s2 = 0.0; for c in 0..<3 { let d = Double(mh[3 * i + c]) - mu[c]; s2 += d * d }; dist[i] = s2.squareRoot() }
+        for i in 0..<n0 { var s2 = 0.0; for c in 0..<3 { let d = Double(mh[3 * i + c]) - centroid[c]; s2 += d * d }; dist[i] = s2.squareRoot() }
         let ext = Float(median(dist) * 2)
         print("start: \(model.n) gaussians (seed splat)")
         ensureAdam()
         var densT = 0.0, densN = 0
         var rng = SplitMix(0), srng = SplitMix(1), order = [Int](), schedule = [Int]()     // frame order up front (the photo stream reads it in the background)
-        for _ in 0..<steps { if order.isEmpty { order = rng.permutation(train) }; schedule.append(order.removeLast()) }
+        for _ in 0..<steps {                                                    // consecutive random permutations of the training frames
+            if order.isEmpty { order = rng.permutation(train) }
+            schedule.append(order.removeLast())
+        }
         photoStream = PhotoStream(S: S, names: names, schedule: schedule, W: Trainer.W, H: Trainer.H, rsm: Trainer.RANGE_SMOOTH,
                                   win: max(3, Int(Double(Trainer.RANGE_WIN) * Double(Trainer.W) / 640) | 1))
         print("training frames \(train.count); frame data prepared in the background")
         gmap = [Float](repeating: 0, count: cams.count * Trainer.GX * Trainer.GY * Trainer.GC)
         var tp = Date(); var l1s: Float = 0, sss: Float = 0, pls: Float = 0
         for it in 1...steps {
-            let k = schedule[it - 1]
-            let (l1, ss, pl) = try autoreleasepool { try step(k, it, steps, ext) }; l1s += l1; sss += ss; pls += pl
+            let frame = schedule[it - 1]
+            let (l1, ss, pl) = try autoreleasepool { try step(frame, it, steps, ext) }; l1s += l1; sss += ss; pls += pl
             if Trainer.DENSIFY_FROM <= it && Double(it) <= Trainer.DENSIFY_UNTIL_FRAC * Double(steps) && it % Trainer.DENSIFY_EVERY == 0 {
                 let td = Date()
-                let (pr, cl, sp) = autoreleasepool { densifyGPU(ext, &srng) }             // old buffers freed immediately (otherwise a GB leak every 200 steps)
+                let (pruned, clones, splits) = autoreleasepool { densifyGPU(ext, &srng) }   // old buffers freed immediately (otherwise a GB leak every 200 steps)
                 densT += Date().timeIntervalSince(td); densN += 1
-                if it % (Trainer.DENSIFY_EVERY * 10) == 0 { print("  densification \(it): pruned \(pr), clones \(cl), splits \(sp) -> \(model.n)") }
+                if it % (Trainer.DENSIFY_EVERY * 10) == 0 { print("  densification \(it): pruned \(pruned), clones \(clones), splits \(splits) -> \(model.n)") }
             }
             if it % 100 == 0 {
                 Progress.report(Double(it) / Double(steps))
-                var ti = mach_task_basic_info(); var cnt = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
-                _ = withUnsafeMutablePointer(to: &ti) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(cnt)) { task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &cnt) } }
+                let ti = Trainer.taskInfo()
                 let gabs = gmap.reduce(0) { $0 + abs($1) } / Float(max(gmap.count, 1))
                 print(String(format: "progress: step %d/%d, %.3f s/step, gaussians %d, L1 %.4f, SSIM %.4f, flatness %.5f, vignette %.4f %.4f, map |log| %.3f; memory: process %.2f GB, GPU %.2f GB",
                              it, steps, Date().timeIntervalSince(tp) / 100, model.n, l1s / 100, sss / 100, pls / 100, vig[0], vig[1], gabs,

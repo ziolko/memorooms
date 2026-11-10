@@ -4,10 +4,11 @@ import PackagePlugin
 
 @main struct EmbedKernels: BuildToolPlugin {
     func createBuildCommands(context: PluginContext, target: Target) throws -> [Command] {
-        let dir = context.package.directoryURL.appendingPathComponent("Kernels")
-        let ins = ["project", "raster", "util"].map { dir.appendingPathComponent("\($0).metal") }
-        let out = context.pluginWorkDirectoryURL.appendingPathComponent("EmbeddedKernels.swift")
-        return [.buildCommand(displayName: "Embedding Metal kernels", executable: try context.tool(named: "embed-kernels").url,
-                              arguments: [out.path] + ins.map { $0.path }, inputFiles: ins, outputFiles: [out])]
+        let kernelsDir = context.package.directoryURL.appendingPathComponent("Kernels")
+        let kernelFiles = ["project", "raster", "util"].map { kernelsDir.appendingPathComponent("\($0).metal") }
+        let outputFile = context.pluginWorkDirectoryURL.appendingPathComponent("EmbeddedKernels.swift")
+        let embedTool = try context.tool(named: "embed-kernels").url
+        return [.buildCommand(displayName: "Embedding Metal kernels", executable: embedTool,
+                              arguments: [outputFile.path] + kernelFiles.map { $0.path }, inputFiles: kernelFiles, outputFiles: [outputFile])]
     }
 }

@@ -16,16 +16,16 @@ struct Image8 {
     /// Grayscale like cv2.cvtColor(BGR2GRAY): Y = 0.299 R + 0.587 G + 0.114 B (fixed point, 14 bits).
     func gray() -> Image8 {
         if c == 1 { return self }
-        var g = Image8(w: w, h: h, c: 1)
-        px.withUnsafeBufferPointer { s in
-            g.px.withUnsafeMutableBufferPointer { d in
+        var out = Image8(w: w, h: h, c: 1)
+        px.withUnsafeBufferPointer { src in
+            out.px.withUnsafeMutableBufferPointer { dst in
                 for i in 0..<(w * h) {
-                    let b = Int(s[3 * i]), gg = Int(s[3 * i + 1]), r = Int(s[3 * i + 2])
-                    d[i] = UInt8((b * 1868 + gg * 9617 + r * 4899 + 8192) >> 14)
+                    let b = Int(src[3 * i]), g = Int(src[3 * i + 1]), r = Int(src[3 * i + 2])
+                    dst[i] = UInt8((b * 1868 + g * 9617 + r * 4899 + 8192) >> 14)
                 }
             }
         }
-        return g
+        return out
     }
 
     /// Rows y0..<y1.
@@ -37,14 +37,14 @@ struct Image8 {
 
     /// Downscale by an integer factor f: mean of each f×f block with rounding (like cv2.INTER_AREA at an integer scale).
     func shrink(_ f: Int) -> Image8 {
-        let ow = w / f, oh = h / f, n = f * f
+        let ow = w / f, oh = h / f, blockArea = f * f
         var o = Image8(w: ow, h: oh, c: c)
         for y in 0..<oh {
             for x in 0..<ow {
                 for ch in 0..<c {
-                    var s = 0
-                    for dy in 0..<f { for dx in 0..<f { s += Int(px[((y * f + dy) * w + x * f + dx) * c + ch]) } }
-                    o.px[(y * ow + x) * c + ch] = UInt8((s + n / 2) / n)
+                    var sum = 0
+                    for dy in 0..<f { for dx in 0..<f { sum += Int(px[((y * f + dy) * w + x * f + dx) * c + ch]) } }
+                    o.px[(y * ow + x) * c + ch] = UInt8((sum + blockArea / 2) / blockArea)
                 }
             }
         }
@@ -53,19 +53,21 @@ struct Image8 {
 
     /// Variance of the grayscale Laplacian (kernel [0 1 0; 1 -4 1; 0 1 0], border reflected without repetition like cv2.BORDER_REFLECT_101).
     func laplacianVar() -> Double {
-        let g = gray(); var s = 0.0, s2 = 0.0
-        func at(_ x: Int, _ y: Int) -> Double {
-            let xx = x < 0 ? -x : (x >= g.w ? 2 * g.w - 2 - x : x), yy = y < 0 ? -y : (y >= g.h ? 2 * g.h - 2 - y : y)
-            return Double(g.px[yy * g.w + xx])
+        let g = gray(); var sum = 0.0, sumSq = 0.0
+        @inline(__always) func reflect101(_ i: Int, _ size: Int) -> Int {                         // -1 -> 1, size -> size - 2
+            if i < 0 { return -i }
+            if i >= size { return 2 * size - 2 - i }
+            return i
         }
+        func at(_ x: Int, _ y: Int) -> Double { Double(g.px[reflect101(y, g.h) * g.w + reflect101(x, g.w)]) }
         for y in 0..<g.h {
             for x in 0..<g.w {
-                let l = at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1) - 4 * at(x, y)
-                s += l; s2 += l * l
+                let lap = at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1) - 4 * at(x, y)
+                sum += lap; sumSq += lap * lap
             }
         }
-        let n = Double(g.w * g.h); let m = s / n
-        return s2 / n - m * m
+        let n = Double(g.w * g.h); let mean = sum / n
+        return sumSq / n - mean * mean
     }
 
     func cgImage() -> CGImage {

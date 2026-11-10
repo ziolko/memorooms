@@ -30,27 +30,27 @@ import Network
     private var listener: NWListener? = nil
     /// Local network permission check: on macOS, when denied, the listener may still be “ready” while the Bonjour advertisement silently
     /// fails - browsing for our own service when denied waits with kDNSServiceErr_PolicyDenied (and returns to “ready” once allowed).
-    private var check: NWBrowser? = nil
+    private var permissionBrowser: NWBrowser? = nil
     private var activeObserver: NSObjectProtocol? = nil
     private var sessions = [ObjectIdentifier: PeerSession]()                  // live connections
-    private let q = DispatchQueue(label: "peer-receive")
+    private let queue = DispatchQueue(label: "peer-receive")
 
     func stop() {
-        listener?.cancel(); listener = nil; check?.cancel(); check = nil
+        listener?.cancel(); listener = nil; permissionBrowser?.cancel(); permissionBrowser = nil
         if let o = activeObserver { NotificationCenter.default.removeObserver(o); activeObserver = nil }
         on = false; ready = false; incoming = nil; problem = nil; denied = false
     }
 
     /// Browsing for our own service only to learn the permission state; restarted on returning to the app (e.g. from System Settings).
     private func checkPermission() {
-        check?.cancel()
-        let p = NWParameters(); p.includePeerToPeer = true
-        let b = NWBrowser(for: .bonjour(type: Self.service, domain: nil), using: p)
-        b.stateUpdateHandler = { [weak self, weak b] st in
+        permissionBrowser?.cancel()
+        let params = NWParameters(); params.includePeerToPeer = true
+        let browser = NWBrowser(for: .bonjour(type: Self.service, domain: nil), using: params)
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
             Task { @MainActor in
-                guard let self, let b, self.check === b else { return }
-                print("peer: local network permission - browsing \(st)")              // window: to the log; `livesplat receive`: to the screen
-                switch st {
+                guard let self, let browser, self.permissionBrowser === browser else { return }   // ignore a browser already replaced
+                print("peer: local network permission - browsing \(state)")           // window: to the log; `livesplat receive`: to the screen
+                switch state {
                 case .waiting(let e), .failed(let e):
                     if Self.policyDenied(e) { self.denied = true; self.problem = Self.deniedText }
                 case .ready:
@@ -59,23 +59,23 @@ import Network
                 }
             }
         }
-        b.browseResultsChangedHandler = { _, _ in }
-        b.start(queue: q); check = b
+        browser.browseResultsChangedHandler = { _, _ in }
+        browser.start(queue: queue); permissionBrowser = browser
     }
 
     func start() {
         guard listener == nil else { return }
         on = true; problem = nil
         let name = Host.current().localizedName ?? "Mac"
-        let p = NWParameters.tcp; p.includePeerToPeer = true
-        guard let l = try? NWListener(using: p) else { problem = "Could not open a connection for your iPhone."; return }
-        l.service = NWListener.Service(name: name, type: Self.service)
-        l.stateUpdateHandler = { [weak self] st in
+        let params = NWParameters.tcp; params.includePeerToPeer = true
+        guard let newListener = try? NWListener(using: params) else { problem = "Could not open a connection for your iPhone."; return }
+        newListener.service = NWListener.Service(name: name, type: Self.service)
+        newListener.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
-                switch st {
+                switch state {
                 case .ready:
                     self?.ready = true; if self?.denied == false { self?.problem = nil }   // denial: from browsing (checkPermission)
-                    print("peer: listening \(Self.service) “\(name)”, port \(l.port?.rawValue ?? 0)")   // window: to the log; `livesplat receive`: to the screen
+                    print("peer: listening \(Self.service) “\(name)”, port \(newListener.port?.rawValue ?? 0)")   // window: to the log; `livesplat receive`: to the screen
                 case .waiting(let e) where Self.policyDenied(e):                       // denial: the listener waits until the user allows it
                     self?.ready = false; self?.denied = true; self?.problem = Self.deniedText
                 case .failed(let e):
@@ -86,22 +86,22 @@ import Network
                 }
             }
         }
-        l.newConnectionHandler = { [weak self] c in
-            guard let self else { c.cancel(); return }
-            let s = PeerSession(c, base: Brand.places, queue: self.q, mac: name)
-            s.progress = { [weak self] i in Task { @MainActor in self?.incoming = i } }
-            s.finished = { [weak self] dir, video in Task { @MainActor in self?.incoming = nil; self?.onSession?(dir, video) } }
-            s.closed = { [weak self, weak s] in            // also a bare reachability check from the iPhone (connection without a message)
+        newListener.newConnectionHandler = { [weak self] connection in
+            guard let self else { connection.cancel(); return }
+            let session = PeerSession(connection, base: Brand.places, queue: self.queue, mac: name)
+            session.progress = { [weak self] incoming in Task { @MainActor in self?.incoming = incoming } }
+            session.finished = { [weak self] dir, video in Task { @MainActor in self?.incoming = nil; self?.onSession?(dir, video) } }
+            session.closed = { [weak self, weak session] in   // also a bare reachability check from the iPhone (connection without a message)
                 Task { @MainActor in
                     guard let self else { return }
-                    if let s { self.sessions.removeValue(forKey: ObjectIdentifier(s)) }
+                    if let session { self.sessions.removeValue(forKey: ObjectIdentifier(session)) }
                     if self.sessions.isEmpty { self.incoming = nil }        // another ongoing receive stays on screen
                 }
             }
-            Task { @MainActor in self.sessions[ObjectIdentifier(s)] = s }
-            s.run()
+            Task { @MainActor in self.sessions[ObjectIdentifier(session)] = session }
+            session.run()
         }
-        l.start(queue: q); listener = l
+        newListener.start(queue: queue); listener = newListener
         checkPermission()
         activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in if let self, self.on { self.checkPermission() } }
@@ -114,75 +114,100 @@ final class PeerSession: @unchecked Sendable {
     struct Header: Decodable { let v: Int; let session: String; let name: String; let size: Int }
     struct Reply: Encodable { let ok: Bool; let photos: Int; let state: String; let stage: String; let lines: [String] }
     static let chunk = 1 << 20
-    private let c: NWConnection, base: URL, q: DispatchQueue, mac: String
-    private var dir: URL? = nil, session = "", files = 0
+    private let connection: NWConnection, base: URL, queue: DispatchQueue, mac: String
+    private var dir: URL? = nil, session = "", files = 0                     // dir: <place>/capture of this session
     var progress: (PeerReceiver.Incoming?) -> Void = { _ in }
     var finished: (URL, Bool) -> Void = { _, _ in }
     var closed: () -> Void = {}
 
-    init(_ c: NWConnection, base: URL, queue: DispatchQueue, mac: String) { self.c = c; self.base = base; q = queue; self.mac = mac }
+    init(_ connection: NWConnection, base: URL, queue: DispatchQueue, mac: String) { self.connection = connection; self.base = base; self.queue = queue; self.mac = mac }
 
     func run() {
-        c.stateUpdateHandler = { [weak self] st in
-            switch st {
-            case .failed(let e): self?.drop("connection failed: \(e)")
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed(let error): self?.drop("connection failed: \(error)")
             case .cancelled: self?.closed()
             default: break
             }
         }
-        c.start(queue: q); readMessage()
+        connection.start(queue: queue); readMessage()
     }
 
     /// Ends the connection with the reason in the log (window: output; `livesplat receive`: screen).
-    private func drop(_ why: String) { print("peer: \(why)"); c.cancel() }
+    private func drop(_ why: String) { print("peer: \(why)"); connection.cancel() }
 
+    /// Next message: 4-byte big-endian header length, then the JSON header (then handle() reads the content).
     private func readMessage() {
-        c.receive(minimumIncompleteLength: 4, maximumLength: 4) { [self] d, _, eof, e in
-            guard let d, d.count == 4 else { if !eof { drop("missing header: \(e.map { "\($0)" } ?? "end of data")") } else { c.cancel() }; return }
-            let n = Int(d[d.startIndex]) << 24 | Int(d[d.startIndex + 1]) << 16 | Int(d[d.startIndex + 2]) << 8 | Int(d[d.startIndex + 3])
-            guard n > 0, n < 1 << 16 else { drop("bad header length \(n)"); return }
-            c.receive(minimumIncompleteLength: n, maximumLength: n) { [self] h, _, _, e in
-                guard let h, let hdr = try? JSONDecoder().decode(Header.self, from: h), hdr.v == 1 else { drop("bad header: \(h.flatMap { String(data: $0, encoding: .utf8) } ?? "none") \(e.map { "\($0)" } ?? "")"); return }
-                handle(hdr)
+        connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { [self] lengthBytes, _, eof, error in
+            guard let lengthBytes, lengthBytes.count == 4 else {
+                if !eof { drop("missing header: \(error.map { "\($0)" } ?? "end of data")") } else { connection.cancel() }
+                return
+            }
+            let b = lengthBytes.startIndex
+            let headerLength = Int(lengthBytes[b]) << 24 | Int(lengthBytes[b + 1]) << 16 | Int(lengthBytes[b + 2]) << 8 | Int(lengthBytes[b + 3])
+            guard headerLength > 0, headerLength < 1 << 16 else { drop("bad header length \(headerLength)"); return }
+            connection.receive(minimumIncompleteLength: headerLength, maximumLength: headerLength) { [self] headerData, _, _, error in
+                guard let headerData, let header = try? JSONDecoder().decode(Header.self, from: headerData), header.v == 1 else {
+                    let headerText = headerData.flatMap { String(data: $0, encoding: .utf8) } ?? "none"
+                    drop("bad header: \(headerText) \(error.map { "\($0)" } ?? "")")
+                    return
+                }
+                handle(header)
             }
         }
     }
 
-    private func handle(_ h: Header) {
-        if dir == nil {
-            let id = URL(fileURLWithPath: h.session).lastPathComponent
-            guard !id.isEmpty, !id.hasPrefix(".") else { drop("bad session name “\(h.session)”"); return }
+    private func handle(_ header: Header) {
+        if dir == nil {                                                       // first message: the session's capture folder
+            let id = URL(fileURLWithPath: header.session).lastPathComponent
+            guard !id.isEmpty, !id.hasPrefix(".") else { drop("bad session name “\(header.session)”"); return }
             session = id
-            let d = base.appendingPathComponent(id).appendingPathComponent("capture")
-            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true); dir = d
+            let captureDir = base.appendingPathComponent(id).appendingPathComponent("capture")
+            try? FileManager.default.createDirectory(at: captureDir, withIntermediateDirectories: true); dir = captureDir
         }
         guard let dir else { return }
-        let mark = dir.appendingPathComponent(".received")                    // “done” marker on disk: status after reconnecting is also “done”
-        switch h.name {
+        let doneMarker = dir.appendingPathComponent(".received")              // “done” marker on disk: status after reconnecting is also “done”
+        switch header.name {
         case "status":
-            if let m = try? String(contentsOf: mark, encoding: .utf8) { replyDone(video: m == "video") } else { reply(state: "receiving", stage: "Receiving on \(mac)…") }
+            if let marker = try? String(contentsOf: doneMarker, encoding: .utf8) {
+                replyDone(video: marker == "video")
+            } else {
+                reply(state: "receiving", stage: "Receiving on \(mac)…")
+            }
             readMessage()
         case "done":
             let video = makePlace(), place = dir.deletingLastPathComponent()
-            try? (video ? "video" : "novideo").write(to: mark, atomically: true, encoding: .utf8)
+            try? (video ? "video" : "novideo").write(to: doneMarker, atomically: true, encoding: .utf8)
             replyDone(video: video); finished(place, video); readMessage()
         default:
-            let name = URL(fileURLWithPath: h.name).lastPathComponent
-            guard !name.isEmpty, !name.hasPrefix("."), h.size >= 0 else { drop("bad file name “\(h.name)”"); return }
-            let f = dir.appendingPathComponent(name)
-            FileManager.default.createFile(atPath: f.path, contents: nil)
-            guard let fh = try? FileHandle(forWritingTo: f) else { drop("can't write \(f.path)"); return }
-            progress(.init(session: session, file: name, fraction: h.size > 4 * Self.chunk ? 0 : nil))
-            readPayload(fh, name: name, total: h.size, left: h.size)
+            let name = URL(fileURLWithPath: header.name).lastPathComponent
+            guard !name.isEmpty, !name.hasPrefix("."), header.size >= 0 else { drop("bad file name “\(header.name)”"); return }
+            let fileURL = dir.appendingPathComponent(name)
+            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+            guard let file = try? FileHandle(forWritingTo: fileURL) else { drop("can't write \(fileURL.path)"); return }
+            let showsPercent = header.size > 4 * Self.chunk                   // small files: no percentage
+            progress(.init(session: session, file: name, fraction: showsPercent ? 0 : nil))
+            readPayload(file, name: name, total: header.size, left: header.size)
         }
     }
 
-    private func readPayload(_ fh: FileHandle, name: String, total: Int, left: Int) {
-        if left == 0 { try? fh.close(); files += 1; reply(state: "receiving", stage: "Receiving on \(mac)…"); readMessage(); return }
-        c.receive(minimumIncompleteLength: 1, maximumLength: min(left, Self.chunk)) { [self] d, _, _, e in
-            guard let d, !d.isEmpty, (try? fh.write(contentsOf: d)) != nil else { try? fh.close(); drop("\(name): cut off after \(total - left) of \(total) B \(e.map { "(\($0))" } ?? "")"); return }
-            if total > 4 * Self.chunk { progress(.init(session: session, file: name, fraction: Double(total - left + d.count) / Double(total))) }
-            readPayload(fh, name: name, total: total, left: left - d.count)
+    private func readPayload(_ file: FileHandle, name: String, total: Int, left: Int) {
+        if left == 0 {
+            try? file.close(); files += 1
+            reply(state: "receiving", stage: "Receiving on \(mac)…"); readMessage()
+            return
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: min(left, Self.chunk)) { [self] chunk, _, _, error in
+            guard let chunk, !chunk.isEmpty, (try? file.write(contentsOf: chunk)) != nil else {
+                try? file.close()
+                drop("\(name): cut off after \(total - left) of \(total) B \(error.map { "(\($0))" } ?? "")")
+                return
+            }
+            if total > 4 * Self.chunk {
+                let received = total - left + chunk.count
+                progress(.init(session: session, file: name, fraction: Double(received) / Double(total)))
+            }
+            readPayload(file, name: name, total: total, left: left - chunk.count)
         }
     }
 
@@ -190,25 +215,29 @@ final class PeerSession: @unchecked Sendable {
     private func makePlace() -> Bool {
         guard let dir else { return false }
         let place = dir.deletingLastPathComponent(), names = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
-        let mov = ["video.mov", "back.mov"].first { names.contains($0) } ?? names.first { ["mov", "mp4"].contains(($0 as NSString).pathExtension.lowercased()) }
-        guard let mov else { return false }
-        let pj = place.appendingPathComponent("place.json")
-        if !FileManager.default.fileExists(atPath: pj.path) {
-            try? JSONEncoder().encode(PlaceInfo(title: session, video: dir.appendingPathComponent(mov).path, created: Date())).write(to: pj)
+        let videoName = ["video.mov", "back.mov"].first { names.contains($0) }
+            ?? names.first { ["mov", "mp4"].contains(($0 as NSString).pathExtension.lowercased()) }
+        guard let videoName else { return false }
+        let placeJSON = place.appendingPathComponent("place.json")
+        if !FileManager.default.fileExists(atPath: placeJSON.path) {
+            try? JSONEncoder().encode(PlaceInfo(title: session, video: dir.appendingPathComponent(videoName).path, created: Date())).write(to: placeJSON)
         }
         return true
     }
 
     private func replyDone(video: Bool) {
-        let n = ((try? FileManager.default.contentsOfDirectory(atPath: dir?.path ?? "")) ?? []).filter { !$0.hasPrefix(".") }.count
+        let fileCount = ((try? FileManager.default.contentsOfDirectory(atPath: dir?.path ?? "")) ?? []).filter { !$0.hasPrefix(".") }.count
         reply(state: "done", stage: video ? "Received by Memorooms on \(mac). Open the memory there to start."
                                            : "Received by Memorooms on \(mac), but there is no video in this session.",
-              lines: ["\(n) files", "Saved in \(dir?.deletingLastPathComponent().path ?? "")"])
+              lines: ["\(fileCount) files", "Saved in \(dir?.deletingLastPathComponent().path ?? "")"])
     }
 
+    /// Sends a reply: 4-byte big-endian length + JSON.
     private func reply(state: String, stage: String, lines: [String] = []) {
-        guard let j = try? JSONEncoder().encode(Reply(ok: true, photos: files, state: state, stage: stage, lines: lines)) else { return }
-        var out = Data([UInt8(j.count >> 24 & 255), UInt8(j.count >> 16 & 255), UInt8(j.count >> 8 & 255), UInt8(j.count & 255)]); out.append(j)
-        c.send(content: out, completion: .contentProcessed { _ in })
+        guard let json = try? JSONEncoder().encode(Reply(ok: true, photos: files, state: state, stage: stage, lines: lines)) else { return }
+        let length = json.count
+        var out = Data([UInt8(length >> 24 & 255), UInt8(length >> 16 & 255), UInt8(length >> 8 & 255), UInt8(length & 255)])
+        out.append(json)
+        connection.send(content: out, completion: .contentProcessed { _ in })
     }
 }

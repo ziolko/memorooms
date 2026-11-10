@@ -18,12 +18,13 @@ enum Brand {
     /// Compatibility with data written by earlier versions: an Application Support/Lived In directory is moved on first use, with a symlink
     /// left at the old location (places' place.json and video.json hold full paths to the videos).
     static let places: URL = {
-        let fm = FileManager.default, base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let old = base.appendingPathComponent("Lived In"), new = base.appendingPathComponent(name)
-        if !fm.fileExists(atPath: new.path), (try? fm.destinationOfSymbolicLink(atPath: old.path)) == nil, fm.fileExists(atPath: old.path) {
-            if (try? fm.moveItem(at: old, to: new)) != nil { try? fm.createSymbolicLink(at: old, withDestinationURL: new) }
+        let fileManager = FileManager.default, base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let oldDir = base.appendingPathComponent("Lived In"), newDir = base.appendingPathComponent(name)
+        func isSymlink(_ url: URL) -> Bool { (try? fileManager.destinationOfSymbolicLink(atPath: url.path)) != nil }
+        if !fileManager.fileExists(atPath: newDir.path), !isSymlink(oldDir), fileManager.fileExists(atPath: oldDir.path) {
+            if (try? fileManager.moveItem(at: oldDir, to: newDir)) != nil { try? fileManager.createSymbolicLink(at: oldDir, withDestinationURL: newDir) }
         }
-        return new.appendingPathComponent("Places")
+        return newDir.appendingPathComponent("Places")
     }()
     static var legacy: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("LiveSplat") }
     /// Preview state of memories without a working folder on this Mac (a file from someone else; settings, thumbnail): Application Support/Memorooms/Imported/<file>.
@@ -46,13 +47,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
-            if let p = ProcessInfo.processInfo.environment["LIVESPLAT_SHOT"] {        // diagnostics: window snapshot (without Metal layers) after 4 s
+            if let shotPath = ProcessInfo.processInfo.environment["LIVESPLAT_SHOT"] {   // diagnostics: window snapshot (without Metal layers) after 4 s
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [app, window] in
-                    guard let app, let s = window?.contentView?.bounds.size else { return }
-                    let v: AnyView = app.screen == .home ? AnyView(HomeView(scroll: false)) : AnyView(RootView())
-                    let r = ImageRenderer(content: v.environmentObject(app).environmentObject(app.job).environmentObject(app.peer).frame(width: s.width).background(Color(nsColor: .windowBackgroundColor))); r.scale = 2
-                    if let im = r.nsImage, let t = im.tiffRepresentation, let b = NSBitmapImageRep(data: t) {
-                        try? b.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: p))
+                    guard let app, let size = window?.contentView?.bounds.size else { return }
+                    let screenView: AnyView = app.screen == .home ? AnyView(HomeView(scroll: false)) : AnyView(RootView())
+                    let content = screenView.environmentObject(app).environmentObject(app.job).environmentObject(app.peer)
+                        .frame(width: size.width).background(Color(nsColor: .windowBackgroundColor))
+                    let renderer = ImageRenderer(content: content); renderer.scale = 2
+                    if let image = renderer.nsImage, let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) {
+                        try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shotPath))
                     }
                 }
             }
@@ -65,13 +68,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
             guard let app, app.job.running else { return .terminateNow }
-            let a = NSAlert()
-            a.messageText = "A memory is being created"
-            a.informativeText = "If you quit now, “\(app.job.title)” stops. Everything finished so far is kept, and you can continue it the next time you open Memorooms."
-            a.addButton(withTitle: "Keep Working"); a.addButton(withTitle: "Quit")
-            guard a.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            let alert = NSAlert()
+            alert.messageText = "A memory is being created"
+            alert.informativeText = "If you quit now, “\(app.job.title)” stops. Everything finished so far is kept, and you can continue it the next time you open Memorooms."
+            alert.addButton(withTitle: "Keep Working"); alert.addButton(withTitle: "Quit")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
             var replied = false
-            func reply() { if !replied { replied = true; NSApp.reply(toApplicationShouldTerminate: true) } }
+            func reply() { if !replied { replied = true; NSApp.reply(toApplicationShouldTerminate: true) } }   // whichever comes first: run stopped or 10 s
             app.job.afterStop = { reply() }
             app.job.stop()
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) { reply() }
@@ -83,13 +86,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 /// Launches the window (from main.swift).
 @MainActor func runGUI() -> Never {
-    let a = NSApplication.shared, d = AppDelegate()
-    a.setActivationPolicy(.regular); a.delegate = d
-    let menu = NSMenu(), item = NSMenuItem(), sub = NSMenu()                  // app menu: Hide (⌘H), Quit (⌘Q)
-    sub.addItem(withTitle: "Hide \(Brand.name)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-    sub.addItem(withTitle: "Quit \(Brand.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-    item.submenu = sub; menu.addItem(item); a.mainMenu = menu
-    withExtendedLifetime(d) { a.run() }
+    let application = NSApplication.shared, delegate = AppDelegate()
+    application.setActivationPolicy(.regular); application.delegate = delegate
+    let menu = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()          // app menu: Hide (⌘H), Quit (⌘Q)
+    appMenu.addItem(withTitle: "Hide \(Brand.name)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+    appMenu.addItem(withTitle: "Quit \(Brand.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    appItem.submenu = appMenu; menu.addItem(appItem); application.mainMenu = menu
+    withExtendedLifetime(delegate) { application.run() }
     exit(0)
 }
 
@@ -117,23 +120,34 @@ struct Place: Identifiable, Equatable {
     /// Horizontal field of view of the video (°) from the lens measured by COLMAP (video.json after step 3); before that nil (only an assumed 95° exists).
     var fieldOfView: Double? {
         guard FileManager.default.fileExists(atPath: dir.path + "/.done_colmap"),
-              let v = (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("video.json")))) as? [String: Any],
-              let w = v["width"] as? Double ?? (v["width"] as? Int).map(Double.init), let f = v["f"] as? Double, f > 0 else { return nil }
-        return 2 * atan(w / 2 / f) * 180 / .pi
+              let videoJSON = (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("video.json")))) as? [String: Any],
+              let width = videoJSON["width"] as? Double ?? (videoJSON["width"] as? Int).map(Double.init),
+              let focal = videoJSON["f"] as? Double, focal > 0 else { return nil }
+        return 2 * atan(width / 2 / focal) * 180 / .pi
     }
     /// Video not from the 0.5× lens (angle < 80°; iPhone ultra wide ~95-100°, main 1× ~65°): works, but room coverage is usually weaker.
     var narrowLens: Bool { (fieldOfView ?? 95) < 80 }
     static let narrowNote = "This video was filmed with the 1× camera. It will still work, but the 0.5× camera usually captures more of the room."
 
+    /// Path of the recording (place.json, otherwise "source" in video.json).
     var video: String? {
-        let v = (try? Data(contentsOf: dir.appendingPathComponent("place.json"))).flatMap({ try? JSONDecoder().decode(PlaceInfo.self, from: $0) })?.video
-            ?? (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("video.json")))).flatMap { ($0 as? [String: Any])?["source"] as? String }
-        return v.map { Paths.relocate($0, D: dir.path) }
+        func fromVideoJSON() -> String? {
+            let json = try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("video.json")))
+            return (json as? [String: Any])?["source"] as? String
+        }
+        let path = PlaceInfo.load(dir)?.video ?? fromVideoJSON()
+        return path.map { Paths.relocate($0, D: dir.path) }
     }
 }
 
 /// sample: Zip-NeRF sample id; allFrames: all frames are keyframes (samples, photo folders - no picking of the sharpest, Masks.allFrames).
-struct PlaceInfo: Codable { var title: String; let video: String; let created: Date; var sample: String? = nil; var allFrames: Bool? = nil }
+struct PlaceInfo: Codable {
+    var title: String; let video: String; let created: Date; var sample: String? = nil; var allFrames: Bool? = nil
+    /// <dir>/place.json, nil when missing or unreadable.
+    static func load(_ dir: URL) -> PlaceInfo? {
+        (try? Data(contentsOf: dir.appendingPathComponent("place.json"))).flatMap { try? JSONDecoder().decode(PlaceInfo.self, from: $0) }
+    }
+}
 
 enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) }
 
@@ -156,22 +170,22 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         reload()
         peer.onSession = { [weak self] dir, video in                           // session received: place in the list, not started
             guard let self else { return }
-            self.reload(); let t = dir.lastPathComponent                       // the received place shows as a tile; a dialog only on error
-            if !video { self.notice = "Received “\(t)” from your iPhone, but it has no video, so it cannot be turned into a memory here." }
-            self.notify("Received from iPhone", video ? "“\(t)” is ready to start." : "“\(t)” has no video.")
+            self.reload(); let name = dir.lastPathComponent                    // the received place shows as a tile; a dialog only on error
+            if !video { self.notice = "Received “\(name)” from your iPhone, but it has no video, so it cannot be turned into a memory here." }
+            self.notify("Received from iPhone", video ? "“\(name)” is ready to start." : "“\(name)” has no video.")
         }
                                                                               // listening only after choosing “From your iPhone” in the “+” tile, never at launch
-        let a = CommandLine.arguments                                         // livesplat gui <folder>: go straight to this place
-        if a.count > 2 && a[1] == "gui" {
-            let p = place(URL(fileURLWithPath: a[2]))
+        let args = CommandLine.arguments                                      // livesplat gui <folder>: go straight to this place
+        if args.count > 2 && args[1] == "gui" {
+            let p = place(URL(fileURLWithPath: args[2]))
             if ProcessInfo.processInfo.environment["LIVESPLAT_DEMO"] == "working" { job.demo(p.dir); screen = .working(p) }   // diagnostics: working screen
             else if p.done { screen = .viewing(p) } else { job.show(p.dir); screen = .working(p) }
         }
         job.onFinish = { [weak self] ok in
             guard let self, case .working(let p) = self.screen else { self?.reload(); return }
             self.reload()
-            let np = self.places.first { $0.dir.standardizedFileURL == p.dir.standardizedFileURL } ?? p   // now with its file in the library
-            if ok { self.screen = .viewing(np); self.notify("Your memory is ready", "\(np.title) is ready to walk through.") }
+            let updated = self.places.first { $0.dir.standardizedFileURL == p.dir.standardizedFileURL } ?? p   // now with its file in the library
+            if ok { self.screen = .viewing(updated); self.notify("Your memory is ready", "\(updated.title) is ready to walk through.") }
         }
         watchLibrary()
     }
@@ -180,62 +194,66 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
     private var watcher: DispatchSourceFileSystemObject? = nil, reloadTask: Task<Void, Never>? = nil
     private func watchLibrary() {
         let fd = Darwin.open(Library.dir.path, O_EVTONLY); guard fd >= 0 else { return }
-        let s = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .extend], queue: .main)
-        s.setEventHandler { [weak self] in
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .extend], queue: .main)
+        source.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
-                self?.reloadTask?.cancel()
-                self?.reloadTask = Task { [weak self] in try? await Task.sleep(for: .milliseconds(500)); if !Task.isCancelled { self?.reload() } }
+                self?.reloadTask?.cancel()                                    // debounce: reload only after 0.5 s without changes
+                self?.reloadTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if !Task.isCancelled { self?.reload() }
+                }
             }
         }
-        s.setCancelHandler { close(fd) }
-        s.resume(); watcher = s
+        source.setCancelHandler { close(fd) }
+        source.resume(); watcher = source
     }
 
-    func place(_ d: URL) -> Place {
-        let info = (try? Data(contentsOf: d.appendingPathComponent("place.json"))).flatMap { try? JSONDecoder().decode(PlaceInfo.self, from: $0) }
-        let made = (try? FileManager.default.attributesOfItem(atPath: d.path)[.creationDate] as? Date) ?? Date()
-        return Place(dir: d, title: info?.title ?? d.lastPathComponent, created: info?.created ?? made)
+    func place(_ dir: URL) -> Place {
+        let info = PlaceInfo.load(dir)
+        let made = (try? FileManager.default.attributesOfItem(atPath: dir.path)[.creationDate] as? Date) ?? Date()
+        return Place(dir: dir, title: info?.title ?? dir.lastPathComponent, created: info?.created ?? made)
     }
 
     /// List: library files (ours - with the working folder by id in the header; foreign - state in Imported/), then working folders without a file
     /// in the library (in progress, unfinished, from older versions not yet moved). A folder with finished training but no result = file deleted by the
     /// user - skipped.
     func reload() {
-        let fm = FileManager.default
-        var out = [Place](), claimed = Set<String>()
+        let fileManager = FileManager.default
+        var out = [Place](), claimed = Set<String>()                          // claimed: working folders shown through their library file
         // a working folder belongs to one file with its id: name = title from place.json, otherwise the oldest; copies (e.g. “Flowers copy”) -
         // separate memories with state in Imported/ (like a file from someone else) and a copy of the thumbnail
-        let files = Library.plys().map { f -> (URL, Library.Meta, Date) in
-            let m = Library.meta(f.path)
-            return (f, m, (try? fm.attributesOfItem(atPath: f.path)[.creationDate] as? Date) ?? Date())
-        }.sorted { $0.2 < $1.2 }
-        var owner = [String: URL]()
-        for (f, m, _) in files {
-            guard let id = m.id, fm.fileExists(atPath: Brand.places.appendingPathComponent(id).path) else { continue }
-            let t = (try? Data(contentsOf: Brand.places.appendingPathComponent(id).appendingPathComponent("place.json"))).flatMap { try? JSONDecoder().decode(PlaceInfo.self, from: $0) }?.title
-            if owner[id] == nil || f.deletingPathExtension().lastPathComponent == t { owner[id] = f }
+        let files = Library.plys().map { file -> (url: URL, meta: Library.Meta, created: Date) in
+            let meta = Library.meta(file.path)
+            return (file, meta, (try? fileManager.attributesOfItem(atPath: file.path)[.creationDate] as? Date) ?? Date())
+        }.sorted { $0.created < $1.created }
+        var owner = [String: URL]()                                           // working folder id -> the library file that owns it
+        for (file, meta, _) in files {
+            guard let id = meta.id, fileManager.fileExists(atPath: Brand.places.appendingPathComponent(id).path) else { continue }
+            let placeTitle = PlaceInfo.load(Brand.places.appendingPathComponent(id))?.title
+            if owner[id] == nil || file.deletingPathExtension().lastPathComponent == placeTitle { owner[id] = file }
         }
-        for (f, m, fileMade) in files {
-            let title = f.deletingPathExtension().lastPathComponent, made = m.recorded ?? m.created ?? fileMade   // on the tile: recording date
-            if let id = m.id, owner[id] == f {
-                claimed.insert(id); out.append(Place(dir: Brand.places.appendingPathComponent(id), title: title, created: made, file: f, generated: m.created, credit: m.credit))
+        for (file, meta, fileCreated) in files {
+            let title = file.deletingPathExtension().lastPathComponent, made = meta.recorded ?? meta.created ?? fileCreated   // on the tile: recording date
+            if let id = meta.id, owner[id] == file {
+                claimed.insert(id)
+                out.append(Place(dir: Brand.places.appendingPathComponent(id), title: title, created: made, file: file, generated: meta.created, credit: meta.credit))
             } else {                                                           // a copy, from someone else (no working folder) or from another program
-                let d = Brand.imported.appendingPathComponent(f.lastPathComponent)
-                if let id = m.id, owner[id] != nil, !fm.fileExists(atPath: d.appendingPathComponent("thumb.jpg").path) {
-                    try? fm.createDirectory(at: d, withIntermediateDirectories: true)
-                    try? fm.copyItem(at: Brand.places.appendingPathComponent(id).appendingPathComponent("thumb.jpg"), to: d.appendingPathComponent("thumb.jpg"))
+                let stateDir = Brand.imported.appendingPathComponent(file.lastPathComponent)
+                if let id = meta.id, owner[id] != nil, !fileManager.fileExists(atPath: stateDir.appendingPathComponent("thumb.jpg").path) {
+                    try? fileManager.createDirectory(at: stateDir, withIntermediateDirectories: true)
+                    try? fileManager.copyItem(at: Brand.places.appendingPathComponent(id).appendingPathComponent("thumb.jpg"), to: stateDir.appendingPathComponent("thumb.jpg"))
                 }
-                out.append(Place(dir: d, title: title, created: made, file: f, generated: m.created, supported: m.start != nil, credit: m.credit))
+                out.append(Place(dir: stateDir, title: title, created: made, file: file, generated: meta.created, supported: meta.start != nil, credit: meta.credit))
             }
         }
         for base in [Brand.places, Brand.legacy] {
-            for n in (try? fm.contentsOfDirectory(atPath: base.path)) ?? [] where !(base == Brand.places && claimed.contains(n)) {
-                let d = base.appendingPathComponent(n)
-                if fm.fileExists(atPath: d.path + "/.done_train") && Result.find(d.path) == nil { continue }
-                if fm.fileExists(atPath: d.path + "/place.json") || fm.fileExists(atPath: d.path + "/run.log") {
-                    let p = place(d); out.append(p)
-                    if !fm.fileExists(atPath: p.thumb.path), let v = p.video, fm.fileExists(atPath: v) {   // no thumbnail: from the video, then refresh
-                        Thumbs.save(URL(fileURLWithPath: v), to: p.thumb) { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
+            for name in (try? fileManager.contentsOfDirectory(atPath: base.path)) ?? [] where !(base == Brand.places && claimed.contains(name)) {
+                let dir = base.appendingPathComponent(name)
+                if fileManager.fileExists(atPath: dir.path + "/.done_train") && Result.find(dir.path) == nil { continue }
+                if fileManager.fileExists(atPath: dir.path + "/place.json") || fileManager.fileExists(atPath: dir.path + "/run.log") {
+                    let p = place(dir); out.append(p)
+                    if !fileManager.fileExists(atPath: p.thumb.path), let video = p.video, fileManager.fileExists(atPath: video) {   // no thumbnail: from the video, then refresh
+                        Thumbs.save(URL(fileURLWithPath: video), to: p.thumb) { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
                     }
                 }
             }
@@ -254,20 +272,21 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
     /// APFS volume the copy is a clone - takes no space). It stays, like iPhone recordings (for reprocessing).
     func start(_ video: URL) {
         if busy("start this one") { return }
-        let title = Thumbs.title(video), fm = FileManager.default
-        var d = Brand.places.appendingPathComponent(title), k = 2
-        while fm.fileExists(atPath: d.path) { d = Brand.places.appendingPathComponent("\(title) \(k)"); k += 1 }
-        let cap = d.appendingPathComponent("capture"), local = cap.appendingPathComponent(video.lastPathComponent)
-        try? fm.createDirectory(at: cap, withIntermediateDirectories: true)
-        try? JSONEncoder().encode(PlaceInfo(title: title, video: local.path, created: Date(), allFrames: Thumbs.isFolder(video) ? true : nil)).write(to: d.appendingPathComponent("place.json"))
-        Thumbs.save(video, to: d.appendingPathComponent("thumb.jpg"))
-        let p = place(d); reload()
+        let title = Thumbs.title(video), fileManager = FileManager.default
+        var placeDir = Brand.places.appendingPathComponent(title), number = 2         // first free name: “title”, “title 2”, …
+        while fileManager.fileExists(atPath: placeDir.path) { placeDir = Brand.places.appendingPathComponent("\(title) \(number)"); number += 1 }
+        let captureDir = placeDir.appendingPathComponent("capture"), local = captureDir.appendingPathComponent(video.lastPathComponent)
+        try? fileManager.createDirectory(at: captureDir, withIntermediateDirectories: true)
+        let info = PlaceInfo(title: title, video: local.path, created: Date(), allFrames: Thumbs.isFolder(video) ? true : nil)
+        try? JSONEncoder().encode(info).write(to: placeDir.appendingPathComponent("place.json"))
+        Thumbs.save(video, to: placeDir.appendingPathComponent("thumb.jpg"))
+        let p = place(placeDir); reload()
         screen = .working(p); copying = true
         Task.detached {
             let ok = (try? FileManager.default.copyItem(at: video, to: local)) != nil
             await MainActor.run {
                 self.copying = false
-                if ok { self.job.start(video: local, dir: d) } else { self.job.failedStep = "frames" }
+                if ok { self.job.start(video: local, dir: placeDir) } else { self.job.failedStep = "frames" }
             }
         }
     }
@@ -279,100 +298,112 @@ enum Screen: Equatable { case home, chosen(URL), working(Place), viewing(Place) 
         notice = "Another memory is being created right now. You can \(what) when it's done."; return true
     }
 
-    func startSample(_ s: Samples.Item) {
+    func startSample(_ sample: Samples.Item) {
         if busy("try the sample") { return }
-        let fm = FileManager.default, title = "\(s.title) (sample)"
-        var d = Brand.places.appendingPathComponent("sample-\(s.id)"), k = 2
-        while fm.fileExists(atPath: d.path) { d = Brand.places.appendingPathComponent("sample-\(s.id) \(k)"); k += 1 }
-        let video = d.appendingPathComponent("capture/video.mov")
-        try? fm.createDirectory(at: video.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(PlaceInfo(title: title, video: video.path, created: Date(), sample: s.id, allFrames: true)).write(to: d.appendingPathComponent("place.json"))
-        if let t = Samples.thumb(s.id) { try? fm.copyItem(at: t, to: d.appendingPathComponent("thumb.jpg")) }
-        let p = place(d); reload()
-        screen = .working(p); job.start(video: video, dir: d)
+        let fileManager = FileManager.default, title = "\(sample.title) (sample)"
+        var placeDir = Brand.places.appendingPathComponent("sample-\(sample.id)"), number = 2
+        while fileManager.fileExists(atPath: placeDir.path) { placeDir = Brand.places.appendingPathComponent("sample-\(sample.id) \(number)"); number += 1 }
+        let video = placeDir.appendingPathComponent("capture/video.mov")
+        try? fileManager.createDirectory(at: video.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let info = PlaceInfo(title: title, video: video.path, created: Date(), sample: sample.id, allFrames: true)
+        try? JSONEncoder().encode(info).write(to: placeDir.appendingPathComponent("place.json"))
+        if let thumb = Samples.thumb(sample.id) { try? fileManager.copyItem(at: thumb, to: placeDir.appendingPathComponent("thumb.jpg")) }
+        let p = place(placeDir); reload()
+        screen = .working(p); job.start(video: video, dir: placeDir)
     }
 
     /// Finishing an interrupted place (completed steps are skipped).
     func resume(_ p: Place) {
         if busy("continue “\(p.title)”") { return }
-        guard let v = p.video, FileManager.default.fileExists(atPath: v) || p.sample != nil else { job.failedStep = "frames"; screen = .working(p); return }   // sample: the "sample" step downloads the video
-        screen = .working(p); job.start(video: URL(fileURLWithPath: v), dir: p.dir)
+        // sample: the video may be missing - the "sample" step downloads it
+        guard let video = p.video, FileManager.default.fileExists(atPath: video) || p.sample != nil else {
+            job.failedStep = "frames"; screen = .working(p); return
+        }
+        screen = .working(p); job.start(video: URL(fileURLWithPath: video), dir: p.dir)
     }
 
     func open(_ p: Place) {
         if !p.supported { notice = "“\(p.title)” wasn't made with Memorooms, so it can't be opened here."; return }
-        if p.done { screen = .viewing(p) }
-        else if job.running { if job.isFor(p) { screen = .working(p) } else { notice = "Another memory is being created right now. You can continue “\(p.title)” when it's done." } }
-        else { job.show(p.dir); screen = .working(p) }                       // not started: “Continue” / “Try again” on the place screen
+        if p.done {
+            screen = .viewing(p)
+        } else if job.running {
+            if job.isFor(p) { screen = .working(p) } else { notice = "Another memory is being created right now. You can continue “\(p.title)” when it's done." }
+        } else {
+            job.show(p.dir); screen = .working(p)                             // not started: “Continue” / “Try again” on the place screen
+        }
     }
 
     /// Rename: the file in the library (file name = memory name; foreign splat - also its state folder) and title in the working folder's
     /// place.json (the result's name on publishing, when the memory is still processing). The working folder is unchanged.
     func rename(_ p: Place, to name: String) {
-        let t = name.trimmingCharacters(in: .whitespacesAndNewlines), fm = FileManager.default
-        guard !t.isEmpty, t != p.title else { return }
-        if let f = p.file {
-            let nu = Library.freeURL(t, except: f)
-            guard (try? fm.moveItem(at: f, to: nu)) != nil else { notice = "Could not rename “\(p.title)”."; return }
-            if p.dir.deletingLastPathComponent().standardizedFileURL == Brand.imported.standardizedFileURL, fm.fileExists(atPath: p.dir.path) {
-                try? fm.moveItem(at: p.dir, to: Brand.imported.appendingPathComponent(nu.lastPathComponent))
+        let newTitle = name.trimmingCharacters(in: .whitespacesAndNewlines), fileManager = FileManager.default
+        guard !newTitle.isEmpty, newTitle != p.title else { return }
+        if let file = p.file {
+            let newFile = Library.freeURL(newTitle, except: file)
+            guard (try? fileManager.moveItem(at: file, to: newFile)) != nil else { notice = "Could not rename “\(p.title)”."; return }
+            let isImported = p.dir.deletingLastPathComponent().standardizedFileURL == Brand.imported.standardizedFileURL
+            if isImported, fileManager.fileExists(atPath: p.dir.path) {
+                try? fileManager.moveItem(at: p.dir, to: Brand.imported.appendingPathComponent(newFile.lastPathComponent))
             }
         }
-        if fm.fileExists(atPath: p.dir.appendingPathComponent("place.json").path) {
-            let pj = p.dir.appendingPathComponent("place.json")                // only the name; the rest (sample, allFrames) unchanged
-            var info = (try? Data(contentsOf: pj)).flatMap { try? JSONDecoder().decode(PlaceInfo.self, from: $0) } ?? PlaceInfo(title: t, video: p.video ?? "", created: p.created)
-            info.title = t
-            try? JSONEncoder().encode(info).write(to: pj)
+        if fileManager.fileExists(atPath: p.dir.appendingPathComponent("place.json").path) {
+            let placeJSON = p.dir.appendingPathComponent("place.json")         // only the name; the rest (sample, allFrames) unchanged
+            var info = PlaceInfo.load(p.dir) ?? PlaceInfo(title: newTitle, video: p.video ?? "", created: p.created)
+            info.title = newTitle
+            try? JSONEncoder().encode(info).write(to: placeJSON)
         }
         reload()
     }
 
     /// To the Trash: the library file and the working folder (or a foreign splat's state folder).
     func trash(_ p: Place) {
-        let fm = FileManager.default
-        if let f = p.file { try? fm.trashItem(at: f, resultingItemURL: nil) }
-        if fm.fileExists(atPath: p.dir.path) { try? fm.trashItem(at: p.dir, resultingItemURL: nil) }
+        let fileManager = FileManager.default
+        if let file = p.file { try? fileManager.trashItem(at: file, resultingItemURL: nil) }
+        if fileManager.fileExists(atPath: p.dir.path) { try? fileManager.trashItem(at: p.dir, resultingItemURL: nil) }
         reload()
     }
 
     func notify(_ title: String, _ body: String) {
         guard Bundle.main.bundleIdentifier != nil, !NSApp.isActive else { return }
-        let c = UNMutableNotificationContent(); c.title = title; c.body = body; c.sound = .default
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+        let content = UNMutableNotificationContent(); content.title = title; content.body = body; content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 }
 
 enum Thumbs {
     static func isFolder(_ u: URL) -> Bool { (try? u.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
     /// Place name: the video or directory name; for a directory named like “images” - the name of the directory above it (e.g. alameda/images -> alameda).
-    static func title(_ u: URL) -> String {
-        if isFolder(u) {
-            let n = u.lastPathComponent
-            return n.lowercased().hasPrefix("images") || ["photos", "pictures", "jpg", "frames"].contains(n.lowercased()) ? u.deletingLastPathComponent().lastPathComponent : n
+    static func title(_ url: URL) -> String {
+        if isFolder(url) {
+            let name = url.lastPathComponent, lower = name.lowercased()
+            let isGenericName = lower.hasPrefix("images") || ["photos", "pictures", "jpg", "frames"].contains(lower)
+            return isGenericName ? url.deletingLastPathComponent().lastPathComponent : name
         }
-        return u.deletingPathExtension().lastPathComponent
+        return url.deletingPathExtension().lastPathComponent
     }
     /// The directory's middle photo, rotated per EXIF, longer side at most side.
     static func photo(_ dir: URL, side: Int) -> CGImage? {
-        let ph = Frames.photos(dir.path)
-        guard !ph.isEmpty, let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: ph[ph.count / 2]) as CFURL, nil) else { return nil }
+        let photos = Frames.photos(dir.path)
+        guard !photos.isEmpty, let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: photos[photos.count / 2]) as CFURL, nil) else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                                                             kCGImageSourceThumbnailMaxPixelSize: side] as CFDictionary)
     }
-    static func write(_ im: CGImage, _ out: URL) {
-        guard let d = CGImageDestinationCreateWithURL(out as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
-        CGImageDestinationAddImage(d, im, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary); CGImageDestinationFinalize(d)
+    static func write(_ image: CGImage, _ out: URL) {
+        guard let destination = CGImageDestinationCreateWithURL(out as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary); CGImageDestinationFinalize(destination)
     }
     /// Frame from the 3rd second of the video (or the directory's middle photo) as JPEG (place thumbnail).
     static func save(_ video: URL, to out: URL, done: (@Sendable () -> Void)? = nil) {
         if isFolder(video) {
-            DispatchQueue.global().async { if let im = photo(video, side: 960) { write(im, out) }; done?() }
+            DispatchQueue.global().async { if let image = photo(video, side: 960) { write(image, out) }; done?() }
             return
         }
-        let g = AVAssetImageGenerator(asset: AVURLAsset(url: video)); g.appliesPreferredTrackTransform = true; g.maximumSize = CGSize(width: 960, height: 960)
-        g.generateCGImageAsynchronously(for: CMTime(seconds: 3, preferredTimescale: 600)) { im, _, _ in
-            guard let im, let d = CGImageDestinationCreateWithURL(out as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
-            CGImageDestinationAddImage(d, im, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary); CGImageDestinationFinalize(d)
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: video))
+        generator.appliesPreferredTrackTransform = true; generator.maximumSize = CGSize(width: 960, height: 960)
+        generator.generateCGImageAsynchronously(for: CMTime(seconds: 3, preferredTimescale: 600)) { image, _, _ in
+            // like write(), but done is not called when writing fails
+            guard let image, let destination = CGImageDestinationCreateWithURL(out as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary); CGImageDestinationFinalize(destination)
             done?()
         }
     }
@@ -401,25 +432,33 @@ enum Thumbs {
     static let REF_SECONDS = 140.0, KEYS_PER_SECOND = 9.0, TRAIN_STEP_SECONDS = 0.07
     /// Typical step times for a recording (s): seconds - video duration, frames - training frames (nil: from the video duration).
     static func weights(seconds: Double, frames: Int? = nil) -> [String: Double] {
-        let n = frames ?? Int(seconds * KEYS_PER_SECOND)
-        var w = [String: Double]()
+        let frameCount = frames ?? Int(seconds * KEYS_PER_SECOND)
+        var weights = [String: Double]()
         for (id, base) in plan {
-            w[id] = id == "models" || id == "sample" ? base : id == "train" ? Double(Trainer.steps(frames: max(1, n))) * TRAIN_STEP_SECONDS : max(1, base * seconds / REF_SECONDS)
+            switch id {
+            case "models", "sample": weights[id] = base                     // downloads: independent of the recording
+            case "train": weights[id] = Double(Trainer.steps(frames: max(1, frameCount))) * TRAIN_STEP_SECONDS
+            default: weights[id] = max(1, base * seconds / REF_SECONDS)
+            }
         }
-        return w
+        return weights
     }
     /// Estimated time of the whole run (s, without downloading models).
-    static func estimate(seconds: Double, frames: Int? = nil) -> Double { weights(seconds: seconds, frames: frames).filter { $0.key != "models" && $0.key != "sample" }.values.reduce(0, +) }
+    static func estimate(seconds: Double, frames: Int? = nil) -> Double {
+        let processing = weights(seconds: seconds, frames: frames).filter { $0.key != "models" && $0.key != "sample" }
+        return processing.values.reduce(0, +)
+    }
     private var seconds: Double? = nil
     /// Step weights for this recording (progress and time remaining); frames: number of training frames, once known (split.json).
     func rescale(seconds s: Double, frames: Int? = nil) {
         guard s > 0 else { return }
-        seconds = s; let w = Job.weights(seconds: s, frames: frames)
-        for i in steps.indices { if let v = w[steps[i].id] { steps[i].weight = v } }
+        seconds = s; let weights = Job.weights(seconds: s, frames: frames)
+        for i in steps.indices { if let weight = weights[steps[i].id] { steps[i].weight = weight } }
     }
     /// Number of the place's training frames (after the split step), otherwise nil.
-    static func trainFrames(_ d: URL) -> Int? {
-        ((try? JSONSerialization.jsonObject(with: Data(contentsOf: d.appendingPathComponent("session/split.json")))) as? [String: Any])?["train"].flatMap { ($0 as? [Any])?.count }
+    static func trainFrames(_ dir: URL) -> Int? {
+        let split = (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("session/split.json")))) as? [String: Any]
+        return (split?["train"] as? [Any])?.count
     }
     /// The "Getting ready" stage is visible only when models need downloading (step "models" skipped = stage hidden, WorkingView).
     static let stages = [
@@ -453,15 +492,22 @@ enum Thumbs {
     private var timer: Timer? = nil
     private var stopping = false
 
-    var overall: Double { steps.reduce(0) { $0 + $1.weight * ($1.state == .done || $1.state == .skipped ? 1 : $1.frac) } / steps.reduce(0) { $0 + $1.weight } }
+    /// Weighted fraction done of the given steps (0...1): finished steps count fully, the running one by its progress.
+    private static func weightedFraction(_ steps: [Step]) -> Double {
+        let doneWeight = steps.reduce(0) { $0 + $1.weight * ($1.state == .done || $1.state == .skipped ? 1 : $1.frac) }
+        let totalWeight = steps.reduce(0) { $0 + $1.weight }
+        return doneWeight / totalWeight
+    }
+    var overall: Double { Job.weightedFraction(steps) }
     var elapsed: Double { started.map { now.timeIntervalSince($0) } ?? 0 }
     /// Time remaining from this run's pace (after the first minute), before that nil.
-    var eta: Double? { let d = overall - startFrac; guard running, d > 0.01, elapsed > 60 else { return nil }; return elapsed / d * (1 - overall) }
-
-    func stageFrac(_ s: Stage) -> Double {
-        let st = steps.filter { s.steps.contains($0.id) }, w = st.reduce(0) { $0 + $1.weight }
-        return st.reduce(0) { $0 + $1.weight * ($1.state == .done || $1.state == .skipped ? 1 : $1.frac) } / w
+    var eta: Double? {
+        let doneThisRun = overall - startFrac
+        guard running, doneThisRun > 0.01, elapsed > 60 else { return nil }
+        return elapsed / doneThisRun * (1 - overall)
     }
+
+    func stageFrac(_ stage: Stage) -> Double { Job.weightedFraction(steps.filter { stage.steps.contains($0.id) }) }
     /// Step done: a marker in the place folder; models - shared by all places.
     static func finished(_ id: String, _ d: URL) -> Bool {
         if id == "sample" && Samples.of(d.path) == nil { return true }        // regular place: the sample step doesn't apply
@@ -470,16 +516,16 @@ enum Thumbs {
     /// A step that doesn't occur in this place or leaves no marker (models, sample in a regular place): “skipped”, not “done”.
     static func skippable(_ id: String, _ d: URL) -> Bool { id == "models" || (id == "sample" && Samples.of(d.path) == nil) }
 
-    func stageState(_ s: Stage) -> State {
-        let st = steps.filter { s.steps.contains($0.id) }
-        if st.contains(where: { $0.state == .failed }) { return .failed }
-        if st.allSatisfy({ $0.state == .done || $0.state == .skipped }) { return .done }
-        if running && st.contains(where: { $0.state == .running || $0.state == .done || $0.state == .skipped }) { return .running }
+    func stageState(_ stage: Stage) -> State {
+        let stageSteps = steps.filter { stage.steps.contains($0.id) }
+        if stageSteps.contains(where: { $0.state == .failed }) { return .failed }
+        if stageSteps.allSatisfy({ $0.state == .done || $0.state == .skipped }) { return .done }
+        if running && stageSteps.contains(where: { $0.state == .running || $0.state == .done || $0.state == .skipped }) { return .running }
         return .pending
     }
 
     /// Human-friendly error: what happened and what to do.
-    var problem: (String, String)? {
+    var problem: (title: String, advice: String)? {
         guard let f = failedStep else { return nil }
         switch f {
         case "sample": return ("We couldn't download the sample.", "Check your internet connection and try again. What's already downloaded is kept.")
@@ -493,71 +539,90 @@ enum Thumbs {
     }
 
     /// Demo state (working-screen screenshot without computing): two stages done, the third halfway, 25 min since start.
-    func demo(_ d: URL) {
-        dir = d
-        for i in steps.indices { steps[i].state = i < 6 ? .done : i == 6 ? .running : .pending; steps[i].frac = i == 6 ? 0.5 : 0 }
+    func demo(_ placeDir: URL) {
+        dir = placeDir
+        let runningIndex = 6
+        for i in steps.indices {
+            if i < runningIndex { steps[i].state = .done } else if i == runningIndex { steps[i].state = .running } else { steps[i].state = .pending }
+            steps[i].frac = i == runningIndex ? 0.5 : 0
+        }
         running = true; started = Date().addingTimeInterval(-1500); now = Date()
     }
 
     /// Place state without running: steps from markers, failed step from status.json; otherwise (stopped, interrupted, no file) - paused.
-    func show(_ d: URL) {
+    func show(_ placeDir: URL) {
         guard !running else { return }
-        dir = d; log = []; started = nil
-        for i in steps.indices { steps[i].state = Job.finished(steps[i].id, d) ? (Job.skippable(steps[i].id, d) ? .skipped : .done) : .pending; steps[i].frac = 0 }
-        let st = RunStatus.load(d.path), failed = st?.state == .failed ? st?.step : nil
-        if let f = failed, let i = steps.firstIndex(where: { $0.id == f }) { steps[i].state = .failed; failedStep = f } else { failedStep = "stopped" }
+        dir = placeDir; log = []; started = nil
+        for i in steps.indices {
+            let id = steps[i].id
+            if !Job.finished(id, placeDir) { steps[i].state = .pending }
+            else if Job.skippable(id, placeDir) { steps[i].state = .skipped }
+            else { steps[i].state = .done }
+            steps[i].frac = 0
+        }
+        let status = RunStatus.load(placeDir.path), failed = status?.state == .failed ? status?.step : nil
+        if let failed, let i = steps.firstIndex(where: { $0.id == failed }) { steps[i].state = .failed; failedStep = failed } else { failedStep = "stopped" }
     }
 
-    func start(video: URL, dir d: URL) {
+    func start(video: URL, dir placeDir: URL) {
         guard !running else { return }
-        dir = d; log = []; failedStep = nil
-        let known = Job.trainFrames(d)
-        if let smp = Samples.of(d.path), !FileManager.default.fileExists(atPath: video.path) { rescale(seconds: smp.seconds, frames: known ?? Int(smp.seconds * 5)) }   // sample: video not downloaded yet (5 fps)
-        else { Task { [weak self] in let s = await Thumbs.duration(video); self?.rescale(seconds: s, frames: known ?? Thumbs.frames(video, seconds: s)) } }   // weights for the recording duration
-        for i in steps.indices {
-            steps[i].state = Job.finished(steps[i].id, d) ? .skipped : .pending; steps[i].frac = 0
+        dir = placeDir; log = []; failedStep = nil
+        // step weights for the recording duration
+        let knownFrames = Job.trainFrames(placeDir)
+        if let sample = Samples.of(placeDir.path), !FileManager.default.fileExists(atPath: video.path) {
+            rescale(seconds: sample.seconds, frames: knownFrames ?? Int(sample.seconds * 5))   // sample: video not downloaded yet (5 fps)
+        } else {
+            Task { [weak self] in
+                let duration = await Thumbs.duration(video)
+                self?.rescale(seconds: duration, frames: knownFrames ?? Thumbs.frames(video, seconds: duration))
+            }
         }
-        let p = Process()
-        p.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
-        p.arguments = ["run", video.path, d.path]
+        for i in steps.indices {
+            steps[i].state = Job.finished(steps[i].id, placeDir) ? .skipped : .pending; steps[i].frac = 0
+        }
+        let process = Process()
+        process.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        process.arguments = ["run", video.path, placeDir.path]
         var env = ProcessInfo.processInfo.environment
         env["LIVESPLAT_MODELS"] = Paths.models
-        p.environment = env; p.currentDirectoryURL = d
-        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-            let data = h.availableData
+        process.environment = env; process.currentDirectoryURL = placeDir
+        let pipe = Pipe(); process.standardOutput = pipe; process.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
             Task { @MainActor in self?.feed(data) }
         }
-        p.terminationHandler = { [weak self] pr in
-            let code = pr.terminationStatus
+        process.terminationHandler = { [weak self] finished in
+            let code = finished.terminationStatus
             Task { @MainActor in self?.ended(code) }
         }
-        do { try p.run() } catch { failedStep = "unknown"; return }
-        proc = p; running = true; started = Date(); now = Date(); startFrac = overall
+        do { try process.run() } catch { failedStep = "unknown"; return }
+        proc = process; running = true; started = Date(); now = Date(); startFrac = overall
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in Task { @MainActor in self?.now = Date(); self?.poll() } }
     }
 
     /// Stops the whole process tree: run -> step process -> COLMAP (from the leaves, so nothing is left orphaned).
     func stop() {
-        guard let p = proc, p.isRunning else { return }
+        guard let process = proc, process.isRunning else { return }
         func children(_ pid: Int32) -> [Int32] {                             // libproc (no /usr/bin/pgrep: sandbox)
-            var buf = [pid_t](repeating: 0, count: 256)
-            let n = proc_listchildpids(pid, &buf, Int32(buf.count * MemoryLayout<pid_t>.size))
-            return n > 0 ? Array(buf.prefix(Int(n))) : []
+            var pids = [pid_t](repeating: 0, count: 256)
+            let count = proc_listchildpids(pid, &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+            return count > 0 ? Array(pids.prefix(Int(count))) : []
         }
+        /// pid and all its descendants, leaves first.
         func tree(_ pid: Int32) -> [Int32] { children(pid).flatMap { tree($0) } + [pid] }
         stopping = true
         // the run itself stops the current step and writes “INTERRUPTED” (Pipeline.run, SIGTERM); after 5 s the rest of the tree is killed
-        let top = p.processIdentifier, all = tree(top)
+        let top = process.processIdentifier, all = tree(top)
         kill(top, SIGTERM)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { for pid in all where kill(pid, 0) == 0 { kill(pid, SIGKILL) } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { for pid in all where kill(pid, 0) == 0 { kill(pid, SIGKILL) } }   // kill(pid, 0): still alive
     }
 
+    /// Splits the process output into lines (a line can arrive in several pieces).
     private func feed(_ data: Data) {
         if data.isEmpty { return }
         buf.append(data)
-        while let nl = buf.firstIndex(of: 10) {
-            let line = String(decoding: buf[buf.startIndex..<nl], as: UTF8.self); buf.removeSubrange(buf.startIndex...nl)
+        while let newline = buf.firstIndex(of: 10) {
+            let line = String(decoding: buf[buf.startIndex..<newline], as: UTF8.self); buf.removeSubrange(buf.startIndex...newline)
             handle(line)
         }
     }
@@ -569,30 +634,33 @@ enum Thumbs {
 
     /// Step states from the current run's status.json (a file from a previous run - different pid - is ignored).
     @discardableResult private func poll() -> RunStatus? {
-        guard let d = dir, let p = proc, let st = RunStatus.load(d.path), st.pid == p.processIdentifier else { return nil }
+        guard let placeDir = dir, let process = proc, let status = RunStatus.load(placeDir.path), status.pid == process.processIdentifier else { return nil }
         for i in steps.indices {
-            guard let s = st.steps[steps[i].id] else { continue }
-            switch s.state {
+            guard let stepStatus = status.steps[steps[i].id] else { continue }
+            switch stepStatus.state {
             case .running:
-                if steps[i].state != .running, steps[i].id == "train", let sec = seconds, let n = Job.trainFrames(d) { rescale(seconds: sec, frames: n) }   // exact number of training steps
-                steps[i].state = .running; steps[i].frac = st.progress
+                let trainingStarts = steps[i].state != .running && steps[i].id == "train"
+                if trainingStarts, let seconds, let frames = Job.trainFrames(placeDir) { rescale(seconds: seconds, frames: frames) }   // exact number of training steps
+                steps[i].state = .running; steps[i].frac = status.progress
             case .done: if steps[i].state != .skipped { steps[i].state = .done; steps[i].frac = 1 }   // done earlier: stays “skipped”
             case .skipped: steps[i].state = .skipped
             case .failed, .stopped: steps[i].state = .failed
             }
         }
-        return st
+        return status
     }
 
     private func ended(_ code: Int32) {
-        if !buf.isEmpty { handle(String(decoding: buf, as: UTF8.self)); buf = Data() }
-        let st = poll()
+        if !buf.isEmpty { handle(String(decoding: buf, as: UTF8.self)); buf = Data() }   // last line without a newline
+        let status = poll()
         running = false; timer?.invalidate(); timer = nil; now = Date(); proc = nil
-        let ok = code == 0 && st?.state == .done
+        let ok = code == 0 && status?.state == .done
         if !ok {
-            let f = st?.step ?? steps.first { $0.state == .running }?.id
-            for i in steps.indices where steps[i].state == .running || steps[i].id == f && !ok { if steps[i].state != .done && steps[i].state != .skipped { steps[i].state = .failed } }
-            failedStep = stopping || st?.state == .stopped || st == nil ? "stopped" : f ?? "unknown"
+            let failed = status?.step ?? steps.first { $0.state == .running }?.id
+            for i in steps.indices where steps[i].state == .running || steps[i].id == failed {
+                if steps[i].state != .done && steps[i].state != .skipped { steps[i].state = .failed }
+            }
+            if stopping || status?.state == .stopped || status == nil { failedStep = "stopped" } else { failedStep = failed ?? "unknown" }
         }
         stopping = false
         onFinish?(ok)
@@ -600,12 +668,12 @@ enum Thumbs {
     }
 }
 
-func humanTime(_ s: Double) -> String {
-    let m = Int((s / 60).rounded())
-    if m < 1 { return "less than a minute" }
-    if m < 60 { return m == 1 ? "about 1 minute" : "about \(m) minutes" }
-    let h = m / 60, r = (m % 60 + 2) / 5 * 5
-    return "about \(h) hour\(h > 1 ? "s" : "")" + (r > 0 && r < 60 ? " \(r) minutes" : "")
+func humanTime(_ seconds: Double) -> String {
+    let minutes = Int((seconds / 60).rounded())
+    if minutes < 1 { return "less than a minute" }
+    if minutes < 60 { return minutes == 1 ? "about 1 minute" : "about \(minutes) minutes" }
+    let hours = minutes / 60, restRounded = (minutes % 60 + 2) / 5 * 5        // remaining minutes, rounded to 5
+    return "about \(hours) hour\(hours > 1 ? "s" : "")" + (restRounded > 0 && restRounded < 60 ? " \(restRounded) minutes" : "")
 }
 
 // MARK: - views
@@ -943,9 +1011,9 @@ struct PlaceCard: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(place.title).font(.body.weight(.semibold)).lineLimit(1)
                 HStack(spacing: 6) {
-                    let started = FileManager.default.fileExists(atPath: place.dir.path + "/run.log")
-                    Circle().fill(busy ? Color.orange : !place.supported ? Color.red : place.done ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                    Text(busy ? "Working…" : !place.supported ? "Not supported" : place.done ? "Ready" : started ? "Not finished" : "Not started")
+                    let status = self.status
+                    Circle().fill(status.color).frame(width: 7, height: 7)
+                    Text(status.text)
                     Text("·")
                     Text(place.created.formatted(date: .abbreviated, time: .omitted))
                         .help(place.generated.map { "Recorded \(place.created.formatted(date: .long, time: .shortened)) · Created \($0.formatted(date: .long, time: .shortened))" } ?? "")
@@ -954,6 +1022,15 @@ struct PlaceCard: View {
         }
         .contentShape(Rectangle())
         .animation(.easeOut(duration: 0.15), value: hovered)
+    }
+
+    /// Status dot color and text under the title.
+    var status: (color: Color, text: String) {
+        if busy { return (.orange, "Working…") }
+        if !place.supported { return (.red, "Not supported") }
+        if place.done { return (.green, "Ready") }
+        let started = FileManager.default.fileExists(atPath: place.dir.path + "/run.log")
+        return (.secondary, started ? "Not finished" : "Not started")
     }
 }
 
@@ -996,13 +1073,16 @@ struct ChosenView: View {
         .task(id: video) {
             seconds = await Thumbs.duration(video)
             if Thumbs.isFolder(video) {
-                let v = video
-                if let im = await Task.detached(operation: { Thumbs.photo(v, side: 1200) }).value { thumb = NSImage(cgImage: im, size: NSSize(width: im.width, height: im.height)) }
+                let folder = video
+                if let image = await Task.detached(operation: { Thumbs.photo(folder, side: 1200) }).value {
+                    thumb = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+                }
                 return
             }
-            let g = AVAssetImageGenerator(asset: AVURLAsset(url: video)); g.appliesPreferredTrackTransform = true; g.maximumSize = CGSize(width: 1200, height: 1200)
-            if let im = try? await g.image(at: CMTime(seconds: min(3, seconds / 3), preferredTimescale: 600)).image {
-                thumb = NSImage(cgImage: im, size: NSSize(width: im.width, height: im.height))
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: video))
+            generator.appliesPreferredTrackTransform = true; generator.maximumSize = CGSize(width: 1200, height: 1200)
+            if let image = try? await generator.image(at: CMTime(seconds: min(3, seconds / 3), preferredTimescale: 600)).image {
+                thumb = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
             }
         }
     }
@@ -1029,27 +1109,26 @@ struct WorkingView: View {
                         .foregroundStyle(.white)
                 }
             // scrolling panel: expanded details don't enlarge the window
-            GeometryReader { g in ScrollView(.vertical) {
+            GeometryReader { panel in ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(job.problem?.0 ?? "Creating your memory").font(.title.weight(.semibold))
+                    Text(job.problem?.title ?? "Creating your memory").font(.title.weight(.semibold))
                     Text(place.title).foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 18) {
-                    ForEach(Job.stages.filter { s in !s.steps.allSatisfy { id in ["models", "sample"].contains(id) && job.steps.first { $0.id == id }?.state == .skipped } }, id: \.title) { s in StageRow(stage: s) }
+                    ForEach(visibleStages, id: \.title) { stage in StageRow(stage: stage) }
                 }
                 if place.narrowLens { LensNote() }
                 if !job.running && !ModelStore.ready { ModelsNote() }               // before the first run (an iPhone recording doesn't go through ChosenView)
-                if let pr = job.problem {
-                    Text(pr.1).fixedSize(horizontal: false, vertical: true)
+                if let problem = job.problem {
+                    Text(problem.advice).fixedSize(horizontal: false, vertical: true)
                     HStack {
                         Button(job.failedStep == "stopped" ? "Continue" : "Try again") { app.resume(place) }.buttonStyle(.borderedProminent)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
                         ProgressView(value: job.overall).controlSize(.large)
-                        Text(job.eta.map { t in let s = humanTime(t); return s.prefix(1).uppercased() + s.dropFirst() + " left" } ?? "Working out how long this will take…")
-                            .foregroundStyle(.secondary).monospacedDigit()
+                        Text(timeLeftText).foregroundStyle(.secondary).monospacedDigit()
                     }
                     Text("You can keep using your Mac. We'll let you know when your memory is ready.").font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1069,10 +1148,27 @@ struct WorkingView: View {
                 }.buttonStyle(.plain).font(.callout)
                 if details { DetailsView(place: place).font(.callout) }
             }
-            .padding(32).frame(width: 400).frame(minHeight: g.size.height, alignment: .top)
+            .padding(32).frame(width: 400).frame(minHeight: panel.size.height, alignment: .top)
             } }.frame(width: 400)
             .background(Color(nsColor: .windowBackgroundColor))
         }
+    }
+
+    /// Stages to list: a download stage (“models”, “sample”) is hidden when all its steps were skipped.
+    var visibleStages: [Job.Stage] {
+        Job.stages.filter { stage in
+            let allSkippedDownloads = stage.steps.allSatisfy { id in
+                ["models", "sample"].contains(id) && job.steps.first { $0.id == id }?.state == .skipped
+            }
+            return !allSkippedDownloads
+        }
+    }
+
+    /// “About 5 minutes left”, or a placeholder until the pace is known.
+    var timeLeftText: String {
+        guard let eta = job.eta else { return "Working out how long this will take…" }
+        let time = humanTime(eta)
+        return time.prefix(1).uppercased() + time.dropFirst() + " left"
     }
 }
 
@@ -1130,7 +1226,7 @@ struct RunReport {
     static let names = ["sample": "Downloading the sample", "models": "Downloading tools", "frames": "Reading the video", "masks": "Leaving out people", "colmap": "Retracing camera movement", "scale": "Working out the size",
                         "session": "Preparing frames", "depth": "Measuring distances", "split": "Checking frame quality", "depth_cons": "Making distances agree",
                         "init": "Building a first draft", "train": "Refining the room"]
-    var steps = [(String, String, String)]()                                  // (step, name, time / state)
+    var steps = [(id: String, name: String, status: String)]()                // status: time or state
     var problem: String? = nil
     var lines = [String]()
     var logFile = "output.log"
@@ -1138,52 +1234,74 @@ struct RunReport {
 
     @MainActor init(place: Place, job: Job) {
         // step states and times from status.json (RunStatus; times of steps done in earlier runs are kept)
-        let d = place.dir.path, st = RunStatus.load(d)
+        let placePath = place.dir.path, status = RunStatus.load(placePath)
         let running = job.running && job.isFor(place)
         for (id, _) in Job.plan {
-            let live = running ? job.steps.first { $0.id == id }?.state : nil, s = st?.steps[id]
-            let v = live == .running ? "working…" : s?.state == .done ? (s?.seconds.map(fmtSecs) ?? "done")
-                : s?.state == .failed ? "failed" : s?.state == .stopped ? "stopped" : "–"
-            steps.append((id, RunReport.names[id] ?? id, v))
+            let liveState = running ? job.steps.first { $0.id == id }?.state : nil, saved = status?.steps[id]
+            let stepStatus: String
+            if liveState == .running { stepStatus = "working…" }
+            else if saved?.state == .done { stepStatus = saved?.seconds.map(fmtSecs) ?? "done" }
+            else if saved?.state == .failed { stepStatus = "failed" }
+            else if saved?.state == .stopped { stepStatus = "stopped" }
+            else { stepStatus = "–" }
+            steps.append((id, RunReport.names[id] ?? id, stepStatus))
         }
-        if let st, st.state == .failed {
-            let name = st.step.flatMap { RunReport.names[$0] } ?? "A step"
-            if let sig = st.signal { problem = "\(name) stopped unexpectedly (crash, signal \(sig))." }
-            else if let c = st.code { problem = "\(name) ended with an error (code \(c))." }
+        if let status, status.state == .failed {
+            let name = status.step.flatMap { RunReport.names[$0] } ?? "A step"
+            if let signal = status.signal { problem = "\(name) stopped unexpectedly (crash, signal \(signal))." }
+            else if let code = status.code { problem = "\(name) ended with an error (code \(code))." }
             else { problem = "\(name) failed." }
-            if let m = st.message { problem! += " Message: " + m }
+            if let message = status.message { problem! += " Message: " + message }
         }
         // log: live (this run), otherwise the tail of output.log (runs from older versions: run.log)
         if running || (job.isFor(place) && !job.log.isEmpty) { lines = job.log }
         else {
-            if !FileManager.default.fileExists(atPath: d + "/output.log") { logFile = "run.log" }
-            let s = (try? String(contentsOfFile: d + "/" + logFile, encoding: .utf8)) ?? ""
-            lines = Array(s.split(separator: "\n", omittingEmptySubsequences: false).map(String.init).suffix(300))
+            if !FileManager.default.fileExists(atPath: placePath + "/output.log") { logFile = "run.log" }
+            let log = (try? String(contentsOfFile: placePath + "/" + logFile, encoding: .utf8)) ?? ""
+            lines = Array(log.split(separator: "\n", omittingEmptySubsequences: false).map(String.init).suffix(300))
         }
         let os = ProcessInfo.processInfo.operatingSystemVersionString
         let fov = place.fieldOfView.map { String(format: "%.0f° (%@)", $0, $0 < 80 ? "not 0.5× camera" : "0.5× camera") } ?? "not measured yet"
-        text = "\(Brand.name) report\nMemory: \(place.title)\nVideo: \(place.video ?? "-")\nField of view: \(fov)\nmacOS: \(os)\n\nSteps:\n"
-            + steps.map { "  \($0.1): \($0.2)" }.joined(separator: "\n") + "\n" + (problem.map { "\nProblem: \($0)\n" } ?? "")
-            + "\nLog (last \(min(lines.count, 200)) lines):\n" + lines.suffix(200).joined(separator: "\n") + "\n"
+        let header = "\(Brand.name) report\nMemory: \(place.title)\nVideo: \(place.video ?? "-")\nField of view: \(fov)\nmacOS: \(os)\n\n"
+        let stepsText = "Steps:\n" + steps.map { "  \($0.name): \($0.status)" }.joined(separator: "\n") + "\n"
+        let problemText = problem.map { "\nProblem: \($0)\n" } ?? ""
+        let logText = "\nLog (last \(min(lines.count, 200)) lines):\n" + lines.suffix(200).joined(separator: "\n") + "\n"
+        text = header + stepsText + problemText + logText
     }
 }
 
-func fmtSecs(_ s: Double) -> String { let t = Int(s.rounded()); return t < 60 ? "\(t) s" : t < 3600 ? "\(t / 60) min \(t % 60) s" : "\(t / 3600) h \(t / 60 % 60) min" }
+/// Duration as “42 s”, “3 min 5 s” or “1 h 20 min”.
+func fmtSecs(_ seconds: Double) -> String {
+    let total = Int(seconds.rounded())
+    if total < 60 { return "\(total) s" }
+    if total < 3600 { return "\(total / 60) min \(total % 60) s" }
+    return "\(total / 3600) h \(total / 60 % 60) min"
+}
 
 struct StageRow: View {
     @EnvironmentObject var job: Job
     let stage: Job.Stage
     var body: some View {
-        let st = job.stageState(stage)
-        let tint: Color = st == .done ? .green : st == .running ? .accentColor : st == .failed ? .red : .secondary
+        let state = job.stageState(stage)
+        let tint: Color = switch state {
+        case .done: .green
+        case .running: .accentColor
+        case .failed: .red
+        default: .secondary
+        }
+        let symbol = switch state {
+        case .done: "checkmark"
+        case .failed: "exclamationmark"
+        default: stage.symbol
+        }
         HStack(alignment: .center, spacing: 14) {                             // icon centered in the row (name, or name + description + bar)
             ZStack {
-                Circle().fill(tint.opacity(st == .pending ? 0.1 : 0.18))
-                Image(systemName: st == .done ? "checkmark" : st == .failed ? "exclamationmark" : stage.symbol).font(.system(size: 17, weight: .medium)).foregroundStyle(tint)
+                Circle().fill(tint.opacity(state == .pending ? 0.1 : 0.18))
+                Image(systemName: symbol).font(.system(size: 17, weight: .medium)).foregroundStyle(tint)
             }.frame(width: 40, height: 40)
             VStack(alignment: .leading, spacing: 4) {
-                Text(stage.title).font(.headline).foregroundStyle(st == .pending ? .secondary : .primary)
-                if st == .running {
+                Text(stage.title).font(.headline).foregroundStyle(state == .pending ? .secondary : .primary)
+                if state == .running {
                     Text(stage.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     ProgressView(value: job.stageFrac(stage)).controlSize(.small)
                 }
@@ -1196,14 +1314,24 @@ struct StageRow: View {
 enum FrameLook {
     static let ctx = CIContext()
     static func load(_ path: String, _ dir: URL) -> NSImage? {
-        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), var im = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), var image = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
         // view.json (written at the start of the frames step), for places from older versions video.json (created only at the end of the step)
-        let v = ["view.json", "video.json"].lazy.compactMap { (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent($0)))) as? [String: Any] }.first
-        if let rows = v?["valid_rows"] as? [Int], rows.count == 2, rows[1] > rows[0], let c = im.cropping(to: CGRect(x: 0, y: rows[0], width: im.width, height: rows[1] - rows[0])) { im = c }
-        let up = v?["up_cam"] as? [Double] ?? [0, -1, 0]
-        let o: CGImagePropertyOrientation? = up[0] < -0.5 ? .right : up[0] > 0.5 ? .left : up[1] > 0.5 ? .down : nil
-        if let o, let r = ctx.createCGImage(CIImage(cgImage: im).oriented(o), from: CIImage(cgImage: im).oriented(o).extent) { im = r }
-        return NSImage(cgImage: im, size: NSSize(width: im.width, height: im.height))
+        let view = ["view.json", "video.json"].lazy.compactMap { name in
+            (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent(name)))) as? [String: Any]
+        }.first
+        if let rows = view?["valid_rows"] as? [Int], rows.count == 2, rows[1] > rows[0],
+           let cropped = image.cropping(to: CGRect(x: 0, y: rows[0], width: image.width, height: rows[1] - rows[0])) { image = cropped }
+        let up = view?["up_cam"] as? [Double] ?? [0, -1, 0]                  // world “up” in camera coordinates
+        let orientation: CGImagePropertyOrientation?
+        if up[0] < -0.5 { orientation = .right }
+        else if up[0] > 0.5 { orientation = .left }
+        else if up[1] > 0.5 { orientation = .down }
+        else { orientation = nil }
+        if let orientation {
+            let rotated = CIImage(cgImage: image).oriented(orientation)
+            if let rendered = ctx.createCGImage(rotated, from: rotated.extent) { image = rendered }
+        }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
     }
 }
 
@@ -1211,7 +1339,7 @@ enum FrameLook {
 struct FramesShow: View {
     let place: Place
     @State var files = [String]()
-    @State var idx = 0
+    @State var slide = 0
     @State var image: NSImage? = nil
     @State var zoom = false
     var body: some View {
@@ -1219,7 +1347,7 @@ struct FramesShow: View {
             if let image {
                 Image(nsImage: image).resizable().scaledToFill()
                     .scaleEffect(zoom ? 1.08 : 1.0).animation(.linear(duration: files.isEmpty ? 60 : 3.5), value: zoom)
-                    .id(idx).transition(.opacity.animation(.easeInOut(duration: 1)))
+                    .id(slide).transition(.opacity.animation(.easeInOut(duration: 1)))
             }
         }.clipped()
         // loop in the view's task (survives the panel refreshing every second; Timer.publish in the view struct was recreated and never fired)
@@ -1227,37 +1355,39 @@ struct FramesShow: View {
             while !Task.isCancelled { refresh(); next(); try? await Task.sleep(for: .seconds(3.5)) }
         }
     }
-    @State var final = false
+    @State var keyframesFinal = false
     /// Up to ~60 frames evenly from the whole video, in order: keyframes (sharpest in their neighborhood, keyframes.json after the masks step) - then the list
     /// no longer changes; before that, all frames extracted so far (list refreshed every slide, so it doesn't get stuck at the start of the video).
     func refresh() {
-        if final { return }
-        let d = place.dir.appendingPathComponent("video").path
+        if keyframesFinal { return }
+        let framesDir = place.dir.appendingPathComponent("video").path
         var names = [String]()
-        if let kd = try? Data(contentsOf: place.dir.appendingPathComponent("keyframes.json")), let key = try? JSONDecoder().decode(Masks.Keyframes.self, from: kd),
-           let vd = try? Data(contentsOf: place.dir.appendingPathComponent("video.json")),
-           let fr = (try? JSONSerialization.jsonObject(with: vd) as? [String: Any])?["frames"] as? [[String: Any]] {
-            names = key.key.compactMap { $0 < fr.count ? fr[$0]["file"] as? String : nil }; final = !names.isEmpty
+        if let keyframesData = try? Data(contentsOf: place.dir.appendingPathComponent("keyframes.json")),
+           let keyframes = try? JSONDecoder().decode(Masks.Keyframes.self, from: keyframesData),
+           let videoData = try? Data(contentsOf: place.dir.appendingPathComponent("video.json")),
+           let frames = (try? JSONSerialization.jsonObject(with: videoData) as? [String: Any])?["frames"] as? [[String: Any]] {
+            names = keyframes.key.compactMap { index in index < frames.count ? frames[index]["file"] as? String : nil }
+            keyframesFinal = !names.isEmpty
         }
-        if names.isEmpty { names = ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).filter { $0.hasSuffix(".jpg") }.sorted() }
+        if names.isEmpty { names = ((try? FileManager.default.contentsOfDirectory(atPath: framesDir)) ?? []).filter { $0.hasSuffix(".jpg") }.sorted() }
         guard !names.isEmpty else { return }
         let step = max(1.0, Double(names.count) / 60)
-        let pick = stride(from: 0.0, to: Double(names.count), by: step).map { "\(d)/\(names[Int($0)])" }
-        if pick != files {                                                    // same position in the video after the list changes
-            let at = files.isEmpty ? 0 : Double(idx % files.count) / Double(files.count)
-            files = pick; idx = Int(at * Double(pick.count))
+        let picked = stride(from: 0.0, to: Double(names.count), by: step).map { "\(framesDir)/\(names[Int($0)])" }
+        if picked != files {                                                  // same position in the video after the list changes
+            let position = files.isEmpty ? 0 : Double(slide % files.count) / Double(files.count)
+            files = picked; slide = Int(position * Double(picked.count))
         }
     }
     func next() {
         // no frames (downloading models, start of the frames step): just the thumbnail, once, with a slow zoom, instead of crossfading to the same image every slide
         if files.isEmpty {
-            guard image == nil, let im = NSImage(contentsOf: place.thumb) else { return }
-            image = im; zoom = false; DispatchQueue.main.async { zoom = true }
+            guard image == nil, let thumb = NSImage(contentsOf: place.thumb) else { return }
+            image = thumb; zoom = false; DispatchQueue.main.async { zoom = true }
             return
         }
-        let im = FrameLook.load(files[idx % files.count], place.dir)
-        if let im { withAnimation { image = im; idx += 1 } }
-        if ProcessInfo.processInfo.environment["LIVESPLAT_SHOT"] != nil { print("slide \(idx) of \(files.count)") }   // diagnostics
+        let frame = FrameLook.load(files[slide % files.count], place.dir)
+        if let frame { withAnimation { image = frame; slide += 1 } }
+        if ProcessInfo.processInfo.environment["LIVESPLAT_SHOT"] != nil { print("slide \(slide) of \(files.count)") }   // diagnostics
         zoom = false; DispatchQueue.main.async { zoom = true }
     }
 }

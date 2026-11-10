@@ -7,28 +7,44 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-let N: CGFloat = 1024, out = CommandLine.arguments[1], mac = CommandLine.arguments.contains("--mac")
-let cs = CGColorSpace(name: CGColorSpace.displayP3)!
-let ctx = CGContext(data: nil, width: Int(N), height: Int(N), bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+let size: CGFloat = 1024
+let outputPath = CommandLine.arguments[1]
+let forMac = CommandLine.arguments.contains("--mac")
+let colorSpace = CGColorSpace(name: CGColorSpace.displayP3)!
+let ctx = CGContext(data: nil, width: Int(size), height: Int(size), bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-func rgb(_ h: UInt32, _ a: CGFloat = 1) -> CGColor {
-    CGColor(colorSpace: cs, components: [CGFloat(h >> 16 & 255) / 255, CGFloat(h >> 8 & 255) / 255, CGFloat(h & 255) / 255, a])!
+
+/// Color from a 0xRRGGBB hex value.
+func rgb(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
+    let red = CGFloat(hex >> 16 & 255) / 255, green = CGFloat(hex >> 8 & 255) / 255, blue = CGFloat(hex & 255) / 255
+    return CGColor(colorSpace: colorSpace, components: [red, green, blue, alpha])!
 }
-func grad(_ c: [UInt32], _ loc: [CGFloat]) -> CGGradient { CGGradient(colorsSpace: cs, colors: c.map { rgb($0) } as CFArray, locations: loc)! }
+func gradient(_ hexColors: [UInt32], _ locations: [CGFloat]) -> CGGradient {
+    CGGradient(colorsSpace: colorSpace, colors: hexColors.map { rgb($0) } as CFArray, locations: locations)!
+}
+/// One color fading from `alpha` to fully transparent.
+func fadeOut(_ hex: UInt32, from alpha: CGFloat) -> CGGradient {
+    CGGradient(colorsSpace: colorSpace, colors: [rgb(hex, alpha), rgb(hex, 0)] as CFArray, locations: [0, 1])!
+}
+
 // y axis pointing down (as in graphic design tools)
-ctx.translateBy(x: 0, y: N); ctx.scaleBy(x: 1, y: -1)
-if mac {                                                                    // 824×824 tile (corners ~185 px) with a shadow; drawing inside it
-    let tile = CGPath(roundedRect: CGRect(x: 100, y: 100, width: 824, height: 824), cornerWidth: 185, cornerHeight: 185, transform: nil)
-    ctx.saveGState(); ctx.setShadow(offset: CGSize(width: 0, height: 12), blur: 30, color: CGColor(gray: 0, alpha: 0.35))
-    ctx.addPath(tile); ctx.setFillColor(rgb(0x000000)); ctx.fillPath(); ctx.restoreGState()
+ctx.translateBy(x: 0, y: size); ctx.scaleBy(x: 1, y: -1)
+if forMac {                                                                 // 824×824 tile (corners ~185 px) with a shadow; drawing inside it
+    let tileInset: CGFloat = 100, tileSize: CGFloat = 824
+    let tile = CGPath(roundedRect: CGRect(x: tileInset, y: tileInset, width: tileSize, height: tileSize), cornerWidth: 185, cornerHeight: 185, transform: nil)
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: 12), blur: 30, color: CGColor(gray: 0, alpha: 0.35))
+    ctx.addPath(tile); ctx.setFillColor(rgb(0x000000)); ctx.fillPath()
+    ctx.restoreGState()
     ctx.addPath(tile); ctx.clip()
-    ctx.translateBy(x: 100, y: 100); ctx.scaleBy(x: 824 / N, y: 824 / N)
+    ctx.translateBy(x: tileInset, y: tileInset); ctx.scaleBy(x: tileSize / size, y: tileSize / size)
 }
 // background: diagonal dusk gradient (peach -> coral -> plum) and a soft glow from behind the house
-ctx.drawLinearGradient(grad([0xFFC38A, 0xF2785C, 0x9A3F6C], [0, 0.5, 1]), start: CGPoint(x: 150, y: 0), end: CGPoint(x: 874, y: N),
+ctx.drawLinearGradient(gradient([0xFFC38A, 0xF2785C, 0x9A3F6C], [0, 0.5, 1]), start: CGPoint(x: 150, y: 0), end: CGPoint(x: 874, y: size),
                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-ctx.drawRadialGradient(CGGradient(colorsSpace: cs, colors: [rgb(0xFFF1DC, 0.55), rgb(0xFFF1DC, 0)] as CFArray, locations: [0, 1])!,
-                       startCenter: CGPoint(x: 512, y: 540), startRadius: 0, endCenter: CGPoint(x: 512, y: 540), endRadius: 470, options: [])
+let glowCenter = CGPoint(x: 512, y: 540)
+ctx.drawRadialGradient(fadeOut(0xFFF1DC, from: 0.55),
+                       startCenter: glowCenter, startRadius: 0, endCenter: glowCenter, endRadius: 470, options: [])
 // house: pentagon with rounded corners (fill + stroke in the same color with round joins)
 let house = CGMutablePath()
 house.addLines(between: [CGPoint(x: 512, y: 248), CGPoint(x: 780, y: 470), CGPoint(x: 780, y: 776), CGPoint(x: 244, y: 776), CGPoint(x: 244, y: 470)])
@@ -41,23 +57,27 @@ ctx.setLineWidth(56); ctx.setLineJoin(.round); ctx.drawPath(using: .fillStroke)
 ctx.endTransparencyLayer()
 ctx.restoreGState()
 // arched door: warm light from inside (gold at the bottom to honey at the top) with a gentle glow at the threshold
-let dw: CGFloat = 176, dx = 512 - dw / 2, top: CGFloat = 548, bottom: CGFloat = 804
+let doorWidth: CGFloat = 176, doorLeft = 512 - doorWidth / 2, doorRight = doorLeft + doorWidth
+let doorTop: CGFloat = 548, doorBottom: CGFloat = 804
+let archRadius = doorWidth / 2, archCenter = CGPoint(x: 512, y: doorTop + archRadius)
 let door = CGMutablePath()
-door.move(to: CGPoint(x: dx, y: bottom)); door.addLine(to: CGPoint(x: dx, y: top + dw / 2))
-door.addArc(center: CGPoint(x: 512, y: top + dw / 2), radius: dw / 2, startAngle: .pi, endAngle: 0, clockwise: false)
-door.addLine(to: CGPoint(x: dx + dw, y: bottom)); door.closeSubpath()
+door.move(to: CGPoint(x: doorLeft, y: doorBottom)); door.addLine(to: CGPoint(x: doorLeft, y: archCenter.y))
+door.addArc(center: archCenter, radius: archRadius, startAngle: .pi, endAngle: 0, clockwise: false)
+door.addLine(to: CGPoint(x: doorRight, y: doorBottom)); door.closeSubpath()
 ctx.saveGState(); ctx.addPath(door); ctx.clip()
-ctx.drawLinearGradient(grad([0xF7A24B, 0xFFD27A, 0xFFE9B0], [0, 0.6, 1]), start: CGPoint(x: 0, y: top), end: CGPoint(x: 0, y: bottom), options: [])
+ctx.drawLinearGradient(gradient([0xF7A24B, 0xFFD27A, 0xFFE9B0], [0, 0.6, 1]), start: CGPoint(x: 0, y: doorTop), end: CGPoint(x: 0, y: doorBottom), options: [])
 ctx.restoreGState()
 // light from the door onto the ground in front of the house (soft wedge)
+let beamHalfWidth: CGFloat = 190, beamLength: CGFloat = 130, beamEnd = doorBottom + beamLength
 ctx.saveGState()
 let beam = CGMutablePath()
-beam.addLines(between: [CGPoint(x: dx, y: bottom), CGPoint(x: dx + dw, y: bottom), CGPoint(x: 512 + 190, y: bottom + 130), CGPoint(x: 512 - 190, y: bottom + 130)]); beam.closeSubpath()
+beam.addLines(between: [CGPoint(x: doorLeft, y: doorBottom), CGPoint(x: doorRight, y: doorBottom),
+                        CGPoint(x: 512 + beamHalfWidth, y: beamEnd), CGPoint(x: 512 - beamHalfWidth, y: beamEnd)])
+beam.closeSubpath()
 ctx.addPath(beam); ctx.clip()
-ctx.drawLinearGradient(CGGradient(colorsSpace: cs, colors: [rgb(0xFFE3A6, 0.40), rgb(0xFFE3A6, 0)] as CFArray, locations: [0, 1])!,
-                       start: CGPoint(x: 0, y: bottom), end: CGPoint(x: 0, y: bottom + 130), options: [])
+ctx.drawLinearGradient(fadeOut(0xFFE3A6, from: 0.40), start: CGPoint(x: 0, y: doorBottom), end: CGPoint(x: 0, y: beamEnd), options: [])
 ctx.restoreGState()
-let im = ctx.makeImage()!
-let d = CGImageDestinationCreateWithURL(URL(fileURLWithPath: out) as CFURL, UTType.png.identifier as CFString, 1, nil)!
-CGImageDestinationAddImage(d, im, nil); CGImageDestinationFinalize(d)
-print("icon -> \(out)")
+let image = ctx.makeImage()!
+let destination = CGImageDestinationCreateWithURL(URL(fileURLWithPath: outputPath) as CFURL, UTType.png.identifier as CFString, 1, nil)!
+CGImageDestinationAddImage(destination, image, nil); CGImageDestinationFinalize(destination)
+print("icon -> \(outputPath)")

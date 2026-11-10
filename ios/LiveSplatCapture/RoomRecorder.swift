@@ -47,19 +47,20 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     /// Whether the phone can record 0.5× and LiDAR at once (multi-camera session device set).
     static var lidarWithUltraWide: Bool {
         guard AVCaptureMultiCamSession.isMultiCamSupported, ultraWide != nil, lidarDevice != nil else { return false }
-        let ds = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInUltraWideCamera, .builtInLiDARDepthCamera], mediaType: .video, position: .back)
-        return ds.supportedMultiCamDeviceSets.contains { s in
-            s.contains { $0.deviceType == .builtInUltraWideCamera } && s.contains { $0.deviceType == .builtInLiDARDepthCamera }
+        let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInUltraWideCamera, .builtInLiDARDepthCamera], mediaType: .video, position: .back)
+        return discovery.supportedMultiCamDeviceSets.contains { deviceSet in
+            deviceSet.contains { $0.deviceType == .builtInUltraWideCamera } && deviceSet.contains { $0.deviceType == .builtInLiDARDepthCamera }
         }
     }
     /// Warning (no 0.5×) and LiDAR note for the start screen.
     static var cameraWarning: String? {
-        ultraWide == nil ? "This iPhone has no 0.5× (ultra wide) camera, so the 1× camera is used. It sees less of the room at once: keep a bit further from the walls and film more slowly." : nil
+        guard ultraWide == nil else { return nil }
+        return "This iPhone has no 0.5× (ultra wide) camera, so the 1× camera is used. It sees less of the room at once: keep a bit further from the walls and film more slowly."
     }
     static var lidarNote: String {
-        lidarDevice == nil ? "No LiDAR on this iPhone: depth is not recorded."
-            : lidarWithUltraWide ? "LiDAR depth is recorded too."
-            : "This iPhone cannot record LiDAR together with the 0.5× camera, so depth is not recorded."
+        if lidarDevice == nil { return "No LiDAR on this iPhone: depth is not recorded." }
+        if lidarWithUltraWide { return "LiDAR depth is recorded too." }
+        return "This iPhone cannot record LiDAR together with the 0.5× camera, so depth is not recorded."
     }
 
     @Published var phase = Phase.idle
@@ -88,13 +89,13 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private var recording = false
     private var writer: AVAssetWriter?, input: AVAssetWriterInput?
     private var frames: [RecordingInfo.Frame] = []
-    private var t0: Double?
+    private var firstFrameTime: Double?
     private var depthFile: FileHandle?, depthCount = 0
     private var rotationDeg = 0, gravity: [Double] = [0, -1, 0]
     private var peakRate = 0.0                                    // largest |rotation rate| since the last check (jerks)
     private let haptic = UINotificationFeedbackGenerator()       // vibration on blur (the text is easy to miss)
     private var lastBuzz = 0.0
-    private var lastUI = 0.0
+    private var lastUIUpdate = 0.0
     // result
     private var dir: URL?
     private var info: RecordingInfo?
@@ -106,27 +107,32 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     // MARK: flow
 
     func start() {
-        let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmm"
-        sessionId = "ios-" + f.string(from: Date())
-        let d = FileManager.default.temporaryDirectory.appendingPathComponent(sessionId + "-" + UUID().uuidString.prefix(6))
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true); dir = d
+        let formatter = DateFormatter(); formatter.dateFormat = "yyyyMMdd-HHmm"
+        sessionId = "ios-" + formatter.string(from: Date())
+        let recordingDir = FileManager.default.temporaryDirectory.appendingPathComponent(sessionId + "-" + UUID().uuidString.prefix(6))
+        try? FileManager.default.createDirectory(at: recordingDir, withIntermediateDirectories: true); dir = recordingDir
         info = nil; clock = "0:00"; progress = 0; message = ""
         locked = nil; offFrames = 0; relocks = 0; lastRelock = 0; lockTries = 0
-        lock.withLock { frames = []; t0 = nil; depthCount = 0; writer = nil; input = nil; recording = false; motionSamples = []; }
+        lock.withLock { frames = []; firstFrameTime = nil; depthCount = 0; writer = nil; input = nil; recording = false; motionSamples = []; }
         do { try configure() } catch { startError = "Could not start the camera: \(error.localizedDescription)"; return }
         phase = .preparing
         hint = "Point at the room, about 2 m away, and hold still…"
         motion.deviceMotionUpdateInterval = 1 / 100
-        motion.startDeviceMotionUpdates(to: OperationQueue()) { [weak self] m, _ in
-            guard let self, let m else { return }
-            let r = m.rotationRate, g = m.gravity, a = m.userAcceleration
+        motion.startDeviceMotionUpdates(to: OperationQueue()) { [weak self] deviceMotion, _ in
+            guard let self, let deviceMotion else { return }
+            let rate = deviceMotion.rotationRate, g = deviceMotion.gravity, accel = deviceMotion.userAcceleration
             self.lock.withLock {
-                self.peakRate = max(self.peakRate, (r.x * r.x + r.y * r.y + r.z * r.z).squareRoot())
-                if self.recording { self.motionSamples.append([m.timestamp, a.x, a.y, a.z, g.x, g.y, g.z, r.x, r.y, r.z]) } else { self.gravity = [g.x, g.y, g.z] }
+                self.peakRate = max(self.peakRate, (rate.x * rate.x + rate.y * rate.y + rate.z * rate.z).squareRoot())
+                if self.recording {
+                    // same column order as "columns" in motion.json (see stop())
+                    self.motionSamples.append([deviceMotion.timestamp, accel.x, accel.y, accel.z, g.x, g.y, g.z, rate.x, rate.y, rate.z])
+                } else {
+                    self.gravity = [g.x, g.y, g.z]                     // before recording: latest gravity, used for the video rotation
+                }
             }
         }
         sessionQ.async { [weak self] in self?.session?.startRunning() }
-        focusWait = Date()
+        focusWaitStart = Date()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in self?.lockCamera() }
     }
 
@@ -137,48 +143,71 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         phase = .idle; hint = ""
     }
 
-    var canStop: Bool { lock.withLock { (frames.last?.t ?? 0) - (t0 ?? frames.last?.t ?? 0) } >= Self.minSeconds }
+    /// The recording is at least `minSeconds` long.
+    var canStop: Bool {
+        let duration = lock.withLock { () -> Double in
+            guard let lastFrameTime = frames.last?.t else { return 0 }
+            return lastFrameTime - (firstFrameTime ?? lastFrameTime)
+        }
+        return duration >= Self.minSeconds
+    }
 
     func stop() {
         guard phase == .recording else { return }
         phase = .sending; message = ""; progress = 0
-        let (w, i, fr, dc, rot, g, ms) = lock.withLock { () -> (AVAssetWriter?, AVAssetWriterInput?, [RecordingInfo.Frame], Int, Int, [Double], [[Double]]) in
-            recording = false; try? depthFile?.close(); depthFile = nil
-            return (writer, input, frames, depthCount, rotationDeg, gravity, motionSamples)
-        }
-        if let dir, let d = try? JSONSerialization.data(withJSONObject: ["columns": ["t", "ax", "ay", "az", "gx", "gy", "gz", "rx", "ry", "rz"],
-                                                                   "units": "s (host clock), g, g, rad/s; device axes (CoreMotion)", "samples": ms]) {
-            try? d.write(to: dir.appendingPathComponent("motion.json"))
+        let (finishedWriter, finishedInput, recordedFrames, depthFrameCount, rotation, startGravity, samples) =
+            lock.withLock { () -> (AVAssetWriter?, AVAssetWriterInput?, [RecordingInfo.Frame], Int, Int, [Double], [[Double]]) in
+                recording = false; try? depthFile?.close(); depthFile = nil
+                return (writer, input, frames, depthCount, rotationDeg, gravity, motionSamples)
+            }
+        if let dir {
+            writeMotionFile(samples, to: dir.appendingPathComponent("motion.json"))
         }
         stopCapture()
         Task {
-            if let w, let i {
-                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            if let finishedWriter, let finishedInput {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     videoQ.async { [self] in
-                        i.markAsFinished(); w.finishWriting { c.resume() }
+                        finishedInput.markAsFinished(); finishedWriter.finishWriting { continuation.resume() }
                     }
                 }
             }
-            let lid = self.lidar != nil
-            // LiDAR -> recording camera: direct (iOS usually returns nil for the LiDAR device) or via the 1× camera, to which iOS
-            // aligns the depth maps (depth field of view = 1×)
-            var ext: [Float]? = nil, extFrom: String? = nil
-            if lid, let l = self.lidar, let c = self.camera {
-                let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-                for (name, from) in [("lidar", l), ("wide", wide)] {
-                    guard let from, from.uniqueID != c.uniqueID, let d = AVCaptureDevice.extrinsicMatrix(from: from, to: c) else { continue }
-                    ext = d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }; extFrom = name; break
-                }
-                if ext == nil { extFrom = "unavailable" }
+            let hasLidar = self.lidar != nil
+            var lidarToCamera: [Float]? = nil, lidarToCameraFrom: String? = nil
+            if hasLidar {
+                (lidarToCamera, lidarToCameraFrom) = self.lidarToCameraExtrinsics()
             }
-            let withK = fr.filter { $0.fx != nil }.count
-            let kNote = withK > 0 ? "delivered (\(withK)/\(fr.count) frames)" : "missing (connection: \(self.intrinsicsNote))"
-            self.info = RecordingInfo(camera: Self.ultraWide != nil ? "ultrawide" : "wide", width: self.width, height: self.height, rotation: rot,
-                                      gravity: g, exposure: self.settings.exposure, iso: self.settings.iso, whiteBalance: self.settings.wb,
-                                      lidar: lid ? "recorded" : Self.lidarNote, lidarToCamera: ext, lidarToCameraFrom: extFrom,
-                                      intrinsics: kNote, depthFrames: dc, frames: fr)
+            let framesWithIntrinsics = recordedFrames.filter { $0.fx != nil }.count
+            let intrinsicsStatus = framesWithIntrinsics > 0
+                ? "delivered (\(framesWithIntrinsics)/\(recordedFrames.count) frames)"
+                : "missing (connection: \(self.intrinsicsNote))"
+            self.info = RecordingInfo(camera: Self.ultraWide != nil ? "ultrawide" : "wide", width: self.width, height: self.height, rotation: rotation,
+                                      gravity: startGravity, exposure: self.settings.exposure, iso: self.settings.iso, whiteBalance: self.settings.wb,
+                                      lidar: hasLidar ? "recorded" : Self.lidarNote, lidarToCamera: lidarToCamera, lidarToCameraFrom: lidarToCameraFrom,
+                                      intrinsics: intrinsicsStatus, depthFrames: depthFrameCount, frames: recordedFrames)
             await self.send()
         }
+    }
+
+    private func writeMotionFile(_ samples: [[Double]], to url: URL) {
+        let json: [String: Any] = ["columns": ["t", "ax", "ay", "az", "gx", "gy", "gz", "rx", "ry", "rz"],
+                                   "units": "s (host clock), g, g, rad/s; device axes (CoreMotion)", "samples": samples]
+        if let data = try? JSONSerialization.data(withJSONObject: json) {
+            try? data.write(to: url)
+        }
+    }
+
+    /// LiDAR -> recording camera transform (4×3 floats, column-major) and where it came from: direct (iOS usually returns nil
+    /// for the LiDAR device) or via the 1× camera, to which iOS aligns the depth maps (depth field of view = 1×).
+    private func lidarToCameraExtrinsics() -> (matrix: [Float]?, source: String?) {
+        guard let lidar, let camera else { return (nil, nil) }
+        let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        for (name, source) in [("lidar", lidar), ("wide", wide)] {
+            guard let source, source.uniqueID != camera.uniqueID,
+                  let matrixData = AVCaptureDevice.extrinsicMatrix(from: source, to: camera) else { continue }
+            return (matrixData.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }, name)
+        }
+        return (nil, "unavailable")
     }
 
     /// Sending (also a retry after an error): waits for a Mac with Memorooms, then description, depth, video, done. Files are deleted on success.
@@ -188,8 +217,9 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         var mac: MacFinder.Mac? = nil
         while mac == nil {
             mac = await MainActor.run { () -> MacFinder.Mac? in
-                let l = self.finder?.macs ?? []
-                return self.preferredMac.isEmpty ? l.first : l.first { $0.name == self.preferredMac }   // chosen one: only that one
+                let macs = self.finder?.macs ?? []
+                if self.preferredMac.isEmpty { return macs.first }
+                return macs.first { $0.name == self.preferredMac }                  // chosen one: only that one
             }
             if mac == nil {
                 await MainActor.run { if self.phase != .waitingForMac { self.phase = .waitingForMac } }
@@ -199,26 +229,36 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
         guard let mac else { return }
         await MainActor.run { self.phase = .sending; self.macName = mac.name; self.progress = 0 }
-        let up = PeerUploader(endpoint: mac.endpoint, session: sessionId)
+        let uploader = PeerUploader(endpoint: mac.endpoint, session: sessionId)
         let video = dir.appendingPathComponent("video.mov"), depth = dir.appendingPathComponent("depth.bin")
         let hasDepth = FileManager.default.fileExists(atPath: depth.path), motionFile = dir.appendingPathComponent("motion.json")
-        let vs = Double((try? FileManager.default.attributesOfItem(atPath: video.path)[.size] as? Int) ?? 1)
-        let ds = hasDepth ? Double((try? FileManager.default.attributesOfItem(atPath: depth.path)[.size] as? Int) ?? 0) : 0
+        // overall progress: depth.bin is sent first, then video.mov; each counts in proportion to its size
+        let videoSize = Double(Self.fileSize(video) ?? 1)
+        let depthSize = hasDepth ? Double(Self.fileSize(depth) ?? 0) : 0
+        let totalSize = videoSize + depthSize
         do {
-            try await up.post(path: "recording.json", body: try JSONEncoder().encode(info))
-            if let m = try? Data(contentsOf: motionFile) { try await up.post(path: "motion.json", body: m) }
+            try await uploader.post(path: "recording.json", body: try JSONEncoder().encode(info))
+            if let motionData = try? Data(contentsOf: motionFile) { try await uploader.post(path: "motion.json", body: motionData) }
             if hasDepth {
-                try await up.postFile(path: "depth.bin", file: depth) { p in DispatchQueue.main.async { self.progress = p * ds / (vs + ds) } }
+                try await uploader.postFile(path: "depth.bin", file: depth) { fraction in
+                    DispatchQueue.main.async { self.progress = fraction * depthSize / totalSize }
+                }
             }
-            try await up.postFile(path: "video.mov", file: video) { p in DispatchQueue.main.async { self.progress = (ds + p * vs) / (vs + ds) } }
-            let st = try await up.post(path: "done", body: Data())
-            await up.close()
+            try await uploader.postFile(path: "video.mov", file: video) { fraction in
+                DispatchQueue.main.async { self.progress = (depthSize + fraction * videoSize) / totalSize }
+            }
+            let status = try await uploader.post(path: "done", body: Data())
+            await uploader.close()
             try? FileManager.default.removeItem(at: dir)
-            await MainActor.run { self.dir = nil; self.message = st.stage; self.phase = .sent }
+            await MainActor.run { self.dir = nil; self.message = status.stage; self.phase = .sent }
         } catch {
-            await up.close()
+            await uploader.close()
             await MainActor.run { self.message = error.localizedDescription; self.phase = .failed }
         }
+    }
+
+    private static func fileSize(_ url: URL) -> Int? {
+        try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int
     }
 
     func discard() {
@@ -230,8 +270,8 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     private func stopCapture() {
         motion.stopDeviceMotionUpdates()
-        let s = session
-        sessionQ.async { s?.stopRunning() }
+        let captureSession = session
+        sessionQ.async { captureSession?.stopRunning() }
     }
 
     /// Session: 0.5× camera (or 1×) -> video and preview; LiDAR -> depth (multi-camera session), when the phone allows it.
@@ -246,26 +286,26 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             sessionQ.sync {
                 if old.isRunning { old.stopRunning() }
                 old.beginConfiguration()
-                for c in old.connections { old.removeConnection(c) }
-                for i in old.inputs { old.removeInput(i) }
-                for o in old.outputs { old.removeOutput(o) }
+                for connection in old.connections { old.removeConnection(connection) }
+                for input in old.inputs { old.removeInput(input) }
+                for output in old.outputs { old.removeOutput(output) }
                 old.commitConfiguration()
             }
             session = nil
         }
         let useLidar = Self.lidarWithUltraWide
-        let s: AVCaptureSession = useLidar ? AVCaptureMultiCamSession() : AVCaptureSession()
-        s.automaticallyConfiguresCaptureDeviceForWideColor = false                       // we set the color space ourselves (below)
-        s.beginConfiguration(); defer { s.commitConfiguration() }
+        let newSession: AVCaptureSession = useLidar ? AVCaptureMultiCamSession() : AVCaptureSession()
+        newSession.automaticallyConfiguresCaptureDeviceForWideColor = false              // we set the color space ourselves (below)
+        newSession.beginConfiguration(); defer { newSession.commitConfiguration() }
         // 4:3 format with width <= 1920 (the largest), 30 fps; in a multi-camera session only formats that support it
-        let fmts = cam.formats.filter { f in
-            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
-            return d.width <= Self.maxWidth && d.width * 3 == d.height * 4 && (!useLidar || f.isMultiCamSupported)
-                && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 30 }
+        let videoFormats = cam.formats.filter { format in
+            let size = Self.dimensions(format)
+            let is4by3 = size.width * 3 == size.height * 4
+            return size.width <= Self.maxWidth && is4by3 && (!useLidar || format.isMultiCamSupported) && Self.supports30fps(format)
         }
         try cam.lockForConfiguration()
-        if let f = fmts.max(by: { CMVideoFormatDescriptionGetDimensions($0.formatDescription).width < CMVideoFormatDescriptionGetDimensions($1.formatDescription).width }) {
-            cam.activeFormat = f
+        if let widest = videoFormats.max(by: { Self.dimensions($0).width < Self.dimensions($1).width }) {
+            cam.activeFormat = widest
         }
         cam.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30); cam.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
         // focus: continuous autofocus on the frame center until locking (lockCamera waits until it stops adjusting)
@@ -278,99 +318,125 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         if cam.isLowLightBoostSupported { cam.automaticallyEnablesLowLightBoostWhenAvailable = false }   // check first: some devices (e.g. iPhone 16e) throw otherwise
         if cam.isGeometricDistortionCorrectionSupported { cam.isGeometricDistortionCorrectionEnabled = true }   // 0.5×: image close to the pinhole model
         cam.unlockForConfiguration()
-        let dims = CMVideoFormatDescriptionGetDimensions(cam.activeFormat.formatDescription); width = Int(dims.width); height = Int(dims.height)
-        let ci = try AVCaptureDeviceInput(device: cam)
-        guard s.canAddInput(ci) else { throw NSError(domain: "Memorooms", code: 2, userInfo: [NSLocalizedDescriptionKey: "camera busy"]) }
-        s.addInputWithNoConnections(ci)
+        let activeSize = Self.dimensions(cam.activeFormat); width = Int(activeSize.width); height = Int(activeSize.height)
+        let cameraInput = try AVCaptureDeviceInput(device: cam)
+        guard newSession.canAddInput(cameraInput) else { throw Self.setupError(code: 2, "camera busy") }
+        newSession.addInputWithNoConnections(cameraInput)
         videoOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]   // full range 0-255
         videoOut.alwaysDiscardsLateVideoFrames = false
         videoOut.setSampleBufferDelegate(self, queue: videoQ)
-        guard s.canAddOutput(videoOut) else { throw NSError(domain: "Memorooms", code: 4, userInfo: [NSLocalizedDescriptionKey: "video output busy"]) }
-        s.addOutputWithNoConnections(videoOut)
-        guard let vp = ci.ports(for: .video, sourceDeviceType: cam.deviceType, sourceDevicePosition: .back).first else { throw NSError(domain: "Memorooms", code: 3) }
-        let vc = AVCaptureConnection(inputPorts: [vp], output: videoOut)
-        guard s.canAddConnection(vc) else { throw NSError(domain: "Memorooms", code: 5, userInfo: [NSLocalizedDescriptionKey: "video connection refused"]) }
-        s.addConnection(vc)
+        guard newSession.canAddOutput(videoOut) else { throw Self.setupError(code: 4, "video output busy") }
+        newSession.addOutputWithNoConnections(videoOut)
+        guard let videoPort = cameraInput.ports(for: .video, sourceDeviceType: cam.deviceType, sourceDevicePosition: .back).first else {
+            throw Self.setupError(code: 3, nil)
+        }
+        let videoConnection = AVCaptureConnection(inputPorts: [videoPort], output: videoOut)
+        guard newSession.canAddConnection(videoConnection) else { throw Self.setupError(code: 5, "video connection refused") }
+        newSession.addConnection(videoConnection)
         // only after adding to the session: before that the connection reports it as unsupported and intrinsics never arrive
-        if vc.isVideoStabilizationSupported { vc.preferredVideoStabilizationMode = .off }    // stabilization shifts the frame: wrong intrinsics
-        if vc.isCameraIntrinsicMatrixDeliverySupported { vc.isCameraIntrinsicMatrixDeliveryEnabled = true }
-        intrinsicsNote = vc.isCameraIntrinsicMatrixDeliveryEnabled ? "enabled" : "unsupported by the connection"
-        preview.setSessionWithNoConnection(s); preview.videoGravity = .resizeAspectFill
-        let pc = AVCaptureConnection(inputPort: vp, videoPreviewLayer: preview)
-        if pc.isVideoRotationAngleSupported(90) { pc.videoRotationAngle = 90 }               // portrait preview (the app is portrait only)
-        if s.canAddConnection(pc) { s.addConnection(pc) }
+        if videoConnection.isVideoStabilizationSupported { videoConnection.preferredVideoStabilizationMode = .off }   // stabilization shifts the frame: wrong intrinsics
+        if videoConnection.isCameraIntrinsicMatrixDeliverySupported { videoConnection.isCameraIntrinsicMatrixDeliveryEnabled = true }
+        intrinsicsNote = videoConnection.isCameraIntrinsicMatrixDeliveryEnabled ? "enabled" : "unsupported by the connection"
+        preview.setSessionWithNoConnection(newSession); preview.videoGravity = .resizeAspectFill
+        let previewConnection = AVCaptureConnection(inputPort: videoPort, videoPreviewLayer: preview)
+        if previewConnection.isVideoRotationAngleSupported(90) { previewConnection.videoRotationAngle = 90 }   // portrait preview (the app is portrait only)
+        if newSession.canAddConnection(previewConnection) { newSession.addConnection(previewConnection) }
         lidar = nil
-        if useLidar, let l = Self.lidarDevice {
-            try l.lockForConfiguration()
+        if useLidar, let lidarCam = Self.lidarDevice {
+            try lidarCam.lockForConfiguration()
             // format: multi-camera session, 30 fps, largest Float16/Float32 depth map (smallest image on a tie - less work)
-            func depthW(_ f: AVCaptureDevice.Format) -> Int32 { CMVideoFormatDescriptionGetDimensions(f.formatDescription).width }
-            func depthOK(_ f: AVCaptureDevice.Format) -> Bool {
-                let t = CMFormatDescriptionGetMediaSubType(f.formatDescription); return t == kCVPixelFormatType_DepthFloat16 || t == kCVPixelFormatType_DepthFloat32
+            func formatWidth(_ format: AVCaptureDevice.Format) -> Int32 { Self.dimensions(format).width }
+            func isFloatDepth(_ format: AVCaptureDevice.Format) -> Bool {
+                let pixelFormat = CMFormatDescriptionGetMediaSubType(format.formatDescription)
+                return pixelFormat == kCVPixelFormatType_DepthFloat16 || pixelFormat == kCVPixelFormatType_DepthFloat32
             }
-            let cands = l.formats.filter { f in f.isMultiCamSupported && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 30 } && f.supportedDepthDataFormats.contains(where: depthOK) }
-            if let f = cands.max(by: { a, b in
-                let da = a.supportedDepthDataFormats.filter(depthOK).map(depthW).max() ?? 0, db = b.supportedDepthDataFormats.filter(depthOK).map(depthW).max() ?? 0
-                return da != db ? da < db : depthW(a) > depthW(b)
-            }) {
-                l.activeFormat = f
-                if let df = f.supportedDepthDataFormats.filter(depthOK).max(by: { depthW($0) < depthW($1) }) { l.activeDepthDataFormat = df }
-                l.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+            func largestDepthWidth(_ format: AVCaptureDevice.Format) -> Int32 {
+                format.supportedDepthDataFormats.filter(isFloatDepth).map(formatWidth).max() ?? 0
             }
-            l.unlockForConfiguration()
-            let li = try AVCaptureDeviceInput(device: l)
-            if s.canAddInput(li) {
-                s.addInputWithNoConnections(li)
+            let candidates = lidarCam.formats.filter { format in
+                format.isMultiCamSupported && Self.supports30fps(format) && format.supportedDepthDataFormats.contains(where: isFloatDepth)
+            }
+            let best = candidates.max { a, b in
+                let depthA = largestDepthWidth(a), depthB = largestDepthWidth(b)
+                if depthA != depthB { return depthA < depthB }
+                return formatWidth(a) > formatWidth(b)                                             // tie: prefer the smaller image
+            }
+            if let best {
+                lidarCam.activeFormat = best
+                if let depthFormat = best.supportedDepthDataFormats.filter(isFloatDepth).max(by: { formatWidth($0) < formatWidth($1) }) {
+                    lidarCam.activeDepthDataFormat = depthFormat
+                }
+                lidarCam.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+            }
+            lidarCam.unlockForConfiguration()
+            let lidarInput = try AVCaptureDeviceInput(device: lidarCam)
+            if newSession.canAddInput(lidarInput) {
+                newSession.addInputWithNoConnections(lidarInput)
                 depthOut.isFilteringEnabled = false                                           // raw depth (no smoothing)
                 depthOut.setDelegate(self, callbackQueue: depthQ)
-                if s.canAddOutput(depthOut) { s.addOutputWithNoConnections(depthOut) }
-                if let dp = li.ports(for: .depthData, sourceDeviceType: l.deviceType, sourceDevicePosition: .back).first {
-                    let dc = AVCaptureConnection(inputPorts: [dp], output: depthOut)
-                    if s.canAddConnection(dc) { s.addConnection(dc); lidar = l }
+                if newSession.canAddOutput(depthOut) { newSession.addOutputWithNoConnections(depthOut) }
+                if let depthPort = lidarInput.ports(for: .depthData, sourceDeviceType: lidarCam.deviceType, sourceDevicePosition: .back).first {
+                    let depthConnection = AVCaptureConnection(inputPorts: [depthPort], output: depthOut)
+                    if newSession.canAddConnection(depthConnection) { newSession.addConnection(depthConnection); lidar = lidarCam }
                 }
             }
         }
-        camera = cam; session = s
+        camera = cam; session = newSession
         badge = (Self.ultraWide != nil ? "0.5×" : "1×") + (lidar != nil ? " · LiDAR" : "")
     }
 
+    private static func dimensions(_ format: AVCaptureDevice.Format) -> CMVideoDimensions {
+        CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+    }
+
+    private static func supports30fps(_ format: AVCaptureDevice.Format) -> Bool {
+        format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 30 }
+    }
+
+    private static func setupError(code: Int, _ message: String?) -> NSError {
+        NSError(domain: "Memorooms", code: code, userInfo: message.map { [NSLocalizedDescriptionKey: $0] })
+    }
+
+    private var focusWaitStart = Date()
+
     /// Fixed focus and white balance, short exposure time, ISO set so brightness stays the same; recording starts when the camera
     /// confirms the new settings (completionHandler).
-    private var focusWait = Date()
-
     private func lockCamera() {
-        guard phase == .preparing, let d = camera else { return }
+        guard phase == .preparing, let device = camera else { return }
         // autofocus is still searching: locking now would freeze the blur for the whole recording - we wait (at most 6 s from start)
-        if d.isAdjustingFocus && Date().timeIntervalSince(focusWait) < 6 {
+        if device.isAdjustingFocus && Date().timeIntervalSince(focusWaitStart) < 6 {
             if hint != "Focusing…" { hint = "Focusing…" }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.lockCamera() }
             return
         }
         do {
-            try d.lockForConfiguration()
-            let fmt = d.activeFormat
-            let range = CMTimeRange(start: fmt.minExposureDuration, end: fmt.maxExposureDuration)
-            var t = Self.exposure
-            if Float(d.exposureDuration.seconds / t.seconds) * d.iso > fmt.maxISO { t = Self.darkExposure }
-            let target = CMTimeClampToRange(t, range: range)
-            let wanted = Float(d.exposureDuration.seconds / target.seconds) * d.iso, iso = min(max(wanted, fmt.minISO), fmt.maxISO)
-            if d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }
-            if d.isFocusModeSupported(.locked) { d.focusMode = .locked }
-            let wb = d.deviceWhiteBalanceGains
+            try device.lockForConfiguration()
+            let format = device.activeFormat
+            let allowedRange = CMTimeRange(start: format.minExposureDuration, end: format.maxExposureDuration)
+            // brightness ~ exposure time × ISO: a shorter exposure needs a proportionally higher ISO
+            func isoNeeded(for exposure: CMTime) -> Float { Float(device.exposureDuration.seconds / exposure.seconds) * device.iso }
+            var exposure = Self.exposure
+            if isoNeeded(for: exposure) > format.maxISO { exposure = Self.darkExposure }
+            let target = CMTimeClampToRange(exposure, range: allowedRange)
+            let neededISO = isoNeeded(for: target), iso = min(max(neededISO, format.minISO), format.maxISO)
+            if device.isWhiteBalanceModeSupported(.locked) { device.whiteBalanceMode = .locked }
+            if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+            let wb = device.deviceWhiteBalanceGains
             settings = (target.seconds, iso, [wb.redGain, wb.greenGain, wb.blueGain])
-            locked = (target, iso, wb, d.lensPosition)
-            lockDark = wanted > fmt.maxISO
+            locked = (target, iso, wb, device.lensPosition)
+            lockDark = neededISO > format.maxISO
             // start recording once the camera confirms the settings; without confirmation, lock again after 1.5 s, start after 3 attempts
-            d.setExposureModeCustom(duration: target, iso: iso) { [weak self] _ in
+            device.setExposureModeCustom(duration: target, iso: iso) { [weak self] _ in
                 guard let self else { return }
                 DispatchQueue.main.async { self.beginRecording(dark: self.lockDark) }
             }
-            d.unlockForConfiguration()
+            device.unlockForConfiguration()
             lockTries += 1
             lock.withLock { confirmFrames = 0 }
-            let tries = lockTries
+            let attempt = lockTries
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self, self.phase == .preparing, self.lockTries == tries else { return }
-                if tries < 3 { self.lockCamera() } else { self.beginRecording(dark: self.lockDark) }
+                guard let self, self.phase == .preparing, self.lockTries == attempt else { return }   // confirmed, or a newer attempt started
+                if attempt < 3 { self.lockCamera() } else { self.beginRecording(dark: self.lockDark) }
             }
         } catch {
             hint = "Could not lock the camera. Retrying…"
@@ -386,33 +452,39 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     /// A frame whose exposure time differs from the locked one by > 10 %: after 5 such frames in a row we re-lock the same settings
     /// (at most once per second). Called from the frame queue.
-    private func checkLock(_ exposure: Double, _ t: Double) {
-        guard let L = locked, exposure > 0 else { return }
-        offFrames = abs(exposure - L.duration.seconds) / L.duration.seconds > 0.1 ? offFrames + 1 : 0
-        guard offFrames >= 5, t - lastRelock > 1 else { return }
-        lastRelock = t; offFrames = 0; relocks += 1
+    private func checkLock(_ exposure: Double, _ frameTime: Double) {
+        guard let target = locked, exposure > 0 else { return }
+        let lockedExposure = target.duration.seconds
+        if abs(exposure - lockedExposure) / lockedExposure > 0.1 { offFrames += 1 } else { offFrames = 0 }
+        guard offFrames >= 5, frameTime - lastRelock > 1 else { return }
+        lastRelock = frameTime; offFrames = 0; relocks += 1
         DispatchQueue.main.async { [self] in
-            guard let d = camera,
-                  (try? d.lockForConfiguration()) != nil else { return }
-            let g = d.maxWhiteBalanceGain
-            if d.isWhiteBalanceModeSupported(.locked) {
-                d.setWhiteBalanceModeLocked(with: .init(redGain: min(max(L.wb.redGain, 1), g), greenGain: min(max(L.wb.greenGain, 1), g), blueGain: min(max(L.wb.blueGain, 1), g)))
+            guard let device = camera,
+                  (try? device.lockForConfiguration()) != nil else { return }
+            if device.isWhiteBalanceModeSupported(.locked) {
+                // gains must be in 1...maxWhiteBalanceGain
+                let maxGain = device.maxWhiteBalanceGain
+                func clamped(_ gain: Float) -> Float { min(max(gain, 1), maxGain) }
+                device.setWhiteBalanceModeLocked(with: .init(redGain: clamped(target.wb.redGain), greenGain: clamped(target.wb.greenGain),
+                                                             blueGain: clamped(target.wb.blueGain)))
             }
-            if d.isLockingFocusWithCustomLensPositionSupported { d.setFocusModeLocked(lensPosition: L.lens) }
-            d.setExposureModeCustom(duration: L.duration, iso: L.iso, completionHandler: nil)
-            d.unlockForConfiguration()
+            if device.isLockingFocusWithCustomLensPositionSupported { device.setFocusModeLocked(lensPosition: target.lens) }
+            device.setExposureModeCustom(duration: target.duration, iso: target.iso, completionHandler: nil)
+            device.unlockForConfiguration()
         }
     }
 
     private func beginRecording(dark: Bool) {
         guard phase == .preparing, let dir else { return }
-        // display rotation from gravity (phone frame: x to the right, y up the screen): portrait is 90° like regular iPhone video
-        let g = lock.withLock { gravity }
-        let rot = abs(g[1]) >= abs(g[0]) ? (g[1] <= 0 ? 90 : -90) : (g[0] < 0 ? 0 : 180)
-        if lidar != nil { FileManager.default.createFile(atPath: dir.appendingPathComponent("depth.bin").path, contents: Data("LIDR".utf8) + Data([1, 0, 0, 0])) }
+        let rotation = Self.displayRotation(gravity: lock.withLock { gravity })
+        let depthPath = dir.appendingPathComponent("depth.bin").path
+        if lidar != nil {
+            let depthHeader = Data("LIDR".utf8) + Data([1, 0, 0, 0])            // magic + version 1 (UInt32 little-endian)
+            FileManager.default.createFile(atPath: depthPath, contents: depthHeader)
+        }
         lock.withLock {
-            rotationDeg = rot
-            if lidar != nil, let h = FileHandle(forWritingAtPath: dir.appendingPathComponent("depth.bin").path) { h.seekToEndOfFile(); depthFile = h }
+            rotationDeg = rotation
+            if lidar != nil, let handle = FileHandle(forWritingAtPath: depthPath) { handle.seekToEndOfFile(); depthFile = handle }
             recording = true
         }
         phase = .recording
@@ -420,85 +492,110 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         hint = dark ? "The room is dark: switch on the lights for a sharper result." : "Walk slowly along the walls."
     }
 
+    /// Display rotation (°) from gravity in the phone's frame (x to the right, y up the screen):
+    /// portrait is 90° like regular iPhone video.
+    private static func displayRotation(gravity: [Double]) -> Int {
+        let x = gravity[0], y = gravity[1]
+        if abs(y) >= abs(x) {
+            return y <= 0 ? 90 : -90                                           // portrait: upright / upside down
+        } else {
+            return x < 0 ? 0 : 180                                             // landscape
+        }
+    }
+
     /// The video file starts at the first recorded frame (time = its timestamp in the host clock).
-    private func makeWriter(_ dir: URL, _ pts: CMTime) -> Bool {
-        guard let w = try? AVAssetWriter(outputURL: dir.appendingPathComponent("video.mov"), fileType: .mov) else { return false }
-        let i = AVAssetWriterInput(mediaType: .video, outputSettings: [
+    private func makeWriter(_ dir: URL, _ startTime: CMTime) -> Bool {
+        guard let newWriter = try? AVAssetWriter(outputURL: dir.appendingPathComponent("video.mov"), fileType: .mov) else { return false }
+        let newInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: Self.bitRate, AVVideoExpectedSourceFrameRateKey: 30,
                                               AVVideoMaxKeyFrameIntervalKey: 30]])
-        i.expectsMediaDataInRealTime = true
-        i.transform = CGAffineTransform(rotationAngle: CGFloat(lock.withLock { rotationDeg }) * .pi / 180)
-        w.add(i)
-        let date = AVMutableMetadataItem()                                     // recording date in the file (Mac: memory date on the tile)
-        date.identifier = .commonIdentifierCreationDate; date.value = ISO8601DateFormatter().string(from: Date()) as NSString
-        w.metadata = [date]
-        guard w.startWriting() else { return false }
-        w.startSession(atSourceTime: pts)
-        lock.withLock { writer = w; input = i }
+        newInput.expectsMediaDataInRealTime = true
+        newInput.transform = CGAffineTransform(rotationAngle: CGFloat(lock.withLock { rotationDeg }) * .pi / 180)
+        newWriter.add(newInput)
+        let creationDate = AVMutableMetadataItem()                             // recording date in the file (Mac: memory date on the tile)
+        creationDate.identifier = .commonIdentifierCreationDate; creationDate.value = ISO8601DateFormatter().string(from: Date()) as NSString
+        newWriter.metadata = [creationDate]
+        guard newWriter.startWriting() else { return false }
+        newWriter.startSession(atSourceTime: startTime)
+        lock.withLock { writer = newWriter; input = newInput }
         return true
     }
 
     // MARK: frames
 
-    func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard lock.withLock({ recording }), let dir else { return }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-        if writer == nil && !makeWriter(dir, pts) { return }
-        guard let input, input.isReadyForMoreMediaData, input.append(sb) else { return }
-        var K: [Float]? = nil
-        if let a = CMGetAttachment(sb, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data, a.count >= 48 {
-            K = a.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }                     // matrix_float3x3 column-major (padded to 4)
+        let frameTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        if writer == nil && !makeWriter(dir, frameTime) { return }
+        guard let input, input.isReadyForMoreMediaData, input.append(sampleBuffer) else { return }
+        // matrix_float3x3, column-major, each column padded to 4 floats: fx = [0], fy = [5], cx = [8], cy = [9]
+        var intrinsics: [Float]? = nil
+        if let matrixData = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, attachmentModeOut: nil) as? Data,
+           matrixData.count >= 48 {
+            intrinsics = matrixData.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
         }
-        let exif = CMGetAttachment(sb, key: kCGImagePropertyExifDictionary, attachmentModeOut: nil) as? [String: Any]
-        let exp = exif?[kCGImagePropertyExifExposureTime as String] as? Double
-        written(.init(i: 0, t: pts.seconds, fx: K?[0], fy: K?[5], cx: K?[8], cy: K?[9], exposure: exp))
-        if let exp { checkLock(exp, pts.seconds) }
+        let exif = CMGetAttachment(sampleBuffer, key: kCGImagePropertyExifDictionary, attachmentModeOut: nil) as? [String: Any]
+        let exposure = exif?[kCGImagePropertyExifExposureTime as String] as? Double
+        frameWritten(.init(i: 0, t: frameTime.seconds, fx: intrinsics?[0], fy: intrinsics?[5], cx: intrinsics?[8], cy: intrinsics?[9],
+                           exposure: exposure))
+        if let exposure { checkLock(exposure, frameTime.seconds) }
     }
 
     /// Common steps after writing a frame: frame list, timer, hint and vibration on blur.
-    private func written(_ f0: RecordingInfo.Frame) {
-        let t = f0.t
-        let (n, start, rate) = lock.withLock { () -> (Int, Double, Double) in
-            if t0 == nil { t0 = t }
-            var f = f0; f = .init(i: frames.count, t: f.t, fx: f.fx, fy: f.fy, cx: f.cx, cy: f.cy, exposure: f.exposure)
-            frames.append(f)
-            return (frames.count, t0!, peakRate)
+    /// `frame.i` is ignored: the frame gets the next index in the list.
+    private func frameWritten(_ frame: RecordingInfo.Frame) {
+        let t = frame.t
+        let (frameCount, startTime, peakRotationRate) = lock.withLock { () -> (Int, Double, Double) in
+            if firstFrameTime == nil { firstFrameTime = t }
+            frames.append(.init(i: frames.count, t: frame.t, fx: frame.fx, fy: frame.fy, cx: frame.cx, cy: frame.cy, exposure: frame.exposure))
+            return (frames.count, firstFrameTime!, peakRate)
         }
-        let K: [Float]? = f0.fx.map { [$0] }
-        guard t - lastUI > 0.5 else { return }
-        lastUI = t
+        // UI updates at most twice a second
+        guard t - lastUIUpdate > 0.5 else { return }
+        lastUIUpdate = t
         lock.withLock { peakRate = 0 }
-        let s = Int(t - start), fx = Double(K?[0] ?? Float(width) * 0.45)
-        let blur = rate * settings.exposure * fx                                               // rotation · exposure time · focal length [px]
+        let seconds = Int(t - startTime)
+        let focalLength = Double(frame.fx ?? Float(width) * 0.45)                              // estimate when intrinsics are missing
+        let blur = peakRotationRate * settings.exposure * focalLength                          // rotation · exposure time · focal length [px]
         let buzz = blur > Self.maxBlur && t - lastBuzz > 1.0
         if buzz { lastBuzz = t }
         DispatchQueue.main.async {
-            self.clock = String(format: "%d:%02d", s / 60, s % 60)
+            self.clock = String(format: "%d:%02d", seconds / 60, seconds % 60)
             if buzz { self.haptic.notificationOccurred(.warning) }
-            let h = blur > Self.maxBlur ? "Slower, please: the picture is getting blurry." : n > 0 ? "Walk slowly along the walls." : self.hint
-            if h != self.hint { self.hint = h }
+            let newHint: String
+            if blur > Self.maxBlur {
+                newHint = "Slower, please: the picture is getting blurry."
+            } else if frameCount > 0 {
+                newHint = "Walk slowly along the walls."
+            } else {
+                newHint = self.hint
+            }
+            if newHint != self.hint { self.hint = newHint }
         }
     }
 
+    /// Appends one depth frame to depth.bin (layout in the class description).
     func depthDataOutput(_ output: AVCaptureDepthDataOutput, didOutput depthData: AVDepthData, timestamp: CMTime, connection: AVCaptureConnection) {
         guard lock.withLock({ recording && depthFile != nil }) else { return }
-        let d = depthData.depthDataType == kCVPixelFormatType_DepthFloat16 ? depthData : depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat16)
-        let pb = d.depthDataMap
-        CVPixelBufferLockBaseAddress(pb, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), rb = CVPixelBufferGetBytesPerRow(pb)
-        guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
-        var out = Data(capacity: 8 + 8 + 44 + w * h * 2)
-        var t = timestamp.seconds; out.append(Data(bytes: &t, count: 8))
-        var wh = [Int32(w), Int32(h)]; out.append(Data(bytes: &wh, count: 8))
-        var k = [Float](repeating: 0, count: 11)
-        if let c = d.cameraCalibrationData {
-            let m = c.intrinsicMatrix, r = c.intrinsicMatrixReferenceDimensions
-            k = [m.columns.0.x, m.columns.0.y, m.columns.0.z, m.columns.1.x, m.columns.1.y, m.columns.1.z, m.columns.2.x, m.columns.2.y, m.columns.2.z,
-                 Float(r.width), Float(r.height)]
+        let depth16 = depthData.depthDataType == kCVPixelFormatType_DepthFloat16
+            ? depthData : depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat16)
+        let depthMap = depth16.depthDataMap
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly); defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+        let w = CVPixelBufferGetWidth(depthMap), h = CVPixelBufferGetHeight(depthMap), bytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
+        guard let base = CVPixelBufferGetBaseAddress(depthMap) else { return }
+        var record = Data(capacity: 8 + 8 + 44 + w * h * 2)
+        var t = timestamp.seconds; record.append(Data(bytes: &t, count: 8))
+        var size = [Int32(w), Int32(h)]; record.append(Data(bytes: &size, count: 8))
+        var intrinsics = [Float](repeating: 0, count: 11)                     // 3×3 matrix + reference width, height
+        if let calibration = depth16.cameraCalibrationData {
+            let m = calibration.intrinsicMatrix, refSize = calibration.intrinsicMatrixReferenceDimensions
+            intrinsics = [m.columns.0.x, m.columns.0.y, m.columns.0.z, m.columns.1.x, m.columns.1.y, m.columns.1.z,
+                          m.columns.2.x, m.columns.2.y, m.columns.2.z, Float(refSize.width), Float(refSize.height)]
         }
-        out.append(Data(bytes: &k, count: 44))
-        for y in 0..<h { out.append(Data(bytes: base.advanced(by: y * rb), count: w * 2)) }
-        lock.withLock { try? depthFile?.write(contentsOf: out); depthCount += 1 }
+        record.append(Data(bytes: &intrinsics, count: 44))
+        // copy row by row: rows in the pixel buffer may be padded (bytesPerRow > w * 2)
+        for y in 0..<h { record.append(Data(bytes: base.advanced(by: y * bytesPerRow), count: w * 2)) }
+        lock.withLock { try? depthFile?.write(contentsOf: record); depthCount += 1 }
     }
 }

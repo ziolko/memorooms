@@ -14,7 +14,7 @@ enum Tri {
 
     /// Match graph (like CorrespondenceGraph): for each image and feature a list of (image, feature); pairs added in pair_id order.
     final class Graph {
-        var beg = [UInt32: [Int]](), corr = [UInt32: [(UInt32, UInt32)]](), pairs = [(Int64, UInt32, UInt32, Int)]()   // pair_id, a, b, match count
+        var featureStart = [UInt32: [Int]](), correspondences = [UInt32: [(UInt32, UInt32)]](), pairs = [(Int64, UInt32, UInt32, Int)]()   // pair_id, a, b, match count
         /// From pair match lists (pair_id, a, b, [(feature a, feature b)]): like CorrespondenceGraph::AddTwoViewGeometry - pairs with fewer than
         /// minMatches matches skipped (UseInlierMatchesCheck), duplicates and out-of-image indices rejected.
         init(model m: BA.Model, matches: [(Int64, UInt32, UInt32, [(UInt32, UInt32)])], minMatches: Int = 15) {
@@ -34,7 +34,7 @@ enum Tri {
             for (id, l) in lists {
                 var bg = [Int](repeating: 0, count: l.count + 1), c = [(UInt32, UInt32)]()
                 for (k, x) in l.enumerated() { bg[k] = c.count; c += x }
-                bg[l.count] = c.count; beg[id] = bg; corr[id] = c
+                bg[l.count] = c.count; featureStart[id] = bg; correspondences[id] = c
             }
         }
         /// From the two_view_geometries table of a COLMAP database (config 0 and 1 = undefined/degenerate are skipped).
@@ -50,7 +50,7 @@ enum Tri {
             self.init(model: m, matches: rows)
         }
         @inline(__always) func find(_ img: UInt32, _ idx: UInt32) -> ArraySlice<(UInt32, UInt32)> {
-            let b = beg[img]!; return corr[img]![b[Int(idx)]..<b[Int(idx) + 1]]
+            let b = featureStart[img]!; return correspondences[img]![b[Int(idx)]..<b[Int(idx) + 1]]
         }
         func isTwoView(_ img: UInt32, _ idx: UInt32) -> Bool {
             let r = find(img, idx); if r.count != 1 { return false }
@@ -73,10 +73,7 @@ enum Tri {
             let ids = Array(m.images.keys)
             var rays = [[(Double, Double, Double)?]](repeating: [], count: ids.count)
             DispatchQueue.concurrentPerform(iterations: ids.count) { k in
-                rays[k] = m.images[ids[k]]!.xy.map { p -> (Double, Double, Double)? in
-                    guard let u = BA.undistort(m.K, p) else { return nil }
-                    let n = (u.0 * u.0 + u.1 * u.1 + 1).squareRoot(); return (u.0 / n, u.1 / n, 1 / n)
-                }
+                rays[k] = m.images[ids[k]]!.xy.map { Tri.unitRay(m.K, $0) }
             }
             for (k, id) in ids.enumerated() { ray[id] = rays[k] }
             updateCenters()
@@ -91,13 +88,13 @@ enum Tri {
             return (Rm[0] * X[0] + Rm[1] * X[1] + Rm[2] * X[2] + t[0], Rm[3] * X[0] + Rm[4] * X[1] + Rm[5] * X[2] + t[1], Rm[6] * X[0] + Rm[7] * X[1] + Rm[8] * X[2] + t[2])
         }
         /// Angle (rad) between the observation ray and the direction to the point (CalculateAngularReprojectionError; π without undistortion).
-        func angErr(_ img: UInt32, _ idx: UInt32, _ X: [Double]) -> Double {
+        func angularError(_ img: UInt32, _ idx: UInt32, _ X: [Double]) -> Double {
             guard let r = ray[img]![Int(idx)] else { return .pi }
             let c = cam(img, X), n = (c.0 * c.0 + c.1 * c.1 + c.2 * c.2).squareRoot()
             return acos(min(1, max(-1, (r.0 * c.0 + r.1 * c.1 + r.2 * c.2) / n)))
         }
         /// Squared reprojection error in pixels (CalculateSquaredReprojectionError; max behind the camera).
-        func sqPx(_ img: UInt32, _ idx: UInt32, _ X: [Double]) -> Double {
+        func squaredPixelError(_ img: UInt32, _ idx: UInt32, _ X: [Double]) -> Double {
             let c = cam(img, X); if c.2 < Double.ulpOfOne { return .greatestFiniteMagnitude }
             let K = m.K, x = c.0 / c.2, y = c.1 / c.2, r2 = x * x + y * y, rad = 1 + K[4] * r2 + K[5] * r2 * r2
             let u = K[0] * (x * rad + 2 * K[6] * x * y + K[7] * (r2 + 2 * x * x)) + K[2], v = K[1] * (y * rad + K[6] * (r2 + 2 * y * y) + 2 * K[7] * x * y) + K[3]
@@ -126,16 +123,23 @@ enum Tri {
 
     // MARK: triangulation (estimators/triangulation.cc, geometry/triangulation.cc)
 
+    /// Unit ray (camera frame) of an undistorted pixel; nil when undistortion does not converge.
+    @inline(__always) static func unitRay(_ K: [Double], _ p: (Double, Double)) -> (Double, Double, Double)? {
+        guard let u = BA.undistort(K, p) else { return nil }
+        let n = (u.0 * u.0 + u.1 * u.1 + 1).squareRoot(); return (u.0 / n, u.1 / n, 1 / n)
+    }
+
     /// Smallest eigenvector of a symmetric 4×4 matrix (Jacobi).
     static func minEig4(_ A0: [Double]) -> [Double]? {
         var A = A0, V = [1.0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
         for _ in 0..<50 {
-            var off = 0.0; for p in 0..<4 { for q in (p + 1)..<4 { off += A[4 * p + q] * A[4 * p + q] } }
-            var dg = 0.0; for k in 0..<4 { dg += A[5 * k] * A[5 * k] }
-            if off < 1e-30 * max(1e-300, dg) { break }
+            var offDiagSq = 0.0; for p in 0..<4 { for q in (p + 1)..<4 { offDiagSq += A[4 * p + q] * A[4 * p + q] } }
+            var diagSq = 0.0; for k in 0..<4 { diagSq += A[5 * k] * A[5 * k] }      // A[5 k] = A[k][k]
+            if offDiagSq < 1e-30 * max(1e-300, diagSq) { break }
+            // Jacobi rotation (c, s) in the (p, q) plane that zeroes A[p][q]
             for p in 0..<4 { for q in (p + 1)..<4 where A[4 * p + q] != 0 {
-                let th = (A[4 * q + q] - A[4 * p + p]) / (2 * A[4 * p + q])
-                let t = (th >= 0 ? 1.0 : -1.0) / (abs(th) + (th * th + 1).squareRoot()), c = 1 / (t * t + 1).squareRoot(), s = t * c
+                let theta = (A[4 * q + q] - A[4 * p + p]) / (2 * A[4 * p + q])
+                let t = (theta >= 0 ? 1.0 : -1.0) / (abs(theta) + (theta * theta + 1).squareRoot()), c = 1 / (t * t + 1).squareRoot(), s = t * c
                 for k in 0..<4 { let akp = A[4 * k + p], akq = A[4 * k + q]; A[4 * k + p] = c * akp - s * akq; A[4 * k + q] = s * akp + c * akq }
                 for k in 0..<4 { let apk = A[4 * p + k], aqk = A[4 * q + k]; A[4 * p + k] = c * apk - s * aqk; A[4 * q + k] = s * apk + c * aqk }
                 for k in 0..<4 { let vkp = V[4 * k + p], vkq = V[4 * k + q]; V[4 * k + p] = c * vkp - s * vkq; V[4 * k + q] = s * vkp + c * vkq }
@@ -152,7 +156,10 @@ enum Tri {
     /// positive depth in all of them, triangulation angle >= minTri for some pair.
     static func estimate(_ s: State, _ o: [Obs], _ minTri: Double) -> [Double]? {
         var xyz: [Double]?
-        func P(_ img: UInt32) -> [Double] { let Rm = s.R[img]!, t = s.m.images[img]!.t; return [Rm[0], Rm[1], Rm[2], t[0], Rm[3], Rm[4], Rm[5], t[1], Rm[6], Rm[7], Rm[8], t[2]] }
+        func P(_ img: UInt32) -> [Double] {                                   // projection matrix [R | t] (3×4, row-major)
+            let Rm = s.R[img]!, t = s.m.images[img]!.t
+            return [Rm[0], Rm[1], Rm[2], t[0], Rm[3], Rm[4], Rm[5], t[1], Rm[6], Rm[7], Rm[8], t[2]]
+        }
         if o.count == 2 {
             let r1 = s.ray[o[0].img]![Int(o[0].idx)] ?? (0, 0, 1), r2 = s.ray[o[1].img]![Int(o[1].idx)] ?? (0, 0, 1)   // value_or(UnitZ)
             let P1 = P(o[0].img), P2 = P(o[1].img), p1 = (r1.0 / r1.2, r1.1 / r1.2), p2 = (r2.0 / r2.2, r2.1 / r2.2)
@@ -166,7 +173,10 @@ enum Tri {
             for ob in o {
                 let r = s.ray[ob.img]![Int(ob.idx)] ?? (0, 0, 1), Pm = P(ob.img), b = [r.0, r.1, r.2]
                 var T = [Double](repeating: 0, count: 12)                     // P - b bᵀ P
-                for k in 0..<4 { let bp = b[0] * Pm[k] + b[1] * Pm[4 + k] + b[2] * Pm[8 + k]; for a in 0..<3 { T[4 * a + k] = Pm[4 * a + k] - b[a] * bp } }
+                for k in 0..<4 {
+                    let bP = b[0] * Pm[k] + b[1] * Pm[4 + k] + b[2] * Pm[8 + k]      // (bᵀ P)[k]
+                    for a in 0..<3 { T[4 * a + k] = Pm[4 * a + k] - b[a] * bP }
+                }
                 for x in 0..<4 { for y in 0..<4 { A[4 * x + y] += T[x] * T[y] + T[4 + x] * T[4 + y] + T[8 + x] * T[8 + y] } }
             }
             xyz = minEig4(A)
@@ -184,12 +194,12 @@ enum Tri {
         return min(ang, .pi - ang)
     }
 
-    static func numTrials(_ inl: Int, _ n: Int, _ conf: Double, _ mult: Double) -> Int {
-        let pf = 1 - conf
-        let pin = Double(inl) / Double(n) * Double(inl - 1) / Double(n - 1), pout = 1 - pin
-        if pout <= 0 { return 1 }
-        if pout == 1 { return Int.max }
-        return Int(ceil(log(pf) / log(pout) * mult))
+    static func numTrials(_ numInliers: Int, _ n: Int, _ conf: Double, _ mult: Double) -> Int {
+        let pFail = 1 - conf
+        let pBothInliers = Double(numInliers) / Double(n) * Double(numInliers - 1) / Double(n - 1), pSomeOutlier = 1 - pBothInliers
+        if pSomeOutlier <= 0 { return 1 }
+        if pSomeOutlier == 1 { return Int.max }
+        return Int(ceil(log(pFail) / log(pSomeOutlier) * mult))
     }
 
     /// LO-RANSAC like EstimateTriangulation (samples: consecutive pairs (0,1), (0,2), … - CombinationSampler; confidence 0.9999, min. inlier
@@ -198,61 +208,74 @@ enum Tri {
         let n = o.count; if n < 2 { return nil }
         let maxRes = maxErr * maxErr, nPairs = n * (n - 1) / 2
         let minTrials = n <= 15 ? nPairs : 0, maxTrials = min(10000, nPairs)
-        func res(_ X: [Double]) -> [Double] { o.map { angular ? { let e = s.angErr($0.img, $0.idx, X); return e * e }($0) : s.sqPx($0.img, $0.idx, X) } }
-        func support(_ r: [Double]) -> (Int, Double) { var k = 0, sum = 0.0; for v in r where v <= maxRes { k += 1; sum += v }; return (k, sum) }
-        func better(_ a: (Int, Double), _ b: (Int, Double)) -> Bool { a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) }
-        var best = (0, Double.greatestFiniteMagnitude), bestX: [Double]? = nil, dyn = maxTrials, trial = 0, i = 0, j = 1
-        while trial < maxTrials {
-            let cur = trial; trial += 1
-            let sample = [o[i], o[j]]
-            j += 1; if j == n { i += 1; j = i + 1 }
-            if let X = estimate(s, sample, minTri) {
-                var r = res(X); let sup = support(r)
-                if better(sup, best) {
-                    var lbest = sup, lX = X
-                    if sup.0 > 2 {
-                        for _ in 0..<10 {
-                            let inl = (0..<n).filter { r[$0] <= maxRes }.map { o[$0] }
-                            if inl.count < 2 { break }
-                            guard let Xl = estimate(s, inl, minTri) else { break }
-                            let rl = res(Xl), sl = support(rl)
-                            if better(sl, lbest) { lbest = sl; lX = Xl; r = rl } else { break }
-                        }
-                    }
-                    if better(lbest, best) { best = lbest; bestX = lX; dyn = numTrials(best.0, n, 0.9999, 3) }
-                }
-                if cur >= dyn && cur >= minTrials { break }                   // like COLMAP: checked only when the sample yields a model
+        /// Squared residual of every observation: angular (rad²) or pixel (px²).
+        func res(_ X: [Double]) -> [Double] {
+            o.map { ob in
+                if angular { let e = s.angularError(ob.img, ob.idx, X); return e * e }
+                return s.squaredPixelError(ob.img, ob.idx, X)
             }
         }
-        guard let X = bestX, best.0 >= 2 else { return nil }
+        /// (inlier count, sum of inlier residuals): more inliers wins, then the smaller sum.
+        func support(_ r: [Double]) -> (count: Int, sum: Double) { var k = 0, sum = 0.0; for v in r where v <= maxRes { k += 1; sum += v }; return (k, sum) }
+        func better(_ a: (count: Int, sum: Double), _ b: (count: Int, sum: Double)) -> Bool { a.count > b.count || (a.count == b.count && a.sum < b.sum) }
+        var best = (count: 0, sum: Double.greatestFiniteMagnitude), bestX: [Double]? = nil, dynamicTrials = maxTrials, trial = 0
+        var sampleA = 0, sampleB = 1                                          // next pair of observations (all pairs in order)
+        while trial < maxTrials {
+            let trialIndex = trial; trial += 1
+            let sample = [o[sampleA], o[sampleB]]
+            sampleB += 1; if sampleB == n { sampleA += 1; sampleB = sampleA + 1 }
+            if let X = estimate(s, sample, minTri) {
+                var r = res(X); let sampleSupport = support(r)
+                if better(sampleSupport, best) {
+                    // local optimization: re-estimate from all inliers while that improves the support
+                    var localBest = sampleSupport, localX = X
+                    if sampleSupport.count > 2 {
+                        for _ in 0..<10 {
+                            let inliers = (0..<n).filter { r[$0] <= maxRes }.map { o[$0] }
+                            if inliers.count < 2 { break }
+                            guard let Xl = estimate(s, inliers, minTri) else { break }
+                            let rl = res(Xl), sl = support(rl)
+                            if better(sl, localBest) { localBest = sl; localX = Xl; r = rl } else { break }
+                        }
+                    }
+                    if better(localBest, best) { best = localBest; bestX = localX; dynamicTrials = numTrials(best.count, n, 0.9999, 3) }
+                }
+                if trialIndex >= dynamicTrials && trialIndex >= minTrials { break }   // like COLMAP: checked only when the sample yields a model
+            }
+        }
+        guard let X = bestX, best.count >= 2 else { return nil }
         return (X, res(X).map { $0 <= maxRes })
     }
 
     // MARK: IncrementalTriangulator
 
     /// Find (transitivity 1): correspondences of a feature in images with a pose; count of those already triangulated.
-    static func find(_ s: State, _ img: UInt32, _ idx: UInt32) -> ([Obs], Int) {
+    static func posedCorrespondences(_ s: State, _ img: UInt32, _ idx: UInt32) -> ([Obs], Int) {
         var out = [Obs](), k = 0
         for (ci, cx) in s.g.find(img, idx) where s.m.images[ci] != nil { out.append(Obs(img: ci, idx: cx)); if s.pid[ci]![Int(cx)] >= 0 { k += 1 } }
         return (out, k)
     }
 
+    /// Creates points from the not yet triangulated observations (RANSAC); recurses on the outliers while >= 3 remain.
     static func create(_ s: State, _ o: Opts, _ corrs: [Obs]) -> Int {
         let cc = corrs.filter { s.pid[$0.img]![Int($0.idx)] < 0 }
         if cc.count < 2 { return 0 }
         if o.ignoreTwoViewTracks && cc.count == 2 && s.g.isTwoView(cc[0].img, cc[0].idx) { return 0 }
         guard let (X, mask) = ransac(s, cc, angular: true, maxErr: o.createMaxAngle * .pi / 180, minTri: o.minAngle * .pi / 180) else { return 0 }
-        let tr = (0..<cc.count).filter { mask[$0] }.map { (cc[$0].img, cc[$0].idx) }
-        _ = s.addPoint(X, tr)
-        if cc.count - tr.count >= 3 { return tr.count + create(s, o, cc) }
-        return tr.count
+        let inlierTrack = (0..<cc.count).filter { mask[$0] }.map { (cc[$0].img, cc[$0].idx) }
+        _ = s.addPoint(X, inlierTrack)
+        if cc.count - inlierTrack.count >= 3 { return inlierTrack.count + create(s, o, cc) }
+        return inlierTrack.count
     }
 
-    static func cont(_ s: State, _ maxAngleDeg: Double, _ ref: Obs, _ corrs: [Obs]) -> Int {
+    /// Adds ref to the existing point (among corrs) with the smallest angular error, if within maxAngleDeg.
+    static func continueTrack(_ s: State, _ maxAngleDeg: Double, _ ref: Obs, _ corrs: [Obs]) -> Int {
         if s.pid[ref.img]![Int(ref.idx)] >= 0 { return 0 }
         var bestE = Double.greatestFiniteMagnitude, bestP = -1
-        for c in corrs { let p = s.pid[c.img]![Int(c.idx)]; if p < 0 { continue }
-            let e = s.angErr(ref.img, ref.idx, s.X[p]); if e < bestE { bestE = e; bestP = p } }
+        for c in corrs {
+            let p = s.pid[c.img]![Int(c.idx)]; if p < 0 { continue }
+            let e = s.angularError(ref.img, ref.idx, s.X[p]); if e < bestE { bestE = e; bestP = p }
+        }
         if bestP >= 0 && bestE <= maxAngleDeg * .pi / 180 { s.addObs(bestP, ref.img, ref.idx); return 1 }
         return 0
     }
@@ -260,26 +283,27 @@ enum Tri {
     static func triangulateImage(_ s: State, _ o: Opts, _ img: UInt32) -> Int {
         var n = 0
         for idx in 0..<UInt32(s.m.images[img]!.xy.count) {
-            let (corrs, ntri) = find(s, img, idx)
+            let (corrs, numTriangulated) = posedCorrespondences(s, img, idx)
             if corrs.isEmpty { continue }
             let ref = Obs(img: img, idx: idx)
-            if ntri == 0 { n += create(s, o, corrs + [ref]) }
-            else { n += cont(s, o.continueMaxAngle, ref, corrs); n += create(s, o, corrs + [ref]) }
+            if numTriangulated == 0 { n += create(s, o, corrs + [ref]) }
+            else { n += continueTrack(s, o.continueMaxAngle, ref, corrs); n += create(s, o, corrs + [ref]) }
         }
         return n
     }
 
+    /// Track completion: adds untriangulated correspondences (up to completeMaxTransitivity hops) that reproject well.
     static func complete(_ s: State, _ o: Opts, _ p: Int) -> Int {
         if !s.alive[p] { return 0 }
         let maxSq = o.completeMaxReproj * o.completeMaxReproj
         var curr = s.track[p], next = [(UInt32, UInt32)](), visited = Set<UInt64>(curr.map { UInt64($0.0) << 32 | UInt64($0.1) }), n = 0
-        for tr in 1...o.completeMaxTransitivity {
+        for depth in 1...o.completeMaxTransitivity {
             while let e = curr.popLast() {
                 for (ci, cx) in s.g.find(e.0, e.1) {
                     if !visited.insert(UInt64(ci) << 32 | UInt64(cx)).inserted { continue }
                     if s.m.images[ci] == nil || s.pid[ci]![Int(cx)] >= 0 { continue }
-                    if s.sqPx(ci, cx, s.X[p]) > maxSq { continue }
-                    s.addObs(p, ci, cx); if tr < o.completeMaxTransitivity { next.append((ci, cx)) }; n += 1
+                    if s.squaredPixelError(ci, cx, s.X[p]) > maxSq { continue }
+                    s.addObs(p, ci, cx); if depth < o.completeMaxTransitivity { next.append((ci, cx)) }; n += 1
                 }
             }
             if next.isEmpty { break }
@@ -288,6 +312,7 @@ enum Tri {
         return n
     }
 
+    /// Merges p with a corresponding point when the track-size-weighted mean position reprojects well in both tracks; recurses on the result.
     static func merge(_ s: State, _ o: Opts, _ p: Int, _ trials: inout Set<UInt64>) -> Int {
         if !s.alive[p] { return 0 }
         let maxSq = o.mergeMaxReproj * o.mergeMaxReproj
@@ -297,13 +322,13 @@ enum Tri {
                 let q = s.pid[ci]![Int(cx)]; if q < 0 || q == p { continue }
                 let key = UInt64(min(p, q)) << 32 | UInt64(max(p, q))
                 if !trials.insert(key).inserted { continue }
-                let la = Double(s.track[p].count), lb = Double(s.track[q].count)
-                let Xm = (0..<3).map { (la * s.X[p][$0] + lb * s.X[q][$0]) / (la + lb) }
-                if (s.track[p] + s.track[q]).allSatisfy({ s.sqPx($0.0, $0.1, Xm) <= maxSq }) {
+                let wp = Double(s.track[p].count), wq = Double(s.track[q].count)
+                let Xm = (0..<3).map { (wp * s.X[p][$0] + wq * s.X[q][$0]) / (wp + wq) }
+                if (s.track[p] + s.track[q]).allSatisfy({ s.squaredPixelError($0.0, $0.1, Xm) <= maxSq }) {
                     let num = s.track[p].count + s.track[q].count
-                    let mp = s.merge(p, q, Xm)
-                    let rec = merge(s, o, mp, &trials)
-                    return rec > 0 ? rec : num
+                    let merged = s.merge(p, q, Xm)
+                    let further = merge(s, o, merged, &trials)
+                    return further > 0 ? further : num
                 }
             }
         }
@@ -326,17 +351,17 @@ enum Tri {
             // the pair's matches (features of a ascending) and the count triangulated in both
             var matches = [(UInt32, UInt32)]()
             for i in 0..<UInt32(s.m.images[a]!.xy.count) { for (ci, cx) in s.g.find(a, i) where ci == b { matches.append((i, cx)) } }
-            var tri = 0
+            var bothTriangulated = 0
             let pa = s.pid[a]!, pb = s.pid[b]!
-            for (i1, i2) in matches where pa[Int(i1)] >= 0 && pa[Int(i1)] == pb[Int(i2)] { tri += 1 }
-            if Double(tri) / Double(total) >= o.reMinRatio { continue }
+            for (i1, i2) in matches where pa[Int(i1)] >= 0 && pa[Int(i1)] == pb[Int(i2)] { bothTriangulated += 1 }
+            if Double(bothTriangulated) / Double(total) >= o.reMinRatio { continue }
             if reTrialsInc(s, pairId) > o.reMaxTrials { continue }
             for (i1, i2) in matches {
-                let h1 = s.pid[a]![Int(i1)] >= 0, h2 = s.pid[b]![Int(i2)] >= 0
-                if h1 && h2 { continue }
+                let has1 = s.pid[a]![Int(i1)] >= 0, has2 = s.pid[b]![Int(i2)] >= 0   // already in a point
+                if has1 && has2 { continue }
                 let c1 = Obs(img: a, idx: i1), c2 = Obs(img: b, idx: i2)
-                if h1 { n += cont(s, o.reMaxAngle, c2, [c1]) }
-                else if h2 { n += cont(s, o.reMaxAngle, c1, [c2]) }
+                if has1 { n += continueTrack(s, o.reMaxAngle, c2, [c1]) }
+                else if has2 { n += continueTrack(s, o.reMaxAngle, c1, [c2]) }
                 else { n += create(s, o, [c1, c2]) }
             }
         }
@@ -350,10 +375,13 @@ enum Tri {
     static func filterPx(_ s: State, _ maxPx: Double) -> Int {
         var n = 0
         for p in 0..<s.X.count where s.alive[p] {
-            let del = s.track[p].filter { s.sqPx($0.0, $0.1, s.X[p]).squareRoot() > maxPx }
+            let del = s.track[p].filter { s.squaredPixelError($0.0, $0.1, s.X[p]).squareRoot() > maxPx }
             if del.isEmpty { continue }
             if del.count >= s.track[p].count - 1 { n += s.track[p].count; s.deletePoint(p) }
-            else { n += del.count; for (img, idx) in del { s.track[p].removeAll { $0.0 == img && $0.1 == idx }; s.pid[img]![Int(idx)] = -1 } }
+            else {
+                n += del.count
+                for (img, idx) in del { s.track[p].removeAll { $0.0 == img && $0.1 == idx }; s.pid[img]![Int(idx)] = -1 }
+            }
         }
         return n
     }
@@ -388,8 +416,7 @@ enum Tri {
             let ids = Array(s.m.images.keys), K = s.m.K, imgs = s.m.images
             var out = [[(Double, Double, Double)?]](repeating: [], count: ids.count)
             DispatchQueue.concurrentPerform(iterations: ids.count) { k in
-                out[k] = imgs[ids[k]]!.xy.map { p -> (Double, Double, Double)? in
-                    guard let u = BA.undistort(K, p) else { return nil }; let n = (u.0 * u.0 + u.1 * u.1 + 1).squareRoot(); return (u.0 / n, u.1 / n, 1 / n) }
+                out[k] = imgs[ids[k]]!.xy.map { unitRay(K, $0) }
             }
             for (k, id) in ids.enumerated() { s.ray[id] = out[k] }
         }
@@ -409,9 +436,12 @@ enum Tri {
     static func filterNorm(_ s: State, _ maxN: Double) -> Int { toModel(s); let n = BA.filterReproj(&s.m, maxN); syncFromModelTracks(s); return n }
     static func syncFromModelTracks(_ s: State) {
         for p in 0..<s.X.count where s.alive[p] {
-            if let q = s.m.points[Int64(p + 1)] { if q.track.count != s.track[p].count { let keep = Set(q.track.map { UInt64($0.0) << 32 | UInt64($0.1) })
-                for (img, idx) in s.track[p] where !keep.contains(UInt64(img) << 32 | UInt64(idx)) { s.pid[img]![Int(idx)] = -1 }; s.track[p] = q.track } }
-            else { s.deletePoint(p) }
+            guard let q = s.m.points[Int64(p + 1)] else { s.deletePoint(p); continue }   // point removed by the model filter
+            if q.track.count == s.track[p].count { continue }
+            // some observations were removed: unlink them, then take the model's track
+            let keep = Set(q.track.map { UInt64($0.0) << 32 | UInt64($0.1) })
+            for (img, idx) in s.track[p] where !keep.contains(UInt64(img) << 32 | UInt64(idx)) { s.pid[img]![Int(idx)] = -1 }
+            s.track[p] = q.track
         }
     }
 
@@ -453,7 +483,9 @@ enum Tri {
         _ = filterTri(s, BA.MIN_TRI_DEG)
         toModel(s)
         for p in 0..<s.X.count where s.alive[p] {                             // like Reconstruction::UpdatePoint3DErrors: mean reprojection error in px
-            let t = s.track[p]; s.m.points[Int64(p + 1)]!.err = t.reduce(0.0) { $0 + s.sqPx($1.0, $1.1, s.X[p]).squareRoot() } / Double(t.count)
+            let t = s.track[p]
+            let errSum = t.reduce(0.0) { $0 + s.squaredPixelError($1.0, $1.1, s.X[p]).squareRoot() }
+            s.m.points[Int64(p + 1)]!.err = errSum / Double(t.count)
         }
         m = s.m
         print(String(format: "  retriangulation: %d points, %d observations; %.0f s", s.numPoints, s.numObs, Date().timeIntervalSince(t0)))

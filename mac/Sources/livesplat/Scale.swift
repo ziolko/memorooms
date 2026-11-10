@@ -11,18 +11,19 @@ enum Scale {
 
     static func run(D: String) throws {
         let pts = try JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: "\(D)/colmap/points_colmap.json")))
-        let per = pts.keys.sorted().compactMap { n -> Double? in let p = pts[n]!; return p.count >= MIN_PTS ? median(p.map { $0[2] }) : nil }
-        guard !per.isEmpty else { throw Fail("scale: no images with COLMAP points") }
-        let med = median(per), sd = DIST / med
+        // median point depth of each image with enough points
+        let perImage = pts.keys.sorted().compactMap { n -> Double? in let p = pts[n]!; return p.count >= MIN_PTS ? median(p.map { $0[2] }) : nil }
+        guard !perImage.isEmpty else { throw Fail("scale: no images with COLMAP points") }
+        let med = median(perImage), distanceScale = DIST / med
         // recording from the iPhone app: LiDAR or IMU (ScaleSources.swift); otherwise the assumed filming distance
         if let (s, src, all) = fromRecording(D) {
-            var j: [String: Any] = ["scale": s, "source": src, "sources": all, "distance_guess": sd]; j["median_depth"] = med
+            var j: [String: Any] = ["scale": s, "source": src, "sources": all, "distance_guess": distanceScale]; j["median_depth"] = med
             try JSONSerialization.data(withJSONObject: j, options: .prettyPrinted).write(to: URL(fileURLWithPath: "\(D)/colmap/metric_scale.json"))
-            print(String(format: "DONE: scale %.4f m/COLMAP unit from %@ (the assumed filming distance would give %.4f, %.2f×)", s, src, sd, sd / s))
+            print(String(format: "DONE: scale %.4f m/COLMAP unit from %@ (the assumed filming distance would give %.4f, %.2f×)", s, src, distanceScale, distanceScale / s))
             return
         }
-        try JSONSerialization.data(withJSONObject: ["scale": sd, "source": "distance", "median_depth": med, "dist": DIST, "images": per.count], options: .prettyPrinted)
+        try JSONSerialization.data(withJSONObject: ["scale": distanceScale, "source": "distance", "median_depth": med, "dist": DIST, "images": perImage.count], options: .prettyPrinted)
             .write(to: URL(fileURLWithPath: "\(D)/colmap/metric_scale.json"))
-        print(String(format: "DONE: scale %.4f m/COLMAP unit (median filming distance %.3f units = %.1f m, %d images)", sd, med, DIST, per.count))
+        print(String(format: "DONE: scale %.4f m/COLMAP unit (median filming distance %.3f units = %.1f m, %d images)", distanceScale, med, DIST, perImage.count))
     }
 }

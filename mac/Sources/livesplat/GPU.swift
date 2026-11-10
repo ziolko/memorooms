@@ -16,9 +16,9 @@ final class GPU {
 
     /// Kernels from source code (function name -> pipeline).
     func load(_ src: String) throws {
-        let o = MTLCompileOptions(); o.mathMode = .fast; o.mathFloatingPointFunctions = .fast   // performance over bit-exactness
-        let lib = try dev.makeLibrary(source: src, options: o)
-        for n in lib.functionNames { pipes[n] = try dev.makeComputePipelineState(function: lib.makeFunction(name: n)!) }
+        let options = MTLCompileOptions(); options.mathMode = .fast; options.mathFloatingPointFunctions = .fast   // performance over bit-exactness
+        let lib = try dev.makeLibrary(source: src, options: options)
+        for name in lib.functionNames { pipes[name] = try dev.makeComputePipelineState(function: lib.makeFunction(name: name)!) }
     }
 
     /// Kernel pipeline (custom encoding, e.g. with a texture).
@@ -34,21 +34,9 @@ final class GPU {
     func run(_ name: String, _ n: Int, _ args: [Any], cmd: MTLCommandBuffer? = nil) {
         let c = cmd ?? q.makeCommandBuffer()!; let e = c.makeComputeCommandEncoder()!
         guard let p = pipes[name] else { fatalError("missing kernel \(name) (not loaded)") }
-        e.setComputePipelineState(p)
-        for (i, a) in args.enumerated() {
-            switch a {
-            case let b as MTLBuffer: e.setBuffer(b, offset: 0, index: i)
-            case var v as Int32: e.setBytes(&v, length: 4, index: i)
-            case var v as UInt32: e.setBytes(&v, length: 4, index: i)
-            case var v as Float: e.setBytes(&v, length: 4, index: i)
-            case let v as [Float]: v.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: i) }   // small constants: no buffer
-            case let v as [Int32]: v.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: i) }
-            case let v as Data: v.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: i) }
-            default: fatalError("kernel argument \(name): \(type(of: a))")
-            }
-        }
-        let tg = min(p.maxTotalThreadsPerThreadgroup, 256)
-        e.dispatchThreads(MTLSize(width: n, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
+        e.setComputePipelineState(p); bind(e, args, name)
+        let threadsPerGroup = min(p.maxTotalThreadsPerThreadgroup, 256)
+        e.dispatchThreads(MTLSize(width: n, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
         e.endEncoding()
         if cmd == nil { c.commit(); c.waitUntilCompleted(); kernelTime[name, default: 0] += c.gpuEndTime - c.gpuStartTime }
     }
@@ -56,7 +44,7 @@ final class GPU {
     /// A single group of 1024 threads (scan).
     func run1(_ name: String, _ args: [Any], cmd: MTLCommandBuffer? = nil) { runGroups(name, 1, 1024, args, cmd: cmd) }
 
-    /// groups groups of tg threads each.
+    /// `groups` threadgroups of `tg` threads each.
     func runGroups(_ name: String, _ groups: Int, _ tg: Int, _ args: [Any], cmd: MTLCommandBuffer? = nil) {
         let c = cmd ?? q.makeCommandBuffer()!; let e = c.makeComputeCommandEncoder()!
         guard let p = pipes[name] else { fatalError("missing kernel \(name) (not loaded)") }
@@ -66,17 +54,18 @@ final class GPU {
         if cmd == nil { c.commit(); c.waitUntilCompleted() }
     }
 
-    private func bind(_ e: MTLComputeCommandEncoder, _ args: [Any], _ name: String) {
-        for (i, a) in args.enumerated() {
-            switch a {
-            case let b as MTLBuffer: e.setBuffer(b, offset: 0, index: i)
-            case var v as Int32: e.setBytes(&v, length: 4, index: i)
-            case var v as UInt32: e.setBytes(&v, length: 4, index: i)
-            case var v as Float: e.setBytes(&v, length: 4, index: i)
-            case let v as [Float]: v.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: i) }
-            case let v as [Int32]: v.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: i) }
-            case let v as Data: v.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: i) }
-            default: fatalError("kernel argument \(name): \(type(of: a))")
+    /// Binds kernel arguments in order: argument i -> [[buffer(i)]].
+    @inline(__always) private func bind(_ e: MTLComputeCommandEncoder, _ args: [Any], _ name: String) {
+        for (index, arg) in args.enumerated() {
+            switch arg {
+            case let b as MTLBuffer: e.setBuffer(b, offset: 0, index: index)
+            case var v as Int32: e.setBytes(&v, length: 4, index: index)
+            case var v as UInt32: e.setBytes(&v, length: 4, index: index)
+            case var v as Float: e.setBytes(&v, length: 4, index: index)
+            case let v as [Float]: v.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: index) }   // small constants: no buffer
+            case let v as [Int32]: v.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: index) }
+            case let v as Data: v.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: index) }
+            default: fatalError("kernel argument \(name): \(type(of: arg))")
             }
         }
     }

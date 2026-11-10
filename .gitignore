@@ -15,4 +15,4 @@ mac/dist/
 # package for distribution (mac/make_app.sh --notarize)
 mac/Memorooms.dmg
 mac/notary.log
-app.zip
+app.zip__pycache__/
