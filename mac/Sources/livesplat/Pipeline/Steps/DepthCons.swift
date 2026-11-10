@@ -140,14 +140,14 @@ enum DepthCons {
             for y in 0..<H { for x in 0..<W { Z[i * W * H + y * W + x] = z[(y * DS + DS / 2) * W0 + x * DS + DS / 2] } }   // center of the DS×DS block
         }
         let M = images.map { $0.c2w }
-        let C = M.map { [$0[3], $0[7], $0[11]] }, viewDir = M.map { [$0[2], $0[6], $0[10]] }
+        let C = M.map { ($0[3], $0[7], $0[11]) }, viewDir = M.map { ($0[2], $0[6], $0[10]) }
         // pairs
         var pairs = Set<[Int]>()
         for i in 0..<N {
             for d in [4, 12] where i + d < N { pairs.insert([i, i + d]); pairs.insert([i + d, i]) }
             var candidates = [(Double, Int)]()
             for j in 0..<N {
-                let dist = norm(sub(C[j], C[i])), ang = acos(max(-1, min(1, dot(viewDir[j], viewDir[i])))) * 180 / .pi
+                let dist = Mat3.norm(Mat3.sub(C[j], C[i])), ang = acos(max(-1, min(1, Mat3.dot(viewDir[j], viewDir[i])))) * 180 / .pi
                 if dist < PAIR_D && ang < PAIR_A && abs(j - i) > 60 { candidates.append((dist + ang / 100, j)) }
             }
             for (_, j) in candidates.sorted(by: { $0.0 < $1.0 }).prefix(NPAIR) { pairs.insert([i, j]); pairs.insert([j, i]) }
@@ -181,8 +181,8 @@ enum DepthCons {
         let bParams = gpu.dev.makeBuffer(bytes: &params, length: MemoryLayout<Params>.stride, options: .storageModeShared)!
         let c2wF = M.flatMap { m in (0..<12).map { Float(m[$0]) } }
         let w2cF = M.flatMap { m -> [Float] in                                   // inverse in Double, then Float (like np.linalg.inv -> float32)
-            let R: M3 = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], c = [m[3], m[7], m[11]], Rt = tr(R), t = scale(mv(Rt, c), -1)
-            return [Rt[0][0], Rt[0][1], Rt[0][2], t[0], Rt[1][0], Rt[1][1], Rt[1][2], t[1], Rt[2][0], Rt[2][1], Rt[2][2], t[2]].map { Float($0) }
+            let Rt: Mat3.M3 = [m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]], t = Mat3.smul(Mat3.mulv(Rt, (m[3], m[7], m[11])), -1)
+            return [Rt[0], Rt[1], Rt[2], t.0, Rt[3], Rt[4], Rt[5], t.1, Rt[6], Rt[7], Rt[8], t.2].map { Float($0) }
         }
         let bZ = gpu.buf(Z), bM = gpu.buf(c2wF), bMi = gpu.buf(w2cF), nG = N * GH * GW
         let G = gpu.zeros(nG * 4), dGp = gpu.zeros(nG * 4), dGq = gpu.zeros(nG * 4), m1 = gpu.zeros(nG * 4), m2 = gpu.zeros(nG * 4), sm = gpu.zeros(nG * 4)

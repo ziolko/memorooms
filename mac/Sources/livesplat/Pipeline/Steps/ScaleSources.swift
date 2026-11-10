@@ -10,6 +10,8 @@ import Foundation
 extension Scale {
     struct CapFrame { let t: Double; let K: [Double]? }
     struct Capture { let dir: String; var frames: [CapFrame]; var lidarToCam: [Double]?; var rotation: Int? }
+    typealias V3 = Mat3.V3
+    typealias M3 = Mat3.M3
 
     /// Recording frames from recording.json next to the video.
     static func capture(_ D: String) -> Capture? {
@@ -41,7 +43,7 @@ extension Scale {
         return m.images.values.compactMap { im -> (Double, V3, M3, String)? in
             guard let tt = time[im.name] else { return nil }
             let R = Colmap.Model.rot(im.q)
-            return (t0 + tt, scale(mv(tr(R), im.t), -1), R, im.name)
+            return (t0 + tt, Mat3.smul(Mat3.mulv(Mat3.tr(R), Mat3.vec(im.t)), -1), R, im.name)
         }.sorted { $0.0 < $1.0 }
     }
 
@@ -88,12 +90,12 @@ extension Scale {
               let rec = try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(cap.dir)/recording.json"))) as? [String: Any],
               let recW = rec["width"] as? Double, let recH = rec["height"] as? Double else { return nil }
         // rotation LiDAR -> camera (columns of a 4×3 matrix; simd: columns of 4 numbers with padding)
-        var camFromLidar: M3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+        var camFromLidar: M3 = Mat3.I3
         if let e = cap.lidarToCam, e.count == 16 || e.count == 12 {
             let stride = e.count == 16 ? 4 : 3
-            camFromLidar = (0..<3).map { r in (0..<3).map { c in e[c * stride + r] } }
+            for r in 0..<3 { for c in 0..<3 { camFromLidar[3 * r + c] = e[c * stride + r] } }
         }
-        let lidarFromCam = tr(camFromLidar), r0 = Double(video.valid_rows[0]), r1 = Double(video.valid_rows[1]), W = Double(video.width)
+        let lidarFromCam = Mat3.tr(camFromLidar), r0 = Double(video.valid_rows[0]), r1 = Double(video.valid_rows[1]), W = Double(video.width)
         // frames without intrinsics (iOS didn't provide them): COLMAP calibration (f, cx, cy in frame pixels) converted to recording pixels
         var colmapK: [Double]? = nil
         if let c = (try? Colmap.load("\(D)/colmap/model"))?.cameras.values.first {
@@ -111,12 +113,12 @@ extension Scale {
             data.withUnsafeBytes { b in
                 for q in p {
                     let x = q[0] * recW / W, y = (q[1] - r0) * recH / (r1 - r0)
-                    let Xc = [(x - K[2]) / K[0] * q[2], (y - K[3]) / K[1] * q[2], q[2]], Xl = mv(lidarFromCam, Xc)
-                    guard Xl[2] > 0 else { continue }
-                    let u = Int(fxl * Xl[0] / Xl[2] + cxl), v = Int(fyl * Xl[1] / Xl[2] + cyl)
+                    let Xc = ((x - K[2]) / K[0] * q[2], (y - K[3]) / K[1] * q[2], q[2]), Xl = Mat3.mulv(lidarFromCam, Xc)
+                    guard Xl.2 > 0 else { continue }
+                    let u = Int(fxl * Xl.0 / Xl.2 + cxl), v = Int(fyl * Xl.1 / Xl.2 + cyl)
                     guard u >= 0, v >= 0, u < depthFrame.w, v < depthFrame.h else { continue }
                     let d = Double(Float(b.loadUnaligned(fromByteOffset: depthFrame.off + 2 * (v * depthFrame.w + u), as: Float16.self)))
-                    if d > 0.1 && d < 6 { ratios.append(d / Xl[2]) }
+                    if d > 0.1 && d < 6 { ratios.append(d / Xl.2) }
                 }
             }
             if ratios.count >= 20 { perImage.append(median(ratios)) }
@@ -151,24 +153,24 @@ extension Scale {
             for n in 0..<(ims.count - 1) {
                 let a = ims[n], b = ims[n + 1], dt = b.t - a.t
                 guard dt > 0.05 && dt < 0.5 else { continue }
-                let Q = mm(b.R, tr(a.R)), c = max(-1, min(1, (Q[0][0] + Q[1][1] + Q[2][2] - 1) / 2)), ang = acos(c)
+                let Q = Mat3.mulAcc(b.R, Mat3.tr(a.R)), c = max(-1, min(1, (Q[0] + Q[4] + Q[8] - 1) / 2)), ang = acos(c)
                 guard ang > 0.02 && ang < 1.0 else { continue }
                 // relative rotation -> angular velocity in the camera frame (axis-angle / dt)
-                let axis = scale([Q[2][1] - Q[1][2], Q[0][2] - Q[2][0], Q[1][0] - Q[0][1]], 1 / (2 * sin(ang)))
-                let omegaCam = scale(axis, -sign * ang / dt)
+                let axis = Mat3.smul((Q[7] - Q[5], Q[2] - Q[6], Q[3] - Q[1]), 1 / (2 * sin(ang)))
+                let omegaCam = Mat3.smul(axis, -sign * ang / dt)
                 let sampleRange = range(a.t, b.t); guard sampleRange.count >= 3 else { continue }
-                var omegaPhone: V3 = [0, 0, 0]                                  // mean gyroscope reading over the interval
-                for k in sampleRange { omegaPhone = add(omegaPhone, [samples[k][7], samples[k][8], samples[k][9]]) }
-                omegaPhone = scale(omegaPhone, 1 / Double(sampleRange.count))
+                var omegaPhone: V3 = (0, 0, 0)                                  // mean gyroscope reading over the interval
+                for k in sampleRange { omegaPhone = Mat3.add(omegaPhone, (samples[k][7], samples[k][8], samples[k][9])) }
+                omegaPhone = Mat3.smul(omegaPhone, 1 / Double(sampleRange.count))
                 pairs.append((omegaCam, omegaPhone))
-                for r in 0..<3 { for q in 0..<3 { H[3 * r + q] += omegaCam[r] * omegaPhone[q] } }
+                for r in 0..<3 { for q in 0..<3 { H[3 * r + q] += Mat3.comp(omegaCam, r) * Mat3.comp(omegaPhone, q) } }
             }
             guard pairs.count >= 20 else { continue }
             // Kabsch: rotation best mapping phone angular velocities onto camera ones
             let (U, _, V) = Mat3.svd3(H), Vt = Mat3.tr(V)
             var fixSign: Mat3.M3 = Mat3.I3; if Mat3.det(Mat3.mul(U, Vt)) < 0 { fixSign[8] = -1 }
-            let Rf = Mat3.mul(Mat3.mul(U, fixSign), Vt), R: M3 = [[Rf[0], Rf[1], Rf[2]], [Rf[3], Rf[4], Rf[5]], [Rf[6], Rf[7], Rf[8]]]
-            let res = median(pairs.map { norm(sub($0.0, mv(R, $0.1))) / max(norm($0.0), 1e-6) })
+            let R = Mat3.mul(Mat3.mul(U, fixSign), Vt)
+            let res = median(pairs.map { Mat3.norm(Mat3.sub($0.0, Mat3.mulv(R, $0.1))) / max(Mat3.norm($0.0), 1e-6) })
             if best == nil || res < best!.1 { best = (R, res) }
         }
         guard let (camFromPhone, gyroError) = best, gyroError < 0.3 else { return nil }
@@ -182,20 +184,20 @@ extension Scale {
                       let k = ims.indices.min(by: { abs(ims[$0].t - (tj + T)) < abs(ims[$1].t - (tj + T)) }) else { continue }
                 let d1 = tj - ims[i].t, d2 = ims[k].t - tj
                 guard abs(d1 - T) < 0.15, abs(d2 - T) < 0.15, d1 > 0.3, d2 > 0.3 else { continue }
-                let x = sub(scale(sub(ims[k].C, ims[j].C), 1 / d2), scale(sub(ims[j].C, ims[i].C), 1 / d1))
-                var y: V3 = [0, 0, 0], M: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+                let x = Mat3.sub(Mat3.smul(Mat3.sub(ims[k].C, ims[j].C), 1 / d2), Mat3.smul(Mat3.sub(ims[j].C, ims[i].C), 1 / d1))
+                var y: V3 = (0, 0, 0), M: M3 = [0, 0, 0, 0, 0, 0, 0, 0, 0]
                 let sampleRange = range(ims[i].t, ims[k].t); guard sampleRange.count > 20 else { continue }
                 var nearestImage = i
                 for q in sampleRange {
                     let t = ts[q], dt = q + 1 < ts.count ? min(ts[q + 1] - t, 0.05) : 0.01
                     while nearestImage + 1 <= k && abs(ims[nearestImage + 1].t - t) < abs(ims[nearestImage].t - t) { nearestImage += 1 }
                     let w = t < tj ? (t - ims[i].t) / d1 : (ims[k].t - t) / d2
-                    let worldFromPhone = mm(tr(ims[nearestImage].R), camFromPhone)                                    // phone -> COLMAP world
-                    y = add(y, scale(mv(worldFromPhone, [samples[q][1], samples[q][2], samples[q][3]]), -G * w * dt))
-                    for r in 0..<3 { for c in 0..<3 { M[r][c] += worldFromPhone[r][c] * G * w * dt } }
+                    let worldFromPhone = Mat3.mulAcc(Mat3.tr(ims[nearestImage].R), camFromPhone)                      // phone -> COLMAP world
+                    y = Mat3.add(y, Mat3.smul(Mat3.mulv(worldFromPhone, (samples[q][1], samples[q][2], samples[q][3])), -G * w * dt))
+                    for r in 0..<9 { M[r] += worldFromPhone[r] * G * w * dt }
                 }
                 nTrip += 1
-                for r in 0..<3 { rows.append(([x[r], -M[r][0], -M[r][1], -M[r][2]], y[r])) }   // s·x - M·b = y
+                for r in 0..<3 { rows.append(([Mat3.comp(x, r), -M[3 * r], -M[3 * r + 1], -M[3 * r + 2]], Mat3.comp(y, r))) }   // s·x - M·b = y
             }
         }
         guard nTrip >= 30 else { return nil }

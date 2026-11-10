@@ -18,6 +18,8 @@ import Metal
 import UniformTypeIdentifiers
 
 enum Init {
+    typealias V3 = Mat3.V3
+    typealias M3 = Mat3.M3
     static let STEP = 4, NEAR_FRAC = 0.5, SURF_KS = 48, SURF_IT = 2, INIT_OP: Float = 0.9
     /// Cube size (m) and the density thresholds tied to it (single-surface radii 1.5 / 4 cubes, gaussian size 0.2-3 cubes,
     /// reseeding occupancy grid): VOX_PX texture pixels at the median depth (median z / fx - scale independent); if the cube count comes out
@@ -252,27 +254,29 @@ enum Init {
                     for (dist, j) in zip(dists, nb) {
                         let valid = j < n                                       // j == n: no neighbor (placeholder point 0, weight 0)
                         let src = valid ? j : 0
-                        offsets.append([Double(Pv[3 * src]) - pc.0, Double(Pv[3 * src + 1]) - pc.1, Double(Pv[3 * src + 2]) - pc.2])
+                        offsets.append((Double(Pv[3 * src]) - pc.0, Double(Pv[3 * src + 1]) - pc.1, Double(Pv[3 * src + 2]) - pc.2))
                         weights.append(valid ? WV[j] : 0); normalWeights.append(valid && dist < 2 * SURF_R ? WV[j] : 0)
                     }
-                    var centroid: V3 = [0, 0, 0]; var sw = 0.0
-                    for (q, x) in zip(offsets, normalWeights) { centroid = add(centroid, scale(q, x)); sw += x }
-                    centroid = scale(centroid, 1 / max(sw, 1e-9))
-                    var cov: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
-                    for (q, x) in zip(offsets, normalWeights) { let e = sub(q, centroid); for r in 0..<3 { for s in 0..<3 { cov[r][s] += x * e[r] * e[s] } } }
-                    var nrm = eigSym(cov).vecs[0]                               // normal: direction of the smallest variance
-                    var largest = 0; for d in 1..<3 where abs(nrm[d]) > abs(nrm[largest]) { largest = d }   // unambiguous sign
-                    if nrm[largest] < 0 { nrm = scale(nrm, -1) }
+                    var centroid: V3 = (0, 0, 0); var sw = 0.0
+                    for (q, x) in zip(offsets, normalWeights) { centroid = Mat3.add(centroid, Mat3.smul(q, x)); sw += x }
+                    centroid = Mat3.smul(centroid, 1 / max(sw, 1e-9))
+                    var cov: M3 = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    for (q, x) in zip(offsets, normalWeights) {
+                        let e = Mat3.sub(q, centroid); for r in 0..<3 { for s in 0..<3 { cov[3 * r + s] += x * Mat3.comp(e, r) * Mat3.comp(e, s) } }
+                    }
+                    var nrm = Mat3.eigSym3(cov).vecs.0                          // normal: direction of the smallest variance
+                    var largest = 0; for d in 1..<3 where abs(Mat3.comp(nrm, d)) > abs(Mat3.comp(nrm, largest)) { largest = d }   // unambiguous sign
+                    if Mat3.comp(nrm, largest) < 0 { nrm = Mat3.smul(nrm, -1) }
                     // (offset along the normal, weight) of neighbors inside the cylinder (radius SURF_R, half-height SURF_A)
                     var along = [(Double, Double)]()
                     for (jx, q) in offsets.enumerated() {
-                        let a = dot(q, nrm), lateral = norm(sub(q, scale(nrm, a)))
+                        let a = Mat3.dot(q, nrm), lateral = Mat3.norm(Mat3.sub(q, Mat3.smul(nrm, a)))
                         along.append((a, nb[jx] < n && lateral < SURF_R && abs(a) < SURF_A ? weights[jx] : 0))
                     }
                     along.sort { $0.0 < $1.0 }
                     let total = along.reduce(0) { $0 + $1.1 }; var shift = 0.0     // weighted median of the offsets
                     if total > 0 { var cw = 0.0; for (a, x) in along { cw += x; if cw >= 0.5 * total { shift = a; break } } }
-                    for dd in 0..<3 { updatedP[3 * ii + dd] = Float(Double(Pv[3 * i + dd]) + shift * nrm[dd]) }
+                    for dd in 0..<3 { updatedP[3 * ii + dd] = Float(Double(Pv[3 * i + dd]) + shift * Mat3.comp(nrm, dd)) }
                     shiftsP[i] = shift
                 }
                 for t in 0..<updated.count { Pv[3 * batchStart + t] = updated[t] }
@@ -312,8 +316,8 @@ enum Init {
     }
 
     static func lookAt(_ C: V3, _ target: V3, _ up: V3) -> [Double] {
-        var z = sub(target, C); z = scale(z, 1 / norm(z)); var x = cross(z, up); x = scale(x, 1 / norm(x)); let y = cross(z, x)
-        return [x[0], y[0], z[0], C[0], x[1], y[1], z[1], C[1], x[2], y[2], z[2], C[2], 0, 0, 0, 1]
+        var z = Mat3.sub(target, C); z = Mat3.smul(z, 1 / Mat3.norm(z)); var x = Mat3.cross(z, up); x = Mat3.smul(x, 1 / Mat3.norm(x)); let y = Mat3.cross(z, x)
+        return [x.0, y.0, z.0, C.0, x.1, y.1, z.1, C.1, x.2, y.2, z.2, C.2, 0, 0, 0, 1]
     }
 
     /// Seed splat -> <D>/splat/init.ply (training starts from it and deletes it before saving the result).
@@ -410,15 +414,20 @@ enum Init {
             let t: [Float] = (0..<3).map { i in Float(-(c2w[i] * c2w[3] + c2w[4 + i] * c2w[7] + c2w[8 + i] * c2w[11])) }
             return try autoreleasepool { try Render.render(model, R: R, t: t, K: K, W: Wr, H: Hr).A }   // GPU buffers freed immediately
         }
-        let up: V3 = [0, 1, 0]; var virt = [[Double]]()                         // c2w of the virtual views
+        let up: V3 = (0, 1, 0); var virt = [[Double]]()                         // c2w of the virtual views
         for k in stride(from: 0, to: ks.count, by: VSTEP).map({ ks[$0] }) {
-            let m = F.M[k], C: V3 = [m[3], m[7], m[11]], forward: V3 = [m[2], m[6], m[10]]
-            var flatForward = sub(forward, scale(up, dot(forward, up))); flatForward = scale(flatForward, 1 / max(norm(flatForward), 1e-6))   // horizontal viewing direction
-            let side = cross(up, flatForward)
-            for yaw in [90.0, 180, 270] { let a = yaw * .pi / 180; virt.append(lookAt(C, add(C, add(scale(flatForward, cos(a)), scale(side, sin(a)))), up)) }
-            for p in [PITCH, -PITCH] { let b = p * .pi / 180; virt.append(lookAt(C, add(C, add(scale(flatForward, cos(b)), scale(up, sin(b)))), up)) }
+            let m = F.M[k], C: V3 = (m[3], m[7], m[11]), forward: V3 = (m[2], m[6], m[10])
+            var flatForward = Mat3.sub(forward, Mat3.smul(up, Mat3.dot(forward, up)))                 // horizontal viewing direction
+            flatForward = Mat3.smul(flatForward, 1 / max(Mat3.norm(flatForward), 1e-6))
+            let side = Mat3.cross(up, flatForward)
+            for yaw in [90.0, 180, 270] {
+                let a = yaw * .pi / 180; virt.append(lookAt(C, Mat3.add(C, Mat3.add(Mat3.smul(flatForward, cos(a)), Mat3.smul(side, sin(a)))), up))
+            }
+            for p in [PITCH, -PITCH] {
+                let b = p * .pi / 180; virt.append(lookAt(C, Mat3.add(C, Mat3.add(Mat3.smul(flatForward, cos(b)), Mat3.smul(up, sin(b)))), up))
+            }
         }
-        let camCenters = ks.map { [F.M[$0][3], F.M[$0][7], F.M[$0][11]] }, camDirs = ks.map { [F.M[$0][2], F.M[$0][6], F.M[$0][10]] }
+        let camCenters = ks.map { (F.M[$0][3], F.M[$0][7], F.M[$0][11]) }, camDirs = ks.map { (F.M[$0][2], F.M[$0][6], F.M[$0][10]) }
         print("reseeding: recording frames \(ks.count) (every \(SEED_STEP)th), virtual views \(virt.count)")
         let gpu = GPU.shared
         var rampMasks = [[Bool]](repeating: [], count: ks.count)                  // edge ramps of all frames
@@ -492,20 +501,20 @@ enum Init {
                 if holes.count < 4 { return }
                 var dirs = [Float]()
                 for p in holes {
-                    let r = [(gx[p] + 0.5 - Double(K[2])) / Double(K[0]), (gy[p] + 0.5 - Double(K[3])) / Double(K[1]), 1.0]
-                    let d = [c2w[0] * r[0] + c2w[1] * r[1] + c2w[2], c2w[4] * r[0] + c2w[5] * r[1] + c2w[6], c2w[8] * r[0] + c2w[9] * r[1] + c2w[10]]
-                    let l = norm(d); dirs += [Float(d[0] / l), Float(d[1] / l), Float(d[2] / l)]
+                    let r = ((gx[p] + 0.5 - Double(K[2])) / Double(K[0]), (gy[p] + 0.5 - Double(K[3])) / Double(K[1]))
+                    let d = (c2w[0] * r.0 + c2w[1] * r.1 + c2w[2], c2w[4] * r.0 + c2w[5] * r.1 + c2w[6], c2w[8] * r.0 + c2w[9] * r.1 + c2w[10])
+                    let l = Mat3.norm(d); dirs += [Float(d.0 / l), Float(d.1 / l), Float(d.2 / l)]
                 }
-                let C: V3 = [c2w[3], c2w[7], c2w[11]], vdir: V3 = [c2w[2], c2w[6], c2w[10]]
+                let C: V3 = (c2w[3], c2w[7], c2w[11]), vdir: V3 = (c2w[2], c2w[6], c2w[10])
                 // candidate frames: nearest by (distance + viewing angle in degrees / 60)
                 let order = (0..<ks.count).map { j -> (Double, Int) in
-                    let angleDeg = acos(max(-1, min(1, dot(camDirs[j], vdir)))) * 180 / .pi
-                    return (norm(sub(camCenters[j], C)) + angleDeg / 60, j)
+                    let angleDeg = acos(max(-1, min(1, Mat3.dot(camDirs[j], vdir)))) * 180 / .pi
+                    return (Mat3.norm(Mat3.sub(camCenters[j], C)) + angleDeg / 60, j)
                 }.sorted { $0.0 < $1.0 }
                 let cand = order.prefix(NCAND).map { ks[$0.1] }
                 let Ms = cand.flatMap { Array(F.inv($0).prefix(12)).map { Float($0) } }
                 let out = gpu.zeros(holes.count * 28)
-                gpu.run("march", holes.count, [gpu.buf(dirs), gpu.buf(C.map { Float($0) }), tv, gpu.buf(Ms), gpu.buf([Float(F.fx), Float(F.fy), Float(F.cx), Float(F.cy)]),
+                gpu.run("march", holes.count, [gpu.buf(dirs), gpu.buf([Float(C.0), Float(C.1), Float(C.2)]), tv, gpu.buf(Ms), gpu.buf([Float(F.fx), Float(F.fy), Float(F.cx), Float(F.cy)]),
                                                allZ, allM, allI, gpu.buf(cand.map { Int32(slot[$0]!) }), Int32(cand.count), Int32(W), Int32(H), Int32(CONF), out])
                 let o = out.floats(holes.count * 7)                             // row: found, position (3), color (3)
                 for i in 0..<holes.count where o[7 * i] > 0 { Pn += [Double(o[7 * i + 1]), Double(o[7 * i + 2]), Double(o[7 * i + 3])]; Cn += [o[7 * i + 4], o[7 * i + 5], o[7 * i + 6]] }

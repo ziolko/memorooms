@@ -23,12 +23,12 @@ enum Colmap {
         var cameras: [UInt32: Camera] = [:]; var images: [UInt32: Image] = [:]; var points: [Int64: (Double, Double, Double)] = [:]
 
         /// World -> camera rotation matrix from a quaternion (w, x, y, z).
-        static func rot(_ q: [Double]) -> [[Double]] {
+        static func rot(_ q: [Double]) -> Mat3.M3 {
             let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).squareRoot()
             let w = q[0] / n, x = q[1] / n, y = q[2] / n, z = q[3] / n
-            return [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
-                    [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
-                    [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]]
+            return [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+                    2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+                    2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]
         }
     }
 
@@ -143,7 +143,7 @@ enum Colmap {
         let R = Model.rot(im.q); var out = [[Double]]()
         for (i, p) in im.pid.enumerated() where p >= 0 {
             guard let X = m.points[p] else { continue }
-            let z = R[2][0] * X.0 + R[2][1] * X.1 + R[2][2] * X.2 + im.t[2]
+            let z = R[6] * X.0 + R[7] * X.1 + R[8] * X.2 + im.t[2]
             if z > 0 { out.append([im.xy[i].0, im.xy[i].1, z]) }
         }
         return out

@@ -17,29 +17,31 @@ enum Session {
     struct Img: Codable { let name: String; let src: String; let c2w: [Double]; let t: Double }
     struct Index: Codable { let tex: [Int]; let K: [Double]; let images: [Img] }
     struct World: Codable { let A: [[Double]]; let s: Double; let C0: [Double] }
+    typealias V3 = Mat3.V3
+    typealias M3 = Mat3.M3
 
 
     /// Normal of the largest plane deviating from up by < PLANE_DEG (RANSAC with 3000 samples, then a fit to all its points).
     static func planeUp(_ X: [V3], _ up: V3, _ tol: Double) -> (V3?, Int) {
-        var rng = SplitMix(0); var bestCount = 0; var bestNormal: V3? = nil; var bestPoint: V3 = [0, 0, 0]
+        var rng = SplitMix(0); var bestCount = 0; var bestNormal: V3? = nil; var bestPoint: V3 = (0, 0, 0)
         let cosLim = cos(PLANE_DEG * .pi / 180)
         for _ in 0..<3000 {
             let i = rng.distinct(X.count, 3)
             let a = X[i[0]], b = X[i[1]], c = X[i[2]]
-            var n = cross(sub(b, a), sub(c, a)); let ln = norm(n)
+            var n = Mat3.cross(Mat3.sub(b, a), Mat3.sub(c, a)); let ln = Mat3.norm(n)
             if ln < 1e-9 { continue }
-            n = scale(n, 1 / ln)
-            if abs(dot(n, up)) < cosLim { continue }
-            var k = 0; for p in X where abs(dot(sub(p, a), n)) < tol { k += 1 }
+            n = Mat3.smul(n, 1 / ln)
+            if abs(Mat3.dot(n, up)) < cosLim { continue }
+            var k = 0; for p in X where abs(Mat3.dot(Mat3.sub(p, a), n)) < tol { k += 1 }
             if k > bestCount { bestCount = k; bestNormal = n; bestPoint = a }
         }
         guard let n0 = bestNormal else { return (nil, 0) }
-        let inliers = X.filter { abs(dot(sub($0, bestPoint), n0)) < tol }
-        var mean: V3 = [0, 0, 0]; for p in inliers { mean = add(mean, p) }; mean = scale(mean, 1 / Double(inliers.count))
-        var C: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
-        for p in inliers { let d = sub(p, mean); for r in 0..<3 { for q in 0..<3 { C[r][q] += d[r] * d[q] } } }
-        let n = eigSym(C).vecs[0]
-        return (dot(n, up) > 0 ? n : scale(n, -1), inliers.count)
+        let inliers = X.filter { abs(Mat3.dot(Mat3.sub($0, bestPoint), n0)) < tol }
+        var mean: V3 = (0, 0, 0); for p in inliers { mean = Mat3.add(mean, p) }; mean = Mat3.smul(mean, 1 / Double(inliers.count))
+        var C: M3 = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for p in inliers { let d = Mat3.sub(p, mean); for r in 0..<3 { for q in 0..<3 { C[3 * r + q] += Mat3.comp(d, r) * Mat3.comp(d, q) } } }
+        let n = Mat3.eigSym3(C).vecs.0
+        return (Mat3.dot(n, up) > 0 ? n : Mat3.smul(n, -1), inliers.count)
     }
 
     /// Vertical from the IMU gravity of an iPhone recording: for an image (time in video t, rotation world -> camera R) the phone gravity from motion.json
@@ -56,17 +58,19 @@ enum Session {
             var lo = 0, hi = ts.count - 1
             while lo < hi { let mid = (lo + hi) / 2; if ts[mid] < t { lo = mid + 1 } else { hi = mid } }
             if lo > 0 && abs(ts[lo - 1] - t) < abs(ts[lo] - t) { lo -= 1 }
-            return [samples[lo][4], samples[lo][5], samples[lo][6]]
+            return (samples[lo][4], samples[lo][5], samples[lo][6])
         }
         let gravity = times.map { gravityAt(t0 + $0) }
         var best: (V3, Double)? = nil
         for perm in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
             for sx in [1.0, -1.0] { for sy in [1.0, -1.0] { for sz in [1.0, -1.0] {
-                var phoneToCam: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; phoneToCam[0][perm[0]] = sx; phoneToCam[1][perm[1]] = sy; phoneToCam[2][perm[2]] = sz
-                guard abs(Mat3.det(phoneToCam.flatMap { $0 }) - 1) < 1e-9 else { continue }                    // rotations only (no reflections)
-                let ups = zip(Rs, gravity).map { R, g -> V3 in let u = scale(mv(tr(R), mv(phoneToCam, g)), -1); return scale(u, 1 / max(norm(u), 1e-12)) }
-                var meanUp: V3 = [0, 0, 0]; for u in ups { meanUp = add(meanUp, u) }; meanUp = scale(meanUp, 1 / max(norm(meanUp), 1e-12))
-                let spread = median(ups.map { acos(max(-1, min(1, dot($0, meanUp)))) * 180 / .pi })
+                var phoneToCam: M3 = [0, 0, 0, 0, 0, 0, 0, 0, 0]; phoneToCam[perm[0]] = sx; phoneToCam[3 + perm[1]] = sy; phoneToCam[6 + perm[2]] = sz
+                guard abs(Mat3.det(phoneToCam) - 1) < 1e-9 else { continue }                    // rotations only (no reflections)
+                let ups = zip(Rs, gravity).map { R, g -> V3 in
+                    let u = Mat3.smul(Mat3.mulv(Mat3.tr(R), Mat3.mulv(phoneToCam, g)), -1); return Mat3.smul(u, 1 / max(Mat3.norm(u), 1e-12))
+                }
+                var meanUp: V3 = (0, 0, 0); for u in ups { meanUp = Mat3.add(meanUp, u) }; meanUp = Mat3.smul(meanUp, 1 / max(Mat3.norm(meanUp), 1e-12))
+                let spread = median(ups.map { acos(max(-1, min(1, Mat3.dot($0, meanUp)))) * 180 / .pi })
                 if best == nil || spread < best!.1 { best = (meanUp, spread) }
             } } }
         }
@@ -82,23 +86,24 @@ enum Session {
         var idxOf = [String: Int](); for (k, f) in frames.enumerated() { idxOf[f.file] = k }
         let images = m.images.values.map { (idxOf[$0.name]!, $0) }.sorted { $0.0 < $1.0 }
         let Rs = images.map { Colmap.Model.rot($0.1.q) }                           // world -> camera
-        let Cs = zip(Rs, images).map { (R, im) in scale(mv(tr(R), im.1.t), -1) }
+        let Cs = zip(Rs, images).map { (R, im) in Mat3.smul(Mat3.mulv(Mat3.tr(R), Mat3.vec(im.1.t)), -1) }
         // vertical
-        var upGuess: V3 = [0, 0, 0]; for R in Rs { upGuess = add(upGuess, mv(tr(R), video.up_cam)) }
-        upGuess = scale(upGuess, 1 / Double(Rs.count)); let spread = norm(upGuess); upGuess = scale(upGuess, 1 / spread)
-        let X = m.points.keys.sorted().map { let p = m.points[$0]!; return [p.0, p.1, p.2] }
-        let centerMedian: V3 = (0..<3).map { j in median(Cs.map { $0[j] }) }
-        let (planeNormal, planeInliers) = planeUp(X, upGuess, 0.01 * median(X.map { norm(sub($0, centerMedian)) }))
+        let upCam = Mat3.vec(video.up_cam)
+        var upGuess: V3 = (0, 0, 0); for R in Rs { upGuess = Mat3.add(upGuess, Mat3.mulv(Mat3.tr(R), upCam)) }
+        upGuess = Mat3.smul(upGuess, 1 / Double(Rs.count)); let spread = Mat3.norm(upGuess); upGuess = Mat3.smul(upGuess, 1 / spread)
+        let X = m.points.keys.sorted().map { m.points[$0]! }
+        let centerMedian: V3 = (median(Cs.map { $0.0 }), median(Cs.map { $0.1 }), median(Cs.map { $0.2 }))
+        let (planeNormal, planeInliers) = planeUp(X, upGuess, 0.01 * median(X.map { Mat3.norm(Mat3.sub($0, centerMedian)) }))
         let imu = imuUp(D: D, times: images.map { frames[$0.0].time }, Rs: Rs)
         let up = imu?.0 ?? planeNormal ?? upGuess
         if let (u, sp) = imu {
-            print(String(format: "vertical from IMU gravity (spread between images %.2f°); the guessed one would be off by %.1f°", sp, acos(max(-1, min(1, dot(u, planeNormal ?? upGuess)))) * 180 / .pi))
+            print(String(format: "vertical from IMU gravity (spread between images %.2f°); the guessed one would be off by %.1f°", sp, acos(max(-1, min(1, Mat3.dot(u, planeNormal ?? upGuess)))) * 180 / .pi))
         }
-        let A = alignRot(from: up, to: [0, 1, 0])                               // COLMAP world -> y-up world
+        let A = Mat3.alignRot(from: up, to: (0, 1, 0))                               // COLMAP world -> y-up world
         let s = (try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(D)/colmap/metric_scale.json"))) as! [String: Any])["scale"] as! Double
         let C0 = Cs[0]
         print(String(format: "vertical from phone orientation (agreement %.2f); horizontal plane: %d points, correction %.1f°; scale %.4f m/COLMAP unit",
-                     spread, planeInliers, acos(max(-1, min(1, dot(up, upGuess)))) * 180 / .pi, s))
+                     spread, planeInliers, acos(max(-1, min(1, Mat3.dot(up, upGuess)))) * 180 / .pi, s))
         for d in ["tex", "frames", "masks"] { try fm.createDirectory(atPath: "\(sessionDir)/\(d)", withIntermediateDirectories: true) }
         let cam = m.cameras.values.first!, cp = cam.params                       // model without distortion: identity undistortion
         let dist = cam.dist ?? [cp[0], cp[0], cp[1], cp[2], 0, 0, 0, 0]
@@ -106,13 +111,13 @@ enum Session {
         if !fm.fileExists(atPath: donePath) { fm.createFile(atPath: donePath, contents: nil) }
         var done = Set((try? String(contentsOfFile: donePath, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? [])
         let doneLog = try FileHandle(forWritingTo: URL(fileURLWithPath: donePath)); defer { try? doneLog.close() }
-        try JSONEncoder().encode(World(A: A, s: s, C0: C0)).write(to: URL(fileURLWithPath: "\(sessionDir)/world.json"))
+        try JSONEncoder().encode(World(A: [[A[0], A[1], A[2]], [A[3], A[4], A[5]], [A[6], A[7], A[8]]], s: s, C0: Mat3.array(C0))).write(to: URL(fileURLWithPath: "\(sessionDir)/world.json"))
         var out = [Img](), pts = [String: [[Double]]]()
         for (imageNo, (k, im)) in images.enumerated() {
             let name = String(format: "img_%05d", imageNo), f = frames[k], R = Rs[imageNo]
-            let Rw = mm(A, tr(R)), Cw = scale(mv(A, sub(Cs[imageNo], C0)), s)
-            out.append(Img(name: "\(name).jpg", src: f.file, c2w: [Rw[0][0], Rw[0][1], Rw[0][2], Cw[0], Rw[1][0], Rw[1][1], Rw[1][2], Cw[1],
-                                                                 Rw[2][0], Rw[2][1], Rw[2][2], Cw[2], 0, 0, 0, 1], t: f.time))
+            let Rw = Mat3.mulAcc(A, Mat3.tr(R)), Cw = Mat3.smul(Mat3.mulv(A, Mat3.sub(Cs[imageNo], C0)), s)
+            out.append(Img(name: "\(name).jpg", src: f.file, c2w: [Rw[0], Rw[1], Rw[2], Cw.0, Rw[3], Rw[4], Rw[5], Cw.1,
+                                                                 Rw[6], Rw[7], Rw[8], Cw.2, 0, 0, 0, 1], t: f.time))
             let link = "\(sessionDir)/frames/\(name).jpg"
             // self-calibration: frame undistorted in place (video/; list of undistorted ones - a resume doesn't undistort twice), mask too (outside the image 0)
             let framePath = "\(D)/video/\(f.file)"
@@ -144,7 +149,7 @@ enum Session {
             .write(to: URL(fileURLWithPath: "\(sessionDir)/index.json"))
         try JSONSerialization.data(withJSONObject: pts).write(to: URL(fileURLWithPath: "\(sessionDir)/points.json"))
         var path = 0.0
-        for i in 1..<out.count { let a = out[i - 1].c2w, b = out[i].c2w; path += norm([b[3] - a[3], b[7] - a[7], b[11] - a[11]]) }
+        for i in 1..<out.count { let a = out[i - 1].c2w, b = out[i].c2w; path += Mat3.norm((b[3] - a[3], b[7] - a[7], b[11] - a[11])) }
         print(String(format: "DONE: session %@: %d frames, path %.1f m, median points per image %.0f", sessionDir, out.count, path, median(pts.values.map { Double($0.count) })))
     }
 }

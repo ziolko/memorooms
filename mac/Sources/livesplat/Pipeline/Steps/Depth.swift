@@ -10,6 +10,8 @@ import CoreML
 import Foundation
 
 enum Depth {
+    typealias V3 = Mat3.V3
+    typealias M3 = Mat3.M3
     static let VIEWS = 2, GAP = 6, KEEP = 3, PW = 504, PH = 378
     static let SIGMA = 25.0, OUTLIER = 0.3, MIN_PTS = 20
 
@@ -143,17 +145,18 @@ enum Depth {
     /// Umeyama scale (evo, with scale correction): given translations (est) -> predicted (ref).
     static func umeyamaScale(_ est: [V3], _ ref: [V3]) -> Double {
         let n = Double(est.count)
-        var me: V3 = [0, 0, 0], mr: V3 = [0, 0, 0]
-        for i in 0..<est.count { me = add(me, est[i]); mr = add(mr, ref[i]) }
-        me = scale(me, 1 / n); mr = scale(mr, 1 / n)
-        var sig = 0.0, C: M3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+        var me: V3 = (0, 0, 0), mr: V3 = (0, 0, 0)
+        for i in 0..<est.count { me = Mat3.add(me, est[i]); mr = Mat3.add(mr, ref[i]) }
+        me = Mat3.smul(me, 1 / n); mr = Mat3.smul(mr, 1 / n)
+        var sig = 0.0, C: M3 = [0, 0, 0, 0, 0, 0, 0, 0, 0]
         for i in 0..<est.count {
-            let a = sub(est[i], me), b = sub(ref[i], mr); sig += dot(a, a) / n
-            for r in 0..<3 { for c in 0..<3 { C[r][c] += b[r] * a[c] / n } }
+            let a = Mat3.sub(est[i], me), b = Mat3.sub(ref[i], mr); sig += Mat3.dot(a, a) / n
+            for r in 0..<3 { for c in 0..<3 { C[3 * r + c] += Mat3.comp(b, r) * Mat3.comp(a, c) / n } }
         }
-        let sv = eigSym(mm(tr(C), C)).vals.map { max($0, 0).squareRoot() }      // singular values ascending
-        let det = C[0][0] * (C[1][1] * C[2][2] - C[1][2] * C[2][1]) - C[0][1] * (C[1][0] * C[2][2] - C[1][2] * C[2][0]) + C[0][2] * (C[1][0] * C[2][1] - C[1][1] * C[2][0])
-        return (sv[2] + sv[1] + (det < 0 ? -sv[0] : sv[0])) / sig
+        let ev = Mat3.eigSym3(Mat3.mulAcc(Mat3.tr(C), C)).vals                  // singular values ascending
+        let sv = (max(ev.0, 0).squareRoot(), max(ev.1, 0).squareRoot(), max(ev.2, 0).squareRoot())
+        let det = Mat3.det(C)
+        return (sv.2 + sv.1 + (det < 0 ? -sv.0 : sv.0)) / sig
     }
 
     /// CoreML output as [Float] in row-major order (Float16 or Float32, taking memory strides into account).
@@ -171,8 +174,8 @@ enum Depth {
     }
 
     static func invertRigid4x4(_ m: [Double]) -> [Double] {                             // inverse of [R|t]
-        let R: M3 = [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], Rt = tr(R), t = scale(mv(Rt, [m[3], m[7], m[11]]), -1)
-        return [Rt[0][0], Rt[0][1], Rt[0][2], t[0], Rt[1][0], Rt[1][1], Rt[1][2], t[1], Rt[2][0], Rt[2][1], Rt[2][2], t[2], 0, 0, 0, 1]
+        let Rt: M3 = [m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]], t = Mat3.smul(Mat3.mulv(Rt, (m[3], m[7], m[11])), -1)
+        return [Rt[0], Rt[1], Rt[2], t.0, Rt[3], Rt[4], Rt[5], t.1, Rt[6], Rt[7], Rt[8], t.2, 0, 0, 0, 1]
     }
 
     static func mul44(_ a: [Double], _ b: [Double]) -> [Double] {
@@ -206,7 +209,7 @@ enum Depth {
         if let n = env["LSP_DEPTH_JOBS"].flatMap(Int.init) { jobs = Array(jobs.prefix(n)) }
         let writeQueue = DispatchQueue(label: "write", attributes: .concurrent), writeGroup = DispatchGroup(), lock = NSLock()
         /// camera center of a world -> camera pose [R|t] (row-major 4×4)
-        func center(_ w2c: [Double]) -> V3 { let c = invertRigid4x4(w2c); return [c[3], c[7], c[11]] }
+        func center(_ w2c: [Double]) -> V3 { let c = invertRigid4x4(w2c); return (c[3], c[7], c[11]) }
         /// input of group j into a set: images, poses, lens; returns world -> camera poses
         func prepareInput(_ j: Int, _ set: (MLMultiArray, MLMultiArray, MLMultiArray)) throws -> [[Double]] {
             // group shorter than numViews views (short video: frame chain < 2·VIEWS+1) - padded by repeating its frames (the network input has a fixed numViews);
@@ -223,7 +226,7 @@ enum Depth {
             }
             // poses relative to the first view, median distance from it = 1 (lower median for an even count)
             let ref = invertRigid4x4(w2c[0]); var relPoses = w2c.map { mul44($0, ref) }
-            let dists = relPoses.map { norm(center($0)) }.sorted()
+            let dists = relPoses.map { Mat3.norm(center($0)) }.sorted()
             let medianDist = max(dists[(dists.count - 1) / 2], 0.1)
             for v in 0..<numViews { for r in 0..<3 { relPoses[v][4 * r + 3] /= medianDist }; for i in 0..<16 { extrinsicsP[v * 16 + i] = Float(relPoses[v][i]) } }
             return w2c

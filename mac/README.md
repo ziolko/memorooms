@@ -28,7 +28,7 @@ Metal kernels from `Kernels/` are embedded in the executable at build time (`Plu
 | `Pipeline/Steps/` | one file per step (table below) |
 | `Pipeline/CameraTracking/` | structure from motion for the `colmap` step: `Sift.swift` (features on the GPU), `Match.swift` (matching, COLMAP database), `Geom.swift` + `Ransac.swift` (two-view geometry), `Mapper.swift` (focal length, rotation averaging, tracks), `GP.swift` (global positions), `BA.swift` (bundle adjustment), `Tri.swift` (triangulation) |
 | `Rendering/` | Gaussian splats on the GPU, shared by training and the viewer: `GPU.swift`, `Render.swift` (renderer, `.ply` model), `Sort.swift` (tiles, radix sort), `DensifyGPU.swift` |
-| `Util/` | `Mat3.swift` and `Linalg.swift` (3×3 algebra, SVD), `Image.swift` (JPEG/PNG via ImageIO), `Resample.swift` (resizing like Pillow), `Grid.swift` (neighbor search), `Rng.swift` (SplitMix64) |
+| `Util/` | `Mat3.swift` (3×3 algebra, symmetric eigendecomposition, SVD), `Stats.swift` (median), `Image.swift` (JPEG/PNG via ImageIO), `Resample.swift` (resizing like Pillow), `Grid.swift` (neighbor search), `Rng.swift` (SplitMix64) |
 
 ## Steps
 
