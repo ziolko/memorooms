@@ -29,6 +29,7 @@ Metal kernels from `Kernels/` are embedded in the executable at build time (`Plu
 | `Pipeline/CameraTracking/` | structure from motion for the `colmap` step: `Sift.swift` (features on the GPU), `Match.swift` (matching, COLMAP database), `Geom.swift` + `Ransac.swift` (two-view geometry), `Mapper.swift` (focal length, rotation averaging, tracks), `GP.swift` (global positions), `BA.swift` (bundle adjustment), `Tri.swift` (triangulation) |
 | `Rendering/` | Gaussian splats on the GPU, shared by training and the viewer: `GPU.swift`, `Render.swift` (renderer, `.ply` model), `Sort.swift` (tiles, radix sort), `DensifyGPU.swift` |
 | `Util/` | `Mat3.swift` (3×3 algebra, symmetric eigendecomposition, SVD), `Stats.swift` (median), `Image.swift` (JPEG/PNG via ImageIO), `Resample.swift` (resizing like Pillow), `Grid.swift` (neighbor search), `Rng.swift` (SplitMix64) |
+| `Testing/` | comparisons used by the regression test: `Compare.swift` (`compare-poses`, `compare-depth`) |
 
 ## Steps
 
@@ -44,3 +45,12 @@ Metal kernels from `Kernels/` are embedded in the executable at build time (`Plu
 | 8 consistent depth | `DepthCons.swift` (Metal) |
 | 9 init | `Init.swift` (Metal, bucket grid for neighbor search) |
 | 10 training | `Train.swift` (Metal: render, losses with hand-written gradients, Adam; densification on the GPU) |
+
+## Tests
+
+- Self-tests: `.build/release/livesplat test-all` (SIFT, matching, two-view geometry, mapper, bundle adjustment, global positions,
+  triangulation, 3×3 algebra); single groups: `test-sift-synth`, `test-match`, `test-geom`, `test-mapper`, `test-ba`, `test-gp`, `test-tri`, `test-mat3`.
+- Regression test against a commit: `tests/regression.sh <recording> [--ref <git-ref>] [--train]`, where `<recording>` is a folder with
+  `video.mov` (e.g. the `capture/` folder of a memory; recordings are not stored in the repository). It runs the self-tests, then every
+  pipeline step on identical inputs with the reference and the current build: reproducible steps must give identical files, colmap and
+  depth-cons must stay within the reference's run-to-run noise, and with `--train` training metrics must stay within the reference's spread.
