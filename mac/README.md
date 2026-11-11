@@ -49,7 +49,7 @@ and `Session.swift`). Change those formats only there; its tests (`../shared/tes
 | step | file |
 |---|---|
 | 1 frames | `Frames.swift` (AVFoundation) |
-| 2 masks | `Masks.swift` (CoreML Mask2Former) |
+| 2 masks | `Masks.swift` (Apple Vision person segmentation) |
 | 3 colmap | `Colmap.swift` (camera tracking, `Pipeline/CameraTracking/`) |
 | 4 scale | `Scale.swift` + `ScaleSources.swift` (LiDAR / IMU from the iPhone, otherwise an assumed filming distance) |
 | 5 session | `Session.swift` |

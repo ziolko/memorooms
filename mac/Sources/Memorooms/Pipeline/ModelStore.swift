@@ -13,6 +13,11 @@ enum ModelStore {
         FileManager.default.fileExists(atPath: "\(dir)/\(name).mlmodelc")
     }
     static var missing: [ModelManifest.File] { ModelManifest.files.filter { !present($0.name) } }
+    /// Models no longer used (person masks now come from Apple Vision): removed from the models directory to free the space.
+    static let obsolete = ["Mask2FormerPerson"]
+    static func removeObsolete(in dir: String = Paths.models) {
+        for name in obsolete where present(name, in: dir) { try? FileManager.default.removeItem(atPath: "\(dir)/\(name).mlmodelc") }
+    }
     static var ready: Bool { missing.isEmpty }
     static var totalBytes: Int64 { ModelManifest.files.reduce(0) { $0 + $1.bytes } }
     /// Size for the user, rounded to 100 MB: "about 900 MB".

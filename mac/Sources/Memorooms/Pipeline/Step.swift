@@ -18,7 +18,7 @@ extension Pipeline {
             case .sample: "Downloading the sample"
             case .models: "Downloading tools"
             case .frames: "Reading the video"
-            case .masks: "Leaving out people"
+            case .masks: "Masking people"
             case .colmap: "Retracing camera movement"
             case .scale: "Working out the size"
             case .session: "Preparing frames"

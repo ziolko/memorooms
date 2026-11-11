@@ -1,5 +1,5 @@
 // Global positioning (GPU counterpart of GlobalPositioner in COLMAP's global_mapper, which runs Ceres on a single CPU core).
-// Like GLOMAP / COLMAP: fixed rotations (from rotation averaging), for each observation the BATA residual r = v - s (X - c): v = ray
+// Like COLMAP's global_mapper: fixed rotations (from rotation averaging), for each observation the BATA residual r = v - s (X - c): v = ray
 // direction in the world (Rᵀ · undistorted observation, unit), c = camera center, X = point, s = observation scale (>= 1e-5).
 // Huber loss 0.1 (camera with known focal length), random start 100 · U(-1, 1), scales 1, one scale fixed; LM up to 100 iterations,
 // a decrease < 1e-5 terminates. Step like Ceres SPARSE_NORMAL_CHOLESKY: scales eliminated analytically (1×1 per observation, on the GPU),

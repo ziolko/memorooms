@@ -1,12 +1,15 @@
 // Step 2: keyframe selection and person masks.
 // - keyframes: in each window of STEP consecutive frames the sharpest one, unless it is among the blurriest (sharpness >= quantile
 //   SHARP_Q over ±1 s) - frames blurred by rotation are dropped;
-// - person mask: Mask2Former COCO panoptic swin-tiny in CoreML (mac/convert/mask2former.py; input: 640×480 bicubic,
-//   384×384 bilinear, ImageNet normalization), “person” class share > 0.5 or person = top-scoring class, dilated by a DIL px ellipse;
-//   padding bands are cut out too. Mirrors are not cut out.
+// - person mask: Apple Vision person segmentation (VNGeneratePersonSegmentationRequest, accurate) on the 640×480 bicubic frame turned
+//   upright (up_cam), matte >= 0.5, mapped back to the sensor orientation and dilated by a DIL px ellipse; padding bands are cut out
+//   too. Mirrors are not cut out.
 // Writes <place>/keyframes.json ({"key": [...]}), <place>/masks/f_<n>.png (640×480, 255 = pixel used).
+import CoreGraphics
 import CoreML
+import CoreVideo
 import Foundation
+import Vision
 
 enum Masks {
     static let STEP = 3, SHARP_Q = 0.25, KEYFRAME_RATE = 5.0, WIN_S = 2.0           // STEP and sharpness window at 15 frames/s
@@ -88,6 +91,50 @@ enum Masks {
         return try MLModel(contentsOf: compiled, configuration: cfg)
     }
 
+    /// Person pixels of a 640×480 frame (BGR, sensor orientation) from Apple Vision: the frame is turned upright by quarter turns from
+    /// up_cam (image “up” direction in the camera frame: (0,-1) none, (-1,0) clockwise, (1,0) counterclockwise, (0,1) half), segmented,
+    /// and the matte (>= 0.5) mapped back to the sensor orientation.
+    static func personMask(_ x: Image8, up: [Double]) throws -> [Bool] {
+        let W = 640, H = 480
+        let ux = up.count > 1 ? up[0] : 0, uy = up.count > 1 ? up[1] : -1
+        let turn = abs(ux) > abs(uy) ? (ux < 0 ? 1 : 3) : (uy < 0 ? 0 : 2)
+        let (UW, UH) = turn % 2 == 1 ? (H, W) : (W, H)
+        @inline(__always) func upright(_ sx: Int, _ sy: Int) -> Int {          // index into the upright image
+            switch turn {
+            case 1: return sx * UW + (H - 1 - sy)
+            case 3: return (W - 1 - sx) * UW + sy
+            case 2: return (H - 1 - sy) * UW + (W - 1 - sx)
+            default: return sy * UW + sx
+            }
+        }
+        var rgba = [UInt8](repeating: 255, count: UW * UH * 4)
+        x.px.withUnsafeBufferPointer { src in
+            for sy in 0..<H { for sx in 0..<W {
+                let i = 3 * (sy * W + sx), o = 4 * upright(sx, sy)
+                rgba[o] = src[i + 2]; rgba[o + 1] = src[i + 1]; rgba[o + 2] = src[i]   // BGR -> RGB
+            } }
+        }
+        let image: CGImage = try rgba.withUnsafeMutableBytes { bytes in
+            guard let ctx = CGContext(data: bytes.baseAddress, width: UW, height: UH, bitsPerComponent: 8, bytesPerRow: UW * 4,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+                  let image = ctx.makeImage() else { throw Fail("could not prepare the frame for person segmentation") }
+            return image
+        }
+        let request = VNGeneratePersonSegmentationRequest()
+        request.qualityLevel = .accurate; request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        var person = [Bool](repeating: false, count: W * H)
+        guard let matte = request.results?.first?.pixelBuffer else { return person }
+        CVPixelBufferLockBaseAddress(matte, .readOnly); defer { CVPixelBufferUnlockBaseAddress(matte, .readOnly) }
+        let mw = CVPixelBufferGetWidth(matte), mh = CVPixelBufferGetHeight(matte), stride = CVPixelBufferGetBytesPerRow(matte)
+        let p = CVPixelBufferGetBaseAddress(matte)!.assumingMemoryBound(to: UInt8.self)
+        for sy in 0..<H { for sx in 0..<W {
+            let u = upright(sx, sy), ux = u % UW, uy = u / UW
+            person[sy * W + sx] = p[(uy * mh / UH) * stride + ux * mw / UW] >= 128
+        } }
+        return person
+    }
+
     static func run(placeDir: String) throws {
         let files = PlaceFiles(placeDir)
         let video = try Frames.Video.load(files.videoJSON); let frames = video.frames
@@ -98,31 +145,10 @@ enum Masks {
         let valid = try Image8.read(files.validPNG, channels: 1)
         var isBand = [Bool](repeating: false, count: 640 * 480)                 // nearest neighbor: pixel (3x, 3y)
         for y in 0..<480 { for x in 0..<640 { isBand[y * 640 + x] = valid.px[(y * valid.h / 480) * valid.w + x * valid.w / 640] < 128 } }
-        let model = try loadModel("Mask2FormerPerson")
-        let mean = [0.485, 0.456, 0.406].map { Float($0) }, std = [0.229, 0.224, 0.225].map { Float($0) }
         let t0 = Date(); var maskedShareSum = 0.0
-        let input = try MLMultiArray(shape: [1, 3, 384, 384], dataType: .float32)
         for (n, k) in key.enumerated() {
             let im = try Image8.read(files.frame(frames[k].file))
-            let x = Resample.resize(Resample.resize(im, 640, 480, .bicubic), 384, 384, .bilinear)
-            let p = input.dataPointer.assumingMemoryBound(to: Float.self)
-            for i in 0..<(384 * 384) {
-                for c in 0..<3 { p[c * 384 * 384 + i] = (Float(x.px[3 * i + 2 - c]) / 255 - mean[c]) / std[c] }   // BGR -> RGB
-            }
-            if let dump = ProcessInfo.processInfo.environment["MEMOROOMS_DUMP"], frames[k].file.hasPrefix(dump) {   // diagnostics: network input
-                try Data(bytes: p, count: 3 * 384 * 384 * 4).write(to: URL(fileURLWithPath: files.path("dump_\(dump).f32")))
-            }
-            let person: [Bool] = try autoreleasepool {                         // network output (IOSurface) released immediately, not at process end
-                let out = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["pixels": input]))
-                let share = out.featureValue(for: "share")!.multiArrayValue!, top = out.featureValue(for: "top")!.multiArrayValue!
-                let shareP = share.dataPointer.assumingMemoryBound(to: Float.self), topP = top.dataPointer.assumingMemoryBound(to: Float.self)
-                var person = [Bool](repeating: false, count: 640 * 480)
-                for i in 0..<(640 * 480) {
-                    let byte = topP[i] > 0.5 ? 255.0 : (Double(shareP[i]) * 255).rounded(.toNearestOrEven)   // round(share·255) half to even, as a byte
-                    person[i] = byte > THR * 255
-                }
-                return person
-            }
+            let person = try autoreleasepool { try personMask(Resample.resize(im, 640, 480, .bicubic), up: video.up_cam) }
             var masked = dilate(person, 640, 480, DIL)
             for i in 0..<(640 * 480) where isBand[i] { masked[i] = true }
             var o = Image8(w: 640, h: 480, c: 1)

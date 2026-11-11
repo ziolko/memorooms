@@ -30,6 +30,7 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
 
     init() {
         reload()
+        Task.detached { ModelStore.removeObsolete() }                         // the old person mask model (178 MB) is not used anymore
         peer.onSession = { [weak self] dir, video in                           // session received: place in the list, not started
             guard let self else { return }
             let name = dir.lastPathComponent                                   // the received place shows as a tile; a dialog only on error

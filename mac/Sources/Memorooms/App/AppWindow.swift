@@ -76,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationWillTerminate(_ n: Notification) { MainActor.assumeIsolated { app?.job.stop() } }
+    @objc func showLicenses(_ sender: Any?) { MainActor.assumeIsolated { LicensesWindow.show() } }
 }
 
 /// Launches the window (from main.swift).
@@ -85,7 +86,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let menu = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()          // app menu: Hide (⌘H), Quit (⌘Q)
     appMenu.addItem(withTitle: "Hide \(Brand.name)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     appMenu.addItem(withTitle: "Quit \(Brand.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-    appItem.submenu = appMenu; menu.addItem(appItem); application.mainMenu = menu
+    appItem.submenu = appMenu; menu.addItem(appItem)
+    let helpItem = NSMenuItem(), helpMenu = NSMenu(title: "Help")            // Help: Licenses… (open source used, with licenses)
+    let licenses = helpMenu.addItem(withTitle: "Licenses…", action: #selector(AppDelegate.showLicenses(_:)), keyEquivalent: "")
+    licenses.target = delegate
+    helpItem.submenu = helpMenu; menu.addItem(helpItem)
+    application.mainMenu = menu; application.helpMenu = helpMenu
     withExtendedLifetime(delegate) { application.run() }
     exit(0)
 }

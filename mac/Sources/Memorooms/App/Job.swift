@@ -49,8 +49,8 @@ import SwiftUI
     /// The "Getting ready" stage is visible only when models need downloading (step "models" skipped = stage hidden, WorkingView).
     static let stages = [
         Stage(title: "Downloading the sample", detail: "A video made from the Zip-NeRF dataset by Google Research. Not recorded by Memorooms.", symbol: "arrow.down.circle", steps: [.sample]),
-        Stage(title: "Getting ready", detail: "Downloading the machine vision models. Only needed this once.", symbol: "arrow.down.circle", steps: [.models]),
-        Stage(title: "Watching your video", detail: "Picking the sharpest moments and leaving out people.", symbol: "film", steps: [.frames, .masks]),
+        Stage(title: "Getting ready", detail: "Downloading the machine vision models. This is needed just once.", symbol: "arrow.down.circle", steps: [.models]),
+        Stage(title: "Watching your video", detail: "Extracting sharp images from your video and masking people.", symbol: "film", steps: [.frames, .masks]),
         Stage(title: "Retracing your steps", detail: "Working out where you stood and where you looked.", symbol: "figure.walk", steps: [.colmap, .scale, .session]),
         Stage(title: "Measuring the room", detail: "Finding how far away every wall and object is.", symbol: "ruler", steps: [.depth, .split, .depthCons]),
         Stage(title: "Rebuilding the room", detail: "Shaping the room in 3D until it looks just like your video.", symbol: "cube.transparent", steps: [.initSplat, .train]),

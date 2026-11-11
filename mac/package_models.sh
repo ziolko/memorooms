@@ -9,7 +9,7 @@ set -e
 cd "$(dirname "$0")"
 BASE="${1:?give the URL of the directory that will hold the parts}"
 BASE="${BASE%/}"
-NAMES=(Mask2FormerPerson DA3)
+NAMES=(DA3)
 PART_BYTES=100000000
 OUT=dist/models
 rm -rf "$OUT"; mkdir -p "$OUT"

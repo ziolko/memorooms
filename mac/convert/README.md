@@ -1,22 +1,19 @@
 # CoreML models for Memorooms for Mac
 
-The app uses two networks in CoreML. Users download them with their first memory as compiled `*.mlmodelc`
+The app uses one network in CoreML (person masks come from Apple Vision, built into macOS). Users download them with their first memory as compiled `*.mlmodelc`
 (`~/Library/Application Support/Memorooms/Models`, from `https://files.memorooms.app/v1`, list and checksums in
 `Sources/Memorooms/Pipeline/ModelManifest.swift`). This guide recreates them from the Hugging Face weights all the way to a new version on the server.
 The model source files (`*.mlpackage`) are neither in the repository nor on the server - they are produced only by these scripts.
 
 | model | script | HF weights | pipeline step |
 |---|---|---|---|
-| `Mask2FormerPerson` | `mask2former.py` | `facebook/mask2former-swin-tiny-coco-panoptic` (181 MB) | 2: person masks |
 | `DA3` | `da3.py` | `depth-anything/DA3-LARGE-1.1` (1.6 GB) | 7: depth |
 
-## 1. Environments (once)
+## 1. Environment (once)
 
-Two separate ones, because Depth Anything 3 needs a newer torch than the transformers model conversion. Both on Python 3.12 from Homebrew
-(`brew install python@3.12`). From the repository root:
+Python 3.12 from Homebrew (`brew install python@3.12`). From the repository root:
 
 ```
-python3.12 -m venv .venv-hf  && .venv-hf/bin/pip  install -r mac/convert/requirements-hf.txt
 python3.12 -m venv .venv-da3 && .venv-da3/bin/pip install -r mac/convert/requirements-da3.txt
 .venv-da3/bin/pip install --no-deps "depth_anything_3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4"
 ```
@@ -29,7 +26,6 @@ Depth Anything 3 without dependencies: its pyproject requires `numpy<2` (conflic
 Downloaded to the Hugging Face cache (by default `~/.cache/huggingface/hub`, another directory: `HF_HOME`); step 3 takes them from there.
 
 ```
-.venv-hf/bin/hf download facebook/mask2former-swin-tiny-coco-panoptic
 .venv-da3/bin/hf download depth-anything/DA3-LARGE-1.1
 ```
 
@@ -37,17 +33,14 @@ Downloaded to the Hugging Face cache (by default `~/.cache/huggingface/hub`, ano
 
 ```
 mkdir -p mac/models
-HF_HUB_OFFLINE=1 .venv-hf/bin/python mac/convert/mask2former.py mac/models/Mask2FormerPerson.mlpackage
 HF_HUB_OFFLINE=1 KMP_DUPLICATE_LIB_OK=TRUE .venv-da3/bin/python mac/convert/da3.py mac/models/DA3.mlpackage
 ```
 
 ## 4. Compilation to `.mlmodelc`
 
 ```
-rm -rf mac/models/Mask2FormerPerson.mlmodelc mac/models/DA3.mlmodelc
-for m in Mask2FormerPerson DA3; do
-  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun coremlcompiler compile mac/models/$m.mlpackage mac/models/
-done
+rm -rf mac/models/DA3.mlmodelc
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun coremlcompiler compile mac/models/DA3.mlpackage mac/models/
 ```
 
 Compilation is a required stage: the app uses only ready `.mlmodelc` and does not compile anything itself. Note: an existing
@@ -55,7 +48,7 @@ Compilation is a required stage: the app uses only ready `.mlmodelc` and does no
 
 ## 5. Verification
 
-One run on a short video (steps 2 and 7 use the models; the rest as usual):
+One run on a short video (step 7 uses the model; the rest as usual):
 
 ```
 cd mac && swift build -c release && .build/release/Memorooms run <video.mov> /tmp/model-test
