@@ -12,9 +12,9 @@ struct MemoroomsCaptureApp: App {
 struct ContentView: View {
     @StateObject private var recorder = RoomRecorder()
     @StateObject private var finder = MacFinder()
-    @State private var showingTips = false
-    @State private var showingCameraInfo = false                   // one-time 1× camera notice before the first recording
-    @AppStorage("cameraNoticeShown") private var cameraNoticeShown = false
+    @State private var tips: TipsOpening?                          // tips sheet: before the first recording, or from the (i) button
+    @State private var startAfterTips = false                      // “Continue” tapped in the tips sheet: start once it has closed
+    @AppStorage("tipsSeen") private var tipsSeen = false           // “Continue” tapped once: later recordings start right away
     @State private var sending: SavedRecording?                    // send sheet, open while set
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirmCancel = false                       // “Cancel” while recording: confirmation (the recording is lost)
@@ -54,7 +54,11 @@ struct ContentView: View {
         .onChange(of: recorder.saved) {                                       // a recording just saved: offer to send it
             if let id = recorder.justSaved, let recording = recorder.saved.first(where: { $0.id == id }) { openSend(recording) }
         }
-        .sheet(isPresented: $showingTips) { TipsSheet() }
+        .sheet(item: $tips, onDismiss: {
+            if startAfterTips { startAfterTips = false; record() }      // after the sheet is gone: the camera prompt can show
+        }) { opening in
+            TipsSheet(cancellable: opening == .beforeRecording) { tipsSeen = true; startAfterTips = true }
+        }
         .sheet(item: $sending) { recording in SendSheet(recording: recording, recorder: recorder, finder: finder) }
         .alert("Camera access is off", isPresented: $cameraDenied) {
             Button("Open Settings") { openSettings() }
@@ -71,23 +75,14 @@ struct ContentView: View {
     /// Recording after checking camera permission (first time: system prompt; denied: message pointing to Settings).
     private func record() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized: startRecording()
+        case .authorized: recorder.start()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { granted in
                 DispatchQueue.main.async {
-                    if granted { startRecording() } else { cameraDenied = true }
+                    if granted { recorder.start() } else { cameraDenied = true }
                 }
             }
         default: cameraDenied = true                                           // denied or restricted (Screen Time)
-        }
-    }
-
-    /// Starts recording; on a phone without the 0.5× camera, first explains once (ever) that the 1× camera is used.
-    private func startRecording() {
-        if RoomRecorder.cameraWarning != nil && !cameraNoticeShown {
-            showingCameraInfo = true
-        } else {
-            recorder.start()
         }
     }
 
@@ -116,26 +111,22 @@ struct ContentView: View {
             } message: { _ in
                 Text("It hasn't been sent to your Mac yet and will be removed from this iPhone.")
             }
-            .alert("1× camera", isPresented: $showingCameraInfo) {
-                Button("Start recording") { cameraNoticeShown = true; recorder.start() }
-                Button("Cancel", role: .cancel) {}
-            } message: { Text(RoomRecorder.cameraWarning ?? "") }
         }
     }
 
-    /// App name and the “How to record” button on one line.
+    /// App name and the (i) button that opens the recording tips.
     private var header: some View {
         HStack(alignment: .center) {
             Text("Memorooms").font(.largeTitle.bold())
             Spacer()
-            Button { showingTips = true } label: { Image(systemName: "questionmark.circle").font(.title2) }
+            Button { tips = .info } label: { Image(systemName: "info.circle").font(.title2) }
                 .buttonStyle(.borderless).accessibilityLabel("How to record")
         }
         .listRowBackground(Color.clear)
         .listRowInsets(EdgeInsets(top: 8, leading: 4, bottom: 0, trailing: 4))
     }
 
-    /// The primary action: what to do, the record button and which camera (and LiDAR) this iPhone records with.
+    /// The primary action: what to do and the record button; the tips show before the first recording.
     private var recordCard: some View {
         VStack(spacing: 12) {
             Image(systemName: "video.fill")
@@ -146,7 +137,7 @@ struct ContentView: View {
                 Text("Walk slowly along the walls. Two to five minutes is enough.")
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
-            Button { record() } label: {
+            Button { if tipsSeen { record() } else { tips = .beforeRecording } } label: {   // first time: the tips, “Continue” there starts recording
                 HStack(spacing: 8) { Image(systemName: "record.circle"); Text("Start recording") }.font(.headline).frame(maxWidth: .infinity).padding(.vertical, 4)
             }
             .buttonStyle(.borderedProminent).controlSize(.large)
@@ -543,12 +534,23 @@ struct NetworkDenied: View {
     }
 }
 
+/// How the tips sheet was opened: before the first recording (with “Cancel”) or with the (i) button (without it).
+enum TipsOpening: String, Identifiable {
+    case beforeRecording, info
+    var id: String { rawValue }
+}
+
+/// How to record a room, shown before the first recording and from the (i) button: “Continue” starts recording, “Cancel” (only before
+/// the first recording) goes back.
 struct TipsSheet: View {
+    var cancellable = true
+    let onStart: () -> Void
     @Environment(\.dismiss) private var dismiss
     typealias Tip = (icon: String, title: String, text: String)
     /// Phones without the 0.5× camera record with 1×: one extra tip.
     static let wideTip: Tip = ("camera.aperture", "Step back a little", "This iPhone has no 0.5× camera, so the 1× camera is used. It sees less at once: keep a bit further from the walls and film more slowly.")
-    let tips: [Tip] = (RoomRecorder.ultraWide == nil ? [Self.wideTip] : []) + [
+    var tips: [Tip] { (RoomRecorder.ultraWide == nil ? [Self.wideTip] : []) + Self.roomTips }
+    static let roomTips: [Tip] = [
                 ("lightbulb", "Switch on the lights", "Bright rooms come out sharp."),
                 ("scope", "Start facing the room", "Point the phone at something about 2 m away when you start: focus is set then and kept for the whole recording."),
                 ("figure.walk", "Walk slowly", "Small steps, turn gently. The app tells you when the picture gets blurry."),
@@ -570,7 +572,20 @@ struct TipsSheet: View {
                 .padding(.vertical, 4)
             }
             .navigationTitle("How to record")
-            .toolbar { Button("Done") { dismiss() } }
+            .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 8) {
+                    Button { onStart(); dismiss() } label: {
+                        Text("Continue").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    if cancellable {
+                        Button { dismiss() } label: { Text("Cancel").frame(maxWidth: .infinity).padding(.vertical, 4) }
+                            .buttonStyle(.bordered)
+                    }
+                }
+                .controlSize(.large).padding(.horizontal, 20).padding(.bottom, 8)
+            }
         }
     }
 }

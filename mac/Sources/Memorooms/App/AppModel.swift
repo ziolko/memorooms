@@ -18,6 +18,9 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
     /// Folder names of places just added (from the iPhone or a file): their tiles are marked “New” until opened or started.
     @Published var fresh = Set<String>()
     var announced = Set<String>()                                          // those of them whose tile has already played its arrival animation
+    /// Working folders (paths) waiting for their turn: the first starts as soon as the running memory finishes (not after Pause).
+    /// Kept only while the app runs.
+    @Published var queue = [String]()
     @Published var latest: String? = nil                                   // id of the newest such place: the grid scrolls to its tile
     let job = Job()
     let peer = PeerReceiver()                                                 // receiving recordings from the iPhone (Peer.swift)
@@ -42,10 +45,16 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
             else if p.done { screen = .viewing(p) } else { job.show(p.dir); screen = .working(p) }
         }
         job.onFinish = { [weak self] ok in
-            guard let self, case .working(let p) = self.screen else { self?.reload(); return }
+            guard let self else { return }
+            let finished = self.job.dir?.standardizedFileURL.path, paused = self.job.failedStep == .stopped
             self.reload()
-            let updated = self.places.first { $0.dir.standardizedFileURL == p.dir.standardizedFileURL } ?? p   // now with its file in the library
-            if ok { self.screen = .viewing(updated); self.notify("Your memory is ready", "\(updated.title) is ready to walk through.") }
+            if ok, let done = self.places.first(where: { $0.dir.standardizedFileURL.path == finished }) {   // now with its file in the library
+                self.notify("Your memory is ready", "\(done.title) is ready to look at.")
+                if case .working(let p) = self.screen, p.dir.standardizedFileURL.path == finished { self.screen = .viewing(done) }
+            }
+            if !paused { self.startNextQueued() }
+            // the place on screen is not the one running now: show its own state, not the finished run's
+            if case .working(let p) = self.screen, !self.job.isFor(p), !self.job.running { self.job.show(p.dir) }
         }
         watchLibrary()
     }
@@ -215,8 +224,29 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
         screen = .working(p); job.start(video: video, dir: placeDir)
     }
 
-    /// Finishing an interrupted place (completed steps are skipped).
+    func isQueued(_ p: Place) -> Bool { queue.contains(p.dir.standardizedFileURL.path) }
+
+    /// Waits for its turn behind the memory being created now.
+    func enqueue(_ p: Place) {
+        fresh.remove(p.dir.lastPathComponent)
+        if !isQueued(p) { queue.append(p.dir.standardizedFileURL.path) }
+    }
+    func dequeue(_ p: Place) { queue.removeAll { $0 == p.dir.standardizedFileURL.path } }
+
+    /// The first queued place that can still run, started without changing the screen.
+    private func startNextQueued() {
+        while !job.running, !queue.isEmpty {
+            let dir = URL(fileURLWithPath: queue.removeFirst(), isDirectory: true)
+            guard FileManager.default.fileExists(atPath: dir.path) else { continue }   // deleted while waiting
+            let p = place(dir)
+            guard !p.done, let video = p.video, FileManager.default.fileExists(atPath: video) || p.sample != nil else { continue }
+            job.start(video: URL(fileURLWithPath: video), dir: p.dir)
+        }
+    }
+
+    /// Finishing an interrupted place (completed steps are skipped). While another memory is being created here, it is queued instead.
     func resume(_ p: Place) {
+        if job.running && !job.isFor(p) { enqueue(p); return }
         if busy("continue “\(p.title)”") { return }
         fresh.remove(p.dir.lastPathComponent)
         // sample: the video may be missing - the "sample" step downloads it
@@ -232,7 +262,7 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
         if p.done {
             screen = .viewing(p)
         } else if job.running {
-            if job.isFor(p) { screen = .working(p) } else { notice = "Another memory is being created right now. You can continue “\(p.title)” when it's done." }
+            screen = .working(p)                                              // another one running: its own screen offers the queue
         } else {
             job.show(p.dir); screen = .working(p)                             // not running: “Start” / “Continue” / “Try again” on the place screen
         }
@@ -272,6 +302,7 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
         for url in [p.file, fileManager.fileExists(atPath: p.dir.path) ? p.dir : nil].compactMap({ $0 }) {
             do { try fileManager.trashItem(at: url, resultingItemURL: nil) } catch { failed = true; logError("could not move \(url.path) to the Trash: \(error)") }
         }
+        dequeue(p)
         if failed { notice = "Could not move “\(p.title)” to the Trash." }
         reload()
     }

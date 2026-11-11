@@ -2,8 +2,8 @@
 import AppKit
 import SwiftUI
 
-/// Run details (for tech support): steps with times and the error in English (from run.log), copying the report, the log file,
-/// the log tail (live from the run, otherwise from the place's output.log).
+/// Run details (for tech support), filling the left side of the place screen: the error in English (from run.log), copying the report,
+/// the log file and the log tail (live from the run, otherwise from the place's output.log), following new lines.
 struct DetailsView: View {
     @EnvironmentObject var job: Job
     let place: Place
@@ -26,11 +26,11 @@ struct DetailsView: View {
                         ForEach(Array(r.lines.enumerated()), id: \.offset) { i, l in Text(l).font(.system(size: 10, design: .monospaced)).id(i) }
                     }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                 }
-                .frame(height: 140)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .onAppear { if !r.lines.isEmpty { sv.scrollTo(r.lines.count - 1, anchor: .bottom) } }
                 .onChange(of: r.lines.count) { _, n in if n > 0 { sv.scrollTo(n - 1, anchor: .bottom) } }
             }
-        }.padding(.top, 6)
+        }
     }
 }
 

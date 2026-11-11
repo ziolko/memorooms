@@ -4,7 +4,7 @@ import ImageIO
 import MemoroomsShared
 import UIKit
 
-/// The app's only mode: a video of the room with the 0.5× camera (if missing, 1× with a warning) with locked exposure, white balance
+/// The app's only mode: a video of the room with the 0.5× camera (if missing, 1×, with an extra tip before recording) with locked exposure, white balance
 /// and focus, plus LiDAR depth (when the phone has it and allows combining it with 0.5×), saved on the iPhone and sent to Memorooms on the
 /// Mac when the user taps Send (Peer.swift): recording.json, motion.json, depth.bin, video.mov, done. No ARKit (ARKit only uses the 1× camera); vertical from CoreMotion gravity -> rotation in the file.
 /// Each recording is a folder in RecordingStore (Application Support), kept on the iPhone until it is sent or deleted.
@@ -33,11 +33,6 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         return discovery.supportedMultiCamDeviceSets.contains { deviceSet in
             deviceSet.contains { $0.deviceType == .builtInUltraWideCamera } && deviceSet.contains { $0.deviceType == .builtInLiDARDepthCamera }
         }
-    }
-    /// Why the 1× camera is used (phone without 0.5×); shown once before the first recording.
-    static var cameraWarning: String? {
-        guard ultraWide == nil else { return nil }
-        return "This iPhone has no 0.5× (ultra wide) camera, so the 1× camera is used. It sees less of the room at once: keep a bit further from the walls and film more slowly."
     }
     static var lidarNote: String {
         if lidarDevice == nil { return "No LiDAR on this iPhone: depth is not recorded." }

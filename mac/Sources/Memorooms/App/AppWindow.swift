@@ -34,10 +34,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
             if let shotPath = ProcessInfo.processInfo.environment["MEMOROOMS_SHOT"] {   // diagnostics: window snapshot (without Metal layers) after 4 s
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [app, window] in
-                    guard let app, let size = window?.contentView?.bounds.size else { return }
+                    guard let app, let view = window?.contentView else { return }
+                    let size = view.bounds.size
+                    if app.screen != .home {                                    // as drawn in the window (scroll views included)
+                        if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                            view.cacheDisplay(in: view.bounds, to: rep)
+                            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shotPath))
+                        }
+                        return
+                    }
                     let screenView: AnyView = app.screen == .home ? AnyView(HomeView(scroll: false)) : AnyView(RootView())
                     let content = screenView.environmentObject(app).environmentObject(app.job).environmentObject(app.peer)
-                        .frame(width: size.width).background(Color(nsColor: .windowBackgroundColor))
+                        .frame(width: size.width)                          // the grid: its full height
+                        .background(Color(nsColor: .windowBackgroundColor))
                     let renderer = ImageRenderer(content: content); renderer.scale = 2
                     if let image = renderer.nsImage, let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) {
                         try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shotPath))

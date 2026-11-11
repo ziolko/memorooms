@@ -46,7 +46,7 @@ struct HomeView: View {
     }
 
     /// Always a grid of tiles (no separate welcome screen; Zip-NeRF samples at the end).
-    var content: some View { PlacesGrid().padding(.horizontal, 32).padding(.vertical, 28) }
+    var content: some View { PlacesGrid().padding(.horizontal, 32).padding(.top, 8).padding(.bottom, 28) }   // top: right below the title bar
 }
 
 /// Downloadable Zip-NeRF sample: thumbnail with a “Sample” badge; clicking opens a dialog saying where the video comes from (not our recording),
@@ -185,14 +185,17 @@ struct PlacesGrid: View {
                 ForEach(app.places) { p in
                     let busy = job.running && job.isFor(p)
                     let fresh = p.file == nil && app.fresh.contains(p.dir.lastPathComponent)
-                    Button { app.open(p) } label: { PlaceCard(place: p, busy: busy, hovered: hovered == p.id, fresh: fresh) }.buttonStyle(.plain)
+                    let queued = app.isQueued(p)
+                    Button { app.open(p) } label: { PlaceCard(place: p, busy: busy, hovered: hovered == p.id, fresh: fresh, queued: queued) }.buttonStyle(.plain)
                         .contextMenu { menu(p) }
-                        .overlay(alignment: .top) {                                    // “Start” in the thumbnail's corner: the next step for a memory never run
-                            if !job.running && p.notStarted {
+                        .overlay(alignment: .top) {                                    // the next step for a memory never run: “Start”, or the queue while another runs
+                            if p.notStarted && !busy && !queued {
                                 Color.clear.aspectRatio(4 / 3, contentMode: .fit).overlay(alignment: .bottomTrailing) {
-                                    Button { app.resume(p) } label: { Label("Start", systemImage: "play.fill") }
-                                        .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.small).padding(8)
-                                        .help("Turn this recording into a 3D memory")
+                                    Button { app.resume(p) } label: {
+                                        Label(job.running ? "Add to Queue" : "Start", systemImage: job.running ? "text.badge.plus" : "play.fill")
+                                    }
+                                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.small).padding(8)
+                                    .help(job.running ? "Starts by itself when the memory being created now is done" : "Turn this recording into a 3D memory")
                                 }
                             }
                         }
@@ -250,6 +253,7 @@ struct PlacesGrid: View {
     }
 
     @ViewBuilder func menu(_ p: Place) -> some View {
+        if app.isQueued(p) { Button("Remove from Queue") { app.dequeue(p) }; Divider() }
         Button("Rename…") { newName = p.title; renaming = p }
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([p.file ?? p.dir]) }
         Divider()
@@ -336,6 +340,7 @@ struct PlaceCard: View {
     let busy: Bool
     var hovered = false
     var fresh = false                                                         // just added and not opened yet: accent border and “New”
+    var queued = false                                                        // waiting for its turn (AppModel.queue)
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Color.secondary.opacity(0.12).aspectRatio(4 / 3, contentMode: .fit)            // size from the grid column, the image only fills it
@@ -366,6 +371,7 @@ struct PlaceCard: View {
     /// Status dot color and text under the title.
     var status: (color: Color, text: String) {
         if busy { return (.orange, "Working…") }
+        if queued { return (.orange.opacity(0.5), "Queued") }
         if !place.supported { return (.red, "Not supported") }
         if place.done { return (.green, "Ready") }
         if !place.notStarted { return (.secondary, "Not finished") }

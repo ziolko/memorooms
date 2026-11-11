@@ -7,10 +7,19 @@ struct WorkingView: View {
     @EnvironmentObject var app: AppModel
     @EnvironmentObject var job: Job
     let place: Place
-    @State var details = false
+    @State var details = false                                                // the log instead of the frames on the left
     var body: some View {
         HStack(spacing: 0) {
-            FramesShow(place: place).frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            Group {
+                if details && started {
+                    DetailsView(place: place).font(.callout)
+                        .padding(.horizontal, 20).padding(.top, 84).padding(.bottom, 20)   // below “‹ My memories”
+                        .background(Color.black).environment(\.colorScheme, .dark)
+                } else {
+                    FramesShow(place: place)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                 .overlay(alignment: .top) {                                    // “‹ My memories” as in the memory preview (Preview.swift)
                     HStack { BackToMemories { app.reload(); app.screen = .home }; Spacer() }
                         .padding(.horizontal, 16).padding(.top, 34).padding(.bottom, 10)
@@ -20,6 +29,48 @@ struct WorkingView: View {
             // scrolling panel: expanded details don't enlarge the window
             GeometryReader { panel in ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 22) {
+                if waiting { waitingPanel } else { jobPanel }
+            }
+            .padding(32).frame(width: 400).frame(minHeight: panel.size.height, alignment: .top)
+            } }.frame(width: 400)
+            .background(Color(nsColor: .windowBackgroundColor))
+        }
+    }
+
+    /// Processing of this place is running or has run before (run.log): only then is there a log to show.
+    var started: Bool { (job.running && job.isFor(place)) || !place.notStarted }
+
+    /// Switches the left side between the frames and the log; shown once processing has started.
+    @ViewBuilder var detailsButton: some View {
+        if started {
+            Button { withAnimation(.easeInOut(duration: 0.15)) { details.toggle() } } label: {
+                Label(details ? "Hide details" : "Details", systemImage: details ? "photo" : "text.alignleft").contentShape(Rectangle())
+            }.buttonStyle(.plain).font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    /// Another memory is being created: this one can only wait in the queue (the job's steps and log belong to the other one).
+    var waiting: Bool { job.running && !job.isFor(place) }
+
+    @ViewBuilder var waitingPanel: some View {
+        let queued = app.isQueued(place)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(queued ? "In the queue" : place.notStarted ? "Ready to start" : "Not finished").font(.title.weight(.semibold))
+            Text(place.title).foregroundStyle(.secondary)
+        }
+        if place.narrowLens { LensNote() }
+        Text(queued ? "It starts by itself as soon as the memory being created now is done."
+                    : "Another memory is being created right now. Add this one to the queue and it starts by itself when that one is done.")
+            .fixedSize(horizontal: false, vertical: true)
+        HStack {
+            if queued { Button("Remove from Queue") { app.dequeue(place) } }
+            else { Button { app.enqueue(place) } label: { Label("Add to Queue", systemImage: "text.badge.plus") }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction) }
+        }
+        Spacer()
+        detailsButton
+    }
+
+    @ViewBuilder var jobPanel: some View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(job.problem?.title ?? "Creating your memory").font(.title.weight(.semibold))
                     Text(place.title).foregroundStyle(.secondary)
@@ -53,21 +104,7 @@ struct WorkingView: View {
                     }
                 }
                 Spacer()
-                // a button instead of DisclosureGroup: on macOS that one reacted only to the arrow and, with frequent refreshes during training,
-                // lost clicks; text in the secondary color looked disabled
-                Button { withAnimation(.easeInOut(duration: 0.15)) { details.toggle() } } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "chevron.right").rotationEffect(.degrees(details ? 90 : 0)).font(.caption.weight(.semibold))
-                        Text("Details")
-                        Spacer()
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain).font(.callout)
-                if details { DetailsView(place: place).font(.callout) }
-            }
-            .padding(32).frame(width: 400).frame(minHeight: panel.size.height, alignment: .top)
-            } }.frame(width: 400)
-            .background(Color(nsColor: .windowBackgroundColor))
-        }
+                detailsButton
     }
 
     /// Stages to list: a download stage (“models”, “sample”) is hidden when all its steps were skipped.
