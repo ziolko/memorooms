@@ -1,15 +1,48 @@
 # Memorooms
 
-You record a room with your iPhone, and the Mac turns it into a 3D place (gaussian splatting) you can walk around in.
+Memorooms is a free tool to create 3D view of the places that are close to your heart. It is meant for places you might 
+not be able to visit again in a few years, like a childhood bedroom, a flat you are moving out of, 
+or your grandparents' kitchen.
 
-| directory | what | build |
-|---|---|---|
-| `mac/` | Mac app (Swift, Metal, CoreML): the whole pipeline from a video or a folder of photos to a splat, receiving recordings from the iPhone, preview | `cd mac && ./make_app.sh` -> `mac/Memorooms.app` (development); `./release.sh` -> TestFlight / App Store |
-| `ios/` | iPhone app: recording (0.5×, LiDAR, IMU) and sending straight to the Mac, or sharing it as one `<session>.memorooms` file (AirDrop, Files) | `cd ios && xcodegen` + Xcode; TestFlight: `TEAM=<id> ./release.sh` |
-| `shared/` | Swift package `MemoroomsShared` used by both apps: the iPhone -> Mac peer protocol (`PeerProtocol`: Bonjour type, framing, header and reply) and the recording files (`RecordingInfo` = `recording.json`, `DepthFile` = `depth.bin`, `MotionFile` = `motion.json`; `RecordingPackage` = the `.memorooms` file: type `com.memorooms.recording`, a ZIP of the recording folder with the files sent over the network); tests with golden bytes of the old wire and file formats | built by both apps; tests: `shared/test.sh` (plain `swift test` works with Xcode selected; the script adds the swift-testing paths SwiftPM misses with only the Command Line Tools) |
+You can build the app from this repository, but the best way to get started is to download the app on iPhone 
+and Mac from the [App Store](https://www.example.com).  
 
-Recordings reach the Mac over the network (“+” › “From your iPhone” on the Mac) or as a `.memorooms` file shared from the iPhone's send sheet (“Share…”), which the Mac
-app imports (double-click, drop on the window, or “From a file…”) into the same place as a network receive.
+## How it works
 
-CoreML models (`mac/models/`, ~2.4 GB with compiled copies) are not in the repository: they are produced from local weights by the `mac/convert/*.py` scripts.
-Research work (Python, test data) lives separately in `~/projects/Memorooms`.
+1. Install the app on iPhone **and** Mac (available on App Store).
+1. Open Memorooms on iPhone and record a video of the room.
+1. Open Memorooms on Mac to load the video from iPhone and start processing it. 
+1. The Mac needs somewhere between ten minutes and an hour for one room to process the video.
+1. You can now walk around in the room on your computer.
+
+Everything happens locally, and it's free. It doesn't send your videos anywhere. The result is a 
+standard .ply file so you can backup it and open in any splat viewer. 
+
+## Status of this project
+This is something I've built mostly for myself. I am sharing it because the result is really nice,
+and I wish someone created it 10 years ago. This is not meant to be a commercial product. 
+The results are not perfect, but I will work to improve them further.
+
+## AI disclaimer
+
+I created Memorooms using Claude Code. Without AI, the project will simply not exist. 
+
+## Contributing
+
+Memorooms is developed by its author alone. Pull requests will not be merged.
+Issues and handled only by the author. This is mostly to avoid dealing with reviewing 
+low-quality PR's created by AI.
+
+Ideas, questions, and feedback are welcome: please star the repository and join our [Discord](https://discord.gg/a78rTbx2T).
+
+## License
+
+Copyright (C) 2026 Mateusz Zielinski
+
+Memorooms is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License,
+version 3, as published by the Free Software Foundation. It is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the
+full text.
+
+Parts of the camera tracking are ports of COLMAP (BSD 3-Clause) and VLFeat (BSD 2-Clause), and the depth model is Depth Anything 3
+(Apache 2.0); their notices are in the Mac app under Help › Licenses (`mac/Sources/Memorooms/App/Licenses.swift`).
