@@ -195,12 +195,13 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     /// Recording description fields that stay the same during a recording (captured on the main thread).
     private struct InfoBase: Sendable {
         let width: Int, height: Int, exposure: Double, iso: Float, wb: [Float], hasLidar: Bool, intrinsicsNote: String
-        let lidarToCamera: [Float]?, lidarToCameraFrom: String?
+        let lidarToCamera: [Float]?, lidarToCameraFrom: String?, globalToneSupported: Bool
     }
 
     private func infoBase(lidarToCamera: [Float]?, lidarToCameraFrom: String?) -> InfoBase {
         InfoBase(width: width, height: height, exposure: settings.exposure, iso: settings.iso, wb: settings.wb, hasLidar: lidar != nil,
-                 intrinsicsNote: intrinsicsNote, lidarToCamera: lidarToCamera, lidarToCameraFrom: lidarToCameraFrom)
+                 intrinsicsNote: intrinsicsNote, lidarToCamera: lidarToCamera, lidarToCameraFrom: lidarToCameraFrom,
+                 globalToneSupported: camera?.activeFormat.isGlobalToneMappingSupported ?? false)
     }
 
     private func makeInfo(base: InfoBase, rotation: Int, gravity: [Double], depthFrames: Int, frames: [RecordingInfo.Frame]) -> RecordingInfo {
@@ -208,10 +209,16 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let intrinsicsStatus = framesWithIntrinsics > 0
             ? "delivered (\(framesWithIntrinsics)/\(frames.count) frames)"
             : "missing (connection: \(base.intrinsicsNote))"
+        // tone mapping as the camera reported it frame by frame
+        let globalFrames = frames.filter { $0.globalTone == true }.count
+        let toneMapping = !base.globalToneSupported ? "local (the format has no global tone mapping)"
+            : globalFrames == frames.count ? "global"
+            : globalFrames == 0 ? (Self.globalToneMapping ? "local (the camera did not take the setting)" : "local") : "global in \(globalFrames) of \(frames.count) frames"
         return RecordingInfo(camera: Self.ultraWide != nil ? "ultrawide" : "wide", width: base.width, height: base.height, rotation: rotation,
                              gravity: gravity, exposure: base.exposure, iso: base.iso, whiteBalance: base.wb,
                              lidar: base.hasLidar ? "recorded" : Self.lidarNote, lidarToCamera: base.lidarToCamera,
-                             lidarToCameraFrom: base.lidarToCameraFrom, intrinsics: intrinsicsStatus, depthFrames: depthFrames, frames: frames)
+                             lidarToCameraFrom: base.lidarToCameraFrom, intrinsics: intrinsicsStatus, depthFrames: depthFrames, frames: frames,
+                             toneMapping: toneMapping)
     }
 
     /// While recording: every `snapshotEvery` s, recording.json and motion.json up to now (atomic replace), so a recording
@@ -477,6 +484,17 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     private var focusWaitStart = Date()
 
+    /// One tone curve for the whole frame instead of the default local adaptive ones: those change the brightness of parts of the
+    /// picture with what is in the frame even under locked exposure (the same surface comes out darker from afar than up close, a
+    /// mirror's content darker than the room it shows). The global curve still follows the scene over time, but equally for every
+    /// pixel of a frame. The camera drops the setting when its input is added to a session or its format changes, so it is set with
+    /// the session running: when locking and on every re-lock. The device must be locked for configuration.
+    private static func useGlobalToneMapping(_ device: AVCaptureDevice) {
+        if globalToneMapping && device.activeFormat.isGlobalToneMappingSupported { device.isGlobalToneMappingEnabled = true }
+    }
+    /// Whether recordings use the global tone curve; off leaves the camera's default local tone mapping (recording.json says which).
+    static let globalToneMapping = true
+
     /// Fixed focus and white balance, short exposure time, ISO set so brightness stays the same; recording starts when the camera
     /// confirms the new settings (completionHandler).
     private func lockCamera() {
@@ -508,6 +526,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 guard let self else { return }
                 DispatchQueue.main.async { self.beginRecording(dark: self.lockDark) }
             }
+            Self.useGlobalToneMapping(device)
             device.unlockForConfiguration()
             lockTries += 1
             lock.withLock { confirmFrames = 0 }
@@ -548,6 +567,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             }
             if device.isLockingFocusWithCustomLensPositionSupported { device.setFocusModeLocked(lensPosition: target.lens) }
             device.setExposureModeCustom(duration: target.duration, iso: target.iso, completionHandler: nil)
+            Self.useGlobalToneMapping(device)
             device.unlockForConfiguration()
         }
     }
@@ -629,8 +649,11 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
         let exif = CMGetAttachment(sampleBuffer, key: kCGImagePropertyExifDictionary, attachmentModeOut: nil) as? [String: Any]
         let exposure = exif?[kCGImagePropertyExifExposureTime as String] as? Double
+        let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue
+        let brightness = exif?[kCGImagePropertyExifBrightnessValue as String] as? Double
+        let globalTone = (connection.inputPorts.first?.input as? AVCaptureDeviceInput)?.device.isGlobalToneMappingEnabled
         frameWritten(.init(i: 0, t: frameTime.seconds, fx: intrinsics?[0], fy: intrinsics?[5], cx: intrinsics?[8], cy: intrinsics?[9],
-                           exposure: exposure))
+                           exposure: exposure, iso: iso, brightness: brightness, globalTone: globalTone))
         if let exposure { checkLock(exposure, frameTime.seconds) }
     }
 

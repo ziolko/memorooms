@@ -49,6 +49,10 @@ final class Trainer {
     /// map does not remove; it shows up as color blotches on uniform walls from off-trajectory views.
     /// A finer map (e.g. 12×9 from step 0) lowers the training loss but absorbs frame appearance: the model without the map deviates from
     /// the photos more and the blotches on walls stay - hence a coarse 4×3 map from step GM_START.
+    /// Every frame also has a gain known before training, from the brightness of its COLMAP points (session/gains.json,
+    /// FrameGains.swift; 0 without it), applied from the first step; the map holds what is left beyond it. A recording made with the
+    /// camera's global tone mapping differs between frames by that gain alone - one curve for the whole frame - so it is trained
+    /// without the map; the map is for recordings with the default local tone mapping, which also changes across the frame.
     static let GX = 4, GY = 3, GC = 3, GM_START = 2000, GM_BLEND: Float = 0.5, GM_SHRINK: Float = 0.8, GM_MAX: Float = 0.25
 
     /// Kernels/train.metal with the gain map size as #defines.
@@ -64,6 +68,7 @@ final class Trainer {
     static let LR_VIG: Float = 1e-3
     var vig: [Float] = [0, 0], vigM: [Float] = [0, 0], vigV: [Float] = [0, 0]   // vignetting: a, b and Adam state (CPU, 2 parameters)
     var gmap = [Float]()                                                        // frame gain maps: frame × GY·GX (log multiplier)
+    var frameGain = [Float](), useMap = true                                    // known log gain per frame; whether the maps are fitted (see GX)
 
     let gpu = GPU.shared
     var model: Gaussians
@@ -157,7 +162,7 @@ final class Trainer {
         let gcf = buf("gcf", 36 * nm)
         let dX = buf("dX", 12 * npx)
         let gi = buf("gi", nt * 256 * F * 4), gz = buf("gz", nt * 256 * 32), gT = buf("gT", nt * 256 * 4)
-        let vg: [Float] = [vig[0], vig[1], K[2], K[3]], NG = Trainer.GX * Trainer.GY, fitMap = it >= Trainer.GM_START
+        let vg: [Float] = [vig[0], vig[1], K[2], K[3]], NG = Trainer.GX * Trainer.GY, fitMap = useMap && it >= Trainer.GM_START
         gpu.batch { cb in
             gpu.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, zc, imax], cmd: cb)
             if fitMap { gpu.run("gfit", npx, [out, gt8, mb, acc, Int32(W), Int32(H), Int32(tw), vg], cmd: cb) }
@@ -167,7 +172,8 @@ final class Trainer {
             let sums = acc.floats(16 + 4 * NG), cellPx = Float(npx) / Float(NG)
             for cell in 0..<NG { for ch in 0..<Trainer.GC {
                 let cnt = sums[16 + 3 * NG + cell]
-                let fit: Float = cnt > 0.05 * cellPx ? sums[16 + 3 * cell + ch] / cnt : 0, i = frame * NC + 3 * cell + ch
+                // the measurement is the whole gain; the map keeps its part beyond the frame's known gain
+                let fit: Float = cnt > 0.05 * cellPx ? sums[16 + 3 * cell + ch] / cnt - frameGain[frame] : 0, i = frame * NC + 3 * cell + ch
                 let blended = (1 - Trainer.GM_BLEND) * gmap[i] + Trainer.GM_BLEND * Trainer.GM_SHRINK * fit
                 gmap[i] = min(max(blended, -Trainer.GM_MAX), Trainer.GM_MAX)
             } }
@@ -178,7 +184,7 @@ final class Trainer {
             for j in 0..<NC { mean[j] /= Float(max(nf, 1)) }
             for f in 0..<nf { for j in 0..<NC { gmap[f * NC + j] -= mean[j] } }
         }
-        let gm = Array(gmap[(frame * NC)..<(frame * NC + NC)])
+        let gm = gmap[(frame * NC)..<(frame * NC + NC)].map { $0 + frameGain[frame] }
         gpu.batch { cb in
             gpu.run("prep", npx, [out, T, gt8, mb, X, Y, Mf, acc, Int32(W), Int32(H), Int32(tw), vg, gm], cmd: cb)
         }
@@ -289,6 +295,11 @@ final class Trainer {
                                   win: max(3, Int(Double(Trainer.RANGE_WIN) * Double(Trainer.W) / 640) | 1))
         print("training frames \(train.count); frame data prepared in the background")
         gmap = [Float](repeating: 0, count: cams.count * Trainer.GX * Trainer.GY * Trainer.GC)
+        frameGain = [Float](repeating: 0, count: cams.count)
+        if let saved = FrameGains.load(files.sessionGains), saved.gains.count == cams.count {
+            frameGain = saved.gains; useMap = !saved.globalToneMapping
+            print("frame gains: \(saved.gains.count) from the session; tone mapping \(saved.globalToneMapping ? "global: no gain maps" : "local: gain maps on top")")
+        }
         var tp = Date(); var l1s: Float = 0, sss: Float = 0, pls: Float = 0
         for it in 1...steps {
             let frame = schedule[it - 1]

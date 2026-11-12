@@ -7,7 +7,9 @@
 // - tex/ 640×480 (depth, init), frames/ = links to 1920×1440 frames (training), masks/ 640×480 (255 = pixel used),
 //   points.json: the image's COLMAP points in tex pixels with depth in meters (closer than 10 cm = bad point);
 // - K in tex pixels with the pixel-center convention (cx - 1) · 640 / 1920.
-// Writes <place>/session/{index.json, tex/, frames/, masks/, points.json, world.json (COLMAP -> session world, for step 6)}.
+// - gains.json: log brightness gain of every frame against the others, from the COLMAP points' brightness, and whether the
+//   recording used the camera's global tone mapping (FrameGains.swift);
+// Writes <place>/session/{index.json, tex/, frames/, masks/, points.json, gains.json, world.json (COLMAP -> session world, for step 6)}.
 // Plane RANSAC with the SplitMix64 generator (deterministic sample sequence, points in identifier order).
 import Foundation
 import MemoroomsShared
@@ -113,7 +115,7 @@ enum Session {
         var done = Set((try? String(contentsOfFile: donePath, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? [])
         let doneLog = try FileHandle(forWritingTo: URL(fileURLWithPath: donePath)); defer { try? doneLog.close() }
         try JSONEncoder().encode(World(A: [[A[0], A[1], A[2]], [A[3], A[4], A[5]], [A[6], A[7], A[8]]], s: s, C0: Mat3.array(C0))).write(to: URL(fileURLWithPath: files.sessionWorld))
-        var out = [Img](), pts = [String: [[Double]]]()
+        var out = [Img](), pts = [String: [[Double]]](), brightness = [FrameGains.Sample]()
         for (imageNo, (k, im)) in images.enumerated() {
             let name = String(format: "img_%05d", imageNo), f = frames[k], R = Rs[imageNo]
             let Rw = Mat3.mulAcc(A, Mat3.tr(R)), Cw = Mat3.smul(Mat3.mulv(A, Mat3.sub(Cs[imageNo], C0)), s)
@@ -128,7 +130,8 @@ enum Session {
                 try frame.writeJPEG(framePath + ".tmp.jpg"); _ = try fm.replaceItemAt(URL(fileURLWithPath: framePath), withItemAt: URL(fileURLWithPath: framePath + ".tmp.jpg"))
                 done.insert(f.file); doneLog.seekToEndOfFile(); doneLog.write(Data((f.file + "\n").utf8))
             }
-            try frame.shrink(video.width / TW).writeJPEG(files.sessionTex(name))
+            let tex = frame.shrink(video.width / TW)
+            try tex.writeJPEG(files.sessionTex(name))
             if (try? fm.destinationOfSymbolicLink(atPath: link)) == nil {
                 try fm.createSymbolicLink(atPath: link, withDestinationPath: URL(fileURLWithPath: framePath).standardizedFileURL.path)
             }
@@ -142,6 +145,18 @@ enum Session {
                 if u >= 0 && u < Double(TW) && v >= 0 && v < Double(TH) && z > 0.1 { imagePts.append([u, v, z].map { ($0 * 1e4).rounded() / 1e4 }) }
             }
             if !imagePts.isEmpty { pts["\(name).jpg"] = imagePts }
+            // brightness of the image's COLMAP points (5×5 pixels of the tex image, unmasked, neither nearly black nor nearly white)
+            for (i, point) in im.pid.enumerated() where point >= 0 && m.points[point] != nil {
+                let u = Int(((im.xy[i].0 - 1) * texScale).rounded()), v = Int(((im.xy[i].1 - 1) * texScale).rounded())
+                guard u >= 2, v >= 2, u < tex.w - 2, v < tex.h - 2, undistMask.px[v * undistMask.w + u] != 0 else { continue }
+                var sum = 0.0
+                for dy in -2...2 { for dx in -2...2 {
+                    let o = ((v + dy) * tex.w + u + dx) * 3
+                    sum += 0.114 * Double(tex.px[o]) + 0.587 * Double(tex.px[o + 1]) + 0.299 * Double(tex.px[o + 2])
+                } }
+                let luminance = sum / (25 * 255)
+                if luminance > 0.06 && luminance < 0.94 { brightness.append(.init(image: imageNo, point: Int(point), value: Float(log(luminance)))) }
+            }
             if imageNo % 20 == 0 { Progress.report(Double(imageNo) / Double(images.count)) }
             if imageNo % 500 == 0 { print("\(imageNo)/\(images.count)") }
         }
@@ -149,6 +164,10 @@ enum Session {
         try JSONEncoder().encode(Index(tex: [TW, TH], K: [p[0] * texScale, p[0] * texScale, (p[1] - 1) * texScale, (p[2] - 1) * texScale], images: out))
             .write(to: URL(fileURLWithPath: files.sessionIndex))
         try JSONSerialization.data(withJSONObject: pts).write(to: URL(fileURLWithPath: files.sessionPoints))
+        let globalToneMapping = FrameGains.recordedWithGlobalToneMapping(placeDir: placeDir)
+        try JSONEncoder().encode(FrameGains.Saved(globalToneMapping: globalToneMapping, gains: FrameGains.solve(images: out.count, samples: brightness)))
+            .write(to: URL(fileURLWithPath: files.sessionGains))
+        print("tone mapping of the recording: \(globalToneMapping ? "global" : "local")")
         var path = 0.0
         for i in 1..<out.count { let a = out[i - 1].c2w, b = out[i].c2w; path += Mat3.norm((b[3] - a[3], b[7] - a[7], b[11] - a[11])) }
         print(String(format: "DONE: session %@: %d frames, path %.1f m, median points per image %.0f", sessionDir, out.count, path, median(pts.values.map { Double($0.count) })))

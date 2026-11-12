@@ -56,6 +56,7 @@ struct PlaceFiles {
     var sessionPoints: String { "\(dir)/session/points.json" }
     var goodFrames: String { "\(dir)/session/good_frames.json" }              // Split.GoodFrames
     var splitJSON: String { "\(dir)/session/split.json" }
+    var sessionGains: String { "\(dir)/session/gains.json" }                 // FrameGains.Saved: log brightness gain per session frame, tone mapping mode
     var sessionFramesDir: String { "\(dir)/session/frames" }
     var sessionTexDir: String { "\(dir)/session/tex" }
     var sessionMasksDir: String { "\(dir)/session/masks" }
