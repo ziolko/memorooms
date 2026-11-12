@@ -5,7 +5,7 @@ not be able to visit again in a few years, like a childhood bedroom, a flat you 
 or your grandparents' kitchen.
 
 You can build the app from this repository, but the best way to get started is to download the app on iPhone 
-and Mac from the [App Store](https://www.example.com).  
+and Mac from the [App Store](https://apps.apple.com/us/app/memorooms/id6832334198).  
 
 ## How it works
 
