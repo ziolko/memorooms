@@ -17,7 +17,6 @@ and Mac from the [App Store](https://apps.apple.com/us/app/memorooms/id683233419
 
 Everything happens locally, and it's free. It doesn't send your videos anywhere. The result is a 
 standard .ply file so you can backup it and open in any splat viewer. 
-See the [privacy policy](PRIVACY.md) for the details.
 
 ## Status of this project
 This is something I've built mostly for myself. I am sharing it because the result is really nice,
