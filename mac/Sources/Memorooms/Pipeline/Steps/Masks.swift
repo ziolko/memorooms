@@ -3,7 +3,9 @@
 //   SHARP_Q over ±1 s) - frames blurred by rotation are dropped;
 // - person mask: Apple Vision person segmentation (VNGeneratePersonSegmentationRequest, accurate) on the 640×480 bicubic frame turned
 //   upright (up_cam), matte >= 0.5, mapped back to the sensor orientation and dilated by a DIL px ellipse; padding bands are cut out
-//   too. Mirrors are not cut out.
+//   too. Mirrors are not cut out;
+// - person scan: when a person is found in more than SCAN_SHARE of the keyframes, the person is what the recording is of - the
+//   person masks are dropped and only the padding bands stay cut out.
 // Writes <place>/keyframes.json ({"key": [...]}), <place>/masks/f_<n>.png (640×480, 255 = pixel used).
 import CoreGraphics
 import CoreML
@@ -20,6 +22,9 @@ enum Masks {
         return (max(1, Int((rate / KEYFRAME_RATE).rounded())), max(1, Int((rate * WIN_S).rounded())))
     }
     static let THR = 0.5, DIL = 19
+    /// A keyframe shows a person when the segmentation covers at least PERSON_MIN of it; a recording with a person in more than
+    /// SCAN_SHARE of its keyframes is a scan of that person.
+    static let PERSON_MIN = 0.01, SCAN_SHARE = 0.9
     /// All frames are keyframes, no selection: explicitly in place.json ("allFrames": Zip-NeRF examples, photo folders) or the source
     /// is a photo folder - instead of relying on the frame rate (5 fps gives step 1 only by accident; a video made from photos at 8 fps would lose half).
     static func allFrames(_ placeDir: String, _ video: Frames.Video) -> Bool {
@@ -145,10 +150,11 @@ enum Masks {
         let valid = try Image8.read(files.validPNG, channels: 1)
         var isBand = [Bool](repeating: false, count: 640 * 480)                 // nearest neighbor: pixel (3x, 3y)
         for y in 0..<480 { for x in 0..<640 { isBand[y * 640 + x] = valid.px[(y * valid.h / 480) * valid.w + x * valid.w / 640] < 128 } }
-        let t0 = Date(); var maskedShareSum = 0.0
+        let t0 = Date(); var maskedShareSum = 0.0, withPerson = 0
         for (n, k) in key.enumerated() {
             let im = try Image8.read(files.frame(frames[k].file))
             let person = try autoreleasepool { try personMask(Resample.resize(im, 640, 480, .bicubic), up: video.up_cam) }
+            if Double(person.filter { $0 }.count) >= PERSON_MIN * Double(640 * 480) { withPerson += 1 }
             var masked = dilate(person, 640, 480, DIL)
             for i in 0..<(640 * 480) where isBand[i] { masked[i] = true }
             var o = Image8(w: 640, h: 480, c: 1)
@@ -158,10 +164,19 @@ enum Masks {
             if n % 20 == 0 { Progress.report(Double(n) / Double(key.count)) }
             if n % 500 == 0 { print("\(n)/\(key.count); \(Int(Date().timeIntervalSince(t0))) s") }
         }
+        let personScan = Double(withPerson) > SCAN_SHARE * Double(key.count)
+        if personScan {                                                         // the same mask for every keyframe: the bands alone
+            var bands = Image8(w: 640, h: 480, c: 1)
+            for i in 0..<(640 * 480) { bands.px[i] = isBand[i] ? 0 : 255 }
+            for k in key { try bands.write(files.mask(frames[k].file)) }
+            maskedShareSum = Double(isBand.filter { $0 }.count) / Double(640 * 480) * Double(key.count)
+        }
+        print(String(format: "a person in %d of %d keyframes (%.0f %%): %@", withPerson, key.count, Double(withPerson) / Double(max(key.count, 1)) * 100,
+                     personScan ? "a person scan - person masks dropped" : "person masks kept"))
         // non-key frames are not needed in later steps (COLMAP, session, depth, training, slideshow) - deleted (disk space)
         let keep = Set(key.map { frames[$0].file }); var freed = 0
         for f in frames where !keep.contains(f.file) { if (try? FileManager.default.removeItem(atPath: files.frame(f.file))) != nil { freed += 1 } }
-        print(String(format: "DONE: mask (person + bands) on average %.1f %% of frame; deleted non-key frames: %d; %.0f s", maskedShareSum / Double(key.count) * 100,
+        print(String(format: "DONE: mask (\(personScan ? "bands only" : "person + bands")) on average %.1f %% of frame; deleted non-key frames: %d; %.0f s", maskedShareSum / Double(key.count) * 100,
                      freed, Date().timeIntervalSince(t0)))
     }
 }

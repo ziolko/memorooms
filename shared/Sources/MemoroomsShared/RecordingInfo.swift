@@ -44,6 +44,7 @@ public struct RecordingInfo: Codable, Sendable {
     public var rotation: Int?                   // display rotation (°, as in the file) from gravity at start
     public var gravity: [Double]?               // gravity in the phone's frame at start (CoreMotion)
     public var exposure: Double?, iso: Double?, whiteBalance: [Double]?   // locked settings
+    public var flicker: String?                 // the light check before recording: band strength per exposure tried and the exposure used
     public var toneMapping: String?             // the camera's tone mapping over the recording's frames: "global" (one curve per frame), "local" with the reason, or the share of global frames
     public var lidar: String?                   // "recorded" or the reason it is missing
     public var lidarToCamera: [Double]?         // 4×3 matrix (column-major) LiDAR -> recording camera, if iOS provides it
@@ -54,15 +55,15 @@ public struct RecordingInfo: Codable, Sendable {
 
     public init(camera: String, width: Int, height: Int, rotation: Int, gravity: [Double], exposure: Double, iso: Float, whiteBalance: [Float],
                 lidar: String, lidarToCamera: [Float]?, lidarToCameraFrom: String? = nil, intrinsics: String? = nil, depthFrames: Int, frames: [Frame],
-                toneMapping: String? = nil) {
+                toneMapping: String? = nil, flicker: String? = nil) {
         self.camera = camera; self.width = width; self.height = height; self.rotation = rotation; self.gravity = gravity
         self.exposure = exposure; self.iso = Double(iso); self.whiteBalance = whiteBalance.map(Double.init)
         self.lidar = lidar; self.lidarToCamera = lidarToCamera?.map(Double.init); self.lidarToCameraFrom = lidarToCameraFrom
-        self.intrinsics = intrinsics; self.depthFrames = depthFrames; self.frames = frames; self.toneMapping = toneMapping
+        self.intrinsics = intrinsics; self.depthFrames = depthFrames; self.frames = frames; self.toneMapping = toneMapping; self.flicker = flicker
     }
 
     enum CodingKeys: String, CodingKey {
-        case camera, width, height, rotation, gravity, exposure, iso, whiteBalance, toneMapping, lidar, lidarToCamera, lidarToCameraFrom, intrinsics, depthFrames, frames
+        case camera, width, height, rotation, gravity, exposure, iso, whiteBalance, toneMapping, flicker, lidar, lidarToCamera, lidarToCameraFrom, intrinsics, depthFrames, frames
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -75,6 +76,7 @@ public struct RecordingInfo: Codable, Sendable {
         try c.encodeIfPresent(iso.map(Float.init), forKey: .iso)
         try c.encodeIfPresent(whiteBalance?.map(Float.init), forKey: .whiteBalance)
         try c.encodeIfPresent(toneMapping, forKey: .toneMapping)
+        try c.encodeIfPresent(flicker, forKey: .flicker)
         try c.encodeIfPresent(lidar, forKey: .lidar)
         try c.encodeIfPresent(lidarToCamera?.map(Float.init), forKey: .lidarToCamera)
         try c.encodeIfPresent(lidarToCameraFrom, forKey: .lidarToCameraFrom)
