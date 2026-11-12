@@ -12,11 +12,13 @@ and Mac from the [App Store](https://apps.apple.com/us/app/memorooms/id683233419
 1. Install the app on iPhone **and** Mac (available on App Store).
 1. Open Memorooms on iPhone and record a video of the room.
 1. Open Memorooms on Mac to load the video from iPhone and start processing it. 
-1. The Mac needs somewhere between ten minutes and an hour for one room to process the video.
+1. A fast Mac needs somewhere between ten minutes and an hour to process the video of one room. A slower one takes longer.
 1. You can now walk around in the room on your computer.
 
 Everything happens locally, and it's free. It doesn't send your videos anywhere. The result is a 
 standard .ply file so you can backup it and open in any splat viewer. 
+
+You need a Mac with Apple silicon, ideally with 16 GB of memory or more.
 
 ## Status of this project
 This is something I've built mostly for myself. I am sharing it because the result is really nice,
