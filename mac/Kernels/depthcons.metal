@@ -1,6 +1,24 @@
 #include <metal_stdlib>
 using namespace metal;
-struct P { int W, H, GW, GH; float fx, fy, cx, cy, sc, sp, gate; };
+struct P { int W, H, GW, GH; float fx, fy, cx, cy, sc, sp, gate, off; };
+
+// Depth of frame f at map position (u, v); map pixel x holds the depth sampled at x + p.off. Bilinear between the 4 surrounding samples,
+// with derivatives w.r.t. u, v (0 when clamped). Where a sample is missing or the samples differ by more than EDGE (a depth edge):
+// the nearest sample, zero derivatives. 0 = no depth.
+constant float EDGE = 1.1f;
+inline float depthAt(device const float* Z, constant P& p, int f, float u, float v, thread float& du, thread float& dv) {
+    float x = u - p.off, y = v - p.off;
+    int x0 = clamp(int(floor(x)), 0, p.W - 2), y0 = clamp(int(floor(y)), 0, p.H - 2);
+    float ax0 = x - x0, ay0 = y - y0, ax = saturate(ax0), ay = saturate(ay0);
+    device const float* z = Z + (f * p.H + y0) * p.W + x0;
+    float z00 = z[0], z10 = z[1], z01 = z[p.W], z11 = z[p.W + 1];
+    float lo = min(min(z00, z10), min(z01, z11)), hi = max(max(z00, z10), max(z01, z11));
+    du = 0; dv = 0;
+    if (lo <= 0 || hi > EDGE * lo) return ay < 0.5f ? (ax < 0.5f ? z00 : z10) : (ax < 0.5f ? z01 : z11);
+    if (ax0 == ax) du = (1 - ay) * (z10 - z00) + ay * (z11 - z01);
+    if (ay0 == ay) dv = (1 - ax) * (z01 - z00) + ax * (z11 - z10);
+    return (1 - ax) * (1 - ay) * z00 + ax * (1 - ay) * z10 + (1 - ax) * ay * z01 + ax * ay * z11;
+}
 
 // c_f(u, v): grid f, u, v in map pixels; weights and indices of 4 nodes, derivatives w.r.t. u, v (0 when clamped)
 inline float field(device const float* G, constant P& p, int f, float u, float v, thread int* id, thread float* w, thread float& du, thread float& dv) {
@@ -17,14 +35,15 @@ inline float field(device const float* G, constant P& p, int f, float u, float v
     return w[0] * g0 + w[1] * g1 + w[2] * g2 + w[3] * g3;
 }
 
-// pair (i, j, p): residual r, ok; mode 1: gradient into grids (unnormalized), loss sum and ok count
+// pair (i, j, p); mode 0: residual r and outcome (1 = used, 2 = outside frame j, 3 = no depth in j, 4 = behind j's surface by more than
+// the gate, 5 = in front of it by more than the gate); mode 1: gradient into grids (unnormalized), loss sum and count of used samples
 kernel void pairs(device const int* S [[buffer(0)]], device const float* Z [[buffer(1)]], device const float* G [[buffer(2)]],
                   device const float* M [[buffer(3)]], device const float* Mi [[buffer(4)]], constant P& p [[buffer(5)]],
                   device float* R [[buffer(6)]], device uchar* OK [[buffer(7)]], device atomic_float* dG [[buffer(8)]],
                   device atomic_float* acc [[buffer(9)]], constant int& mode [[buffer(10)]], uint s [[thread_position_in_grid]]) {
     int i = S[3 * s], j = S[3 * s + 1], pixel = S[3 * s + 2];
     int WH = p.W * p.H;
-    float vi = float(pixel / p.W) + 0.5f, ui = float(pixel % p.W) + 0.5f;
+    float vi = float(pixel / p.W) + p.off, ui = float(pixel % p.W) + p.off;
     int idi[4]; float wi[4]; float dui, dvi;
     float fi = field(G, p, i, ui, vi, idi, wi, dui, dvi);
     float zi = Z[i * WH + pixel] * exp(fi);
@@ -36,24 +55,23 @@ kernel void pairs(device const int* S [[buffer(0)]], device const float* Z [[buf
     float3 Y = float3(n[0] * xw.x + n[1] * xw.y + n[2] * xw.z + n[3], n[4] * xw.x + n[5] * xw.y + n[6] * xw.z + n[7], n[8] * xw.x + n[9] * xw.y + n[10] * xw.z + n[11]);
     float q = Y.z, qc = max(q, 1e-3f);
     float u2 = p.fx * Y.x / qc + p.cx, v2 = p.fy * Y.y / qc + p.cy;
-    bool ok = (q > 0.1f) && (u2 >= 0) && (u2 < p.W) && (v2 >= 0) && (v2 < p.H);
-    int hitPixel = int(clamp(v2, 0.0f, float(p.H - 1))) * p.W + int(clamp(u2, 0.0f, float(p.W - 1)));
-    float rawZj = Z[j * WH + hitPixel]; ok = ok && rawZj > 0;
+    bool inFrame = (q > 0.1f) && (u2 >= 0) && (u2 < p.W) && (v2 >= 0) && (v2 < p.H);
     float uc = clamp(u2, 0.0f, p.W - 1e-3f), vc = clamp(v2, 0.0f, p.H - 1e-3f);
+    float dzu, dzv; float rawZj = depthAt(Z, p, j, uc, vc, dzu, dzv);
     int idj[4]; float wj[4]; float duj, dvj;
     float fj = field(G, p, j, uc, vc, idj, wj, duj, dvj);
     float zj = rawZj * exp(fj);
     float r = log(qc) - log(max(zj, 1e-3f));
-    ok = ok && fabs(r) < p.gate;
-    if (mode == 0) { R[s] = r; OK[s] = ok ? 1 : 0; return; }
-    if (!ok) return;
+    uchar outcome = !inFrame ? 2 : rawZj <= 0 ? 3 : r >= p.gate ? 4 : r <= -p.gate ? 5 : 1;
+    if (mode == 0) { R[s] = r; OK[s] = outcome; return; }
+    if (outcome != 1) return;
     atomic_fetch_add_explicit(&acc[0], log(1 + (r / p.sc) * (r / p.sc)), memory_order_relaxed);
     atomic_fetch_add_explicit(&acc[1], 1.0f, memory_order_relaxed);
     float g = 2 * r / (p.sc * p.sc + r * r);
-    // dr/dzi: log q and the position of the hit pixel in j (u2, v2 via q and Y)
+    // dr/dzi: log q and the position of the hit pixel in j (u2, v2 via q and Y), which moves both j's depth and j's correction
     float du2 = (u2 >= 0 && u2 <= p.W - 1e-3f) ? p.fx * (A.x * q - Y.x * A.z) / (q * q) : 0;
     float dv2 = (v2 >= 0 && v2 <= p.H - 1e-3f) ? p.fy * (A.y * q - Y.y * A.z) / (q * q) : 0;
-    float dfj_dzi = duj * du2 + dvj * dv2;
+    float dfj_dzi = duj * du2 + dvj * dv2 + (dzu * du2 + dzv * dv2) / rawZj;
     bool zjClamped = zj <= 1e-3f;
     float drdzi = A.z / q - (zjClamped ? 0 : dfj_dzi);
     float gi = g * drdzi * zi;
@@ -67,8 +85,7 @@ kernel void points(device const int* F [[buffer(0)]], device const float* U [[bu
                    device atomic_float* dG [[buffer(9)]], device atomic_float* acc [[buffer(10)]], constant int& mode [[buffer(11)]],
                    uint s [[thread_position_in_grid]]) {
     int f = F[s]; float u = U[s], v = V[s];
-    int pixel = int(clamp(v, 0.0f, float(p.H - 1))) * p.W + int(clamp(u, 0.0f, float(p.W - 1)));
-    float zz = Z[f * p.W * p.H + pixel]; bool ok = zz > 0;
+    float dzu, dzv; float zz = depthAt(Z, p, f, u, v, dzu, dzv); bool ok = zz > 0;
     int id[4]; float w[4]; float du, dv;
     float fv = field(G, p, f, u, v, id, w, du, dv);
     float x = zz * exp(fv); float r = log(max(x, 1e-3f)) - log(PZ[s]);

@@ -57,14 +57,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
 
-    /// Quitting during processing: a prompt; “Quit” stops the run cleanly (like Pause - finished steps are kept,
+    /// Quitting during processing: a prompt; “Quit” stops the run cleanly (like Stop - finished steps are kept,
     /// “Continue” after relaunch finishes the rest) and only then quits the app (after 10 s at most).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
             guard let app, app.job.running else { return .terminateNow }
             let alert = NSAlert()
             alert.messageText = "A memory is being created"
-            alert.informativeText = "If you quit now, “\(app.job.title)” stops. Everything finished so far is kept, and you can continue it the next time you open Memorooms."
+            alert.informativeText = "If you quit now, “\(app.job.title)” stops. \(Job.stopWarning)"
             alert.addButton(withTitle: "Keep Working"); alert.addButton(withTitle: "Quit")
             guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
             var replied = false

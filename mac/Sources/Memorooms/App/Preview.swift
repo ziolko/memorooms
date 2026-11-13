@@ -209,8 +209,11 @@ import SwiftUI
     func render() { needsRender = true }
 
     /// Screen frame: render if the camera changed (window texture, no CPU); resolution = view size in points.
+    /// Not while the window is hidden (covered, minimized, display asleep): a frame presented then may never reach the screen, and with
+    /// nothing changing afterwards the view would stay black. The pending frame is drawn once the window shows (MetalView.V asks again).
     func draw(_ view: MTKView) {
-        guard needsRender, let renderer = live, let model, let drawable = view.currentDrawable else { return }
+        guard needsRender, view.window?.occlusionState.contains(.visible) == true else { return }
+        guard let renderer = live, let model, let drawable = view.currentDrawable else { return }
         needsRender = false
         // world-to-camera rotation R (rows: camera x = right, y = down, z = forward) and translation t = -R·C
         let (forward, right) = axes()
@@ -258,6 +261,24 @@ struct MetalView: NSViewRepresentable {
         override func setFrameSize(_ size: NSSize) {
             super.setFrameSize(size)
             drawableSize = CGSize(width: max(16, size.width.rounded()), height: max(16, size.height.rounded()))   // 1 pixel per point
+            (delegate as? Coord)?.preview.render()
+        }
+        /// The view draws only when the camera changes, so whatever can drop the frame on screen asks for a new one: the window showing
+        /// again (uncovered, unminimized, another screen), the app coming forward, the display waking.
+        private var observers = [(NotificationCenter, NSObjectProtocol)]()
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            for (center, token) in observers { center.removeObserver(token) }
+            observers = []
+            guard let window else { return }
+            let redraw: @Sendable (Notification) -> Void = { [weak self] _ in MainActor.assumeIsolated { (self?.delegate as? Coord)?.preview.render() } }
+            func observe(_ center: NotificationCenter, _ name: Notification.Name, _ object: Any?) {
+                observers.append((center, center.addObserver(forName: name, object: object, queue: .main, using: redraw)))
+            }
+            observe(.default, NSWindow.didChangeOcclusionStateNotification, window)
+            observe(.default, NSWindow.didChangeScreenNotification, window)
+            observe(.default, NSApplication.didBecomeActiveNotification, nil)
+            observe(NSWorkspace.shared.notificationCenter, NSWorkspace.screensDidWakeNotification, nil)
             (delegate as? Coord)?.preview.render()
         }
     }

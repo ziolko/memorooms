@@ -8,6 +8,7 @@ struct WorkingView: View {
     @EnvironmentObject var job: Job
     let place: Place
     @State var details = false                                                // the log instead of the frames on the left
+    @State var confirmingStop = false
     var body: some View {
         HStack(spacing: 0) {
             Group {
@@ -59,6 +60,7 @@ struct WorkingView: View {
             Text(place.title).foregroundStyle(.secondary)
         }
         if place.narrowLens { LensNote() }
+        if MemoryNote.needed { MemoryNote() }
         Text(queued ? "It starts by itself as soon as the memory being created now is done."
                     : "Another memory is being created right now. Add this one to the queue and it starts by itself when that one is done.")
             .fixedSize(horizontal: false, vertical: true)
@@ -79,6 +81,7 @@ struct WorkingView: View {
                     ForEach(visibleStages, id: \.title) { stage in StageRow(stage: stage) }
                 }
                 if place.narrowLens { LensNote() }
+                if MemoryNote.needed { MemoryNote() }
                 if !job.running && !ModelStore.ready { ModelsNote() }               // before the first run
                 if let problem = job.problem {
                     Text(problem.advice).fixedSize(horizontal: false, vertical: true)
@@ -93,14 +96,15 @@ struct WorkingView: View {
                         .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                     }
                 } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ProgressView(value: job.overall).controlSize(.large)
-                        Text(timeLeftText).foregroundStyle(.secondary).monospacedDigit()
-                    }
+                    Text(timeLeftText).foregroundStyle(.secondary).monospacedDigit()
                     Text("You can keep using your Mac. We'll let you know when your memory is ready.").font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Button("Pause") { job.stop() }
+                        Button("Stop…") { confirmingStop = true }                // with confirmation: the interrupted part is redone
+                            .confirmationDialog("Stop making this memory?", isPresented: $confirmingStop) {
+                                Button("Stop", role: .destructive) { job.stop() }
+                                Button("Keep Working", role: .cancel) {}
+                            } message: { Text(Job.stopWarning) }
                     }
                 }
                 Spacer()
@@ -138,7 +142,19 @@ struct ModelsNote: View {
 struct LensNote: View {
     var body: some View {
         Label { Text(Place.narrowNote).font(.callout).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "camera.aperture").foregroundStyle(.orange) }
-            .padding(12).background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.12)))
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.12)))
+    }
+}
+
+/// Warning on a Mac with less than 16 GB of RAM: processing may run out of it.
+struct MemoryNote: View {
+    static let needed: Bool = {
+        if let gb = ProcessInfo.processInfo.environment["MEMOROOMS_MEMORY_GB"].flatMap(Double.init) { return gb < 16 }   // diagnostics: pretend memory size
+        return ProcessInfo.processInfo.physicalMemory < 16 << 30
+    }()
+    var body: some View {
+        Label { Text("This Mac has less than 16 GB of RAM. That may not be enough: processing can take much longer or stop partway.").font(.callout).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "memorychip").foregroundStyle(.orange) }
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.12)))
     }
 }
 

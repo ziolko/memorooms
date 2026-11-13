@@ -8,9 +8,9 @@ import SwiftUI
     struct Step: Identifiable { let id: Pipeline.Step; var weight: Double; var state = State.pending; var frac = 0.0 }
     /// User-visible stage: name, description, symbol, pipeline steps.
     struct Stage { let title: String; let detail: String; let symbol: String; let steps: [Pipeline.Step] }
-    /// Why the run isn't going: a failed step, paused, or a failure outside the steps.
+    /// Why the run isn't going: a failed step, stopped, or a failure outside the steps.
     enum Failure: Equatable { case step(Pipeline.Step), stopped, notStarted, unknown }   // notStarted: never run (e.g. just received from the iPhone)
-    // weights = typical step time (s; colmap: GPU SIFT + our mapper) - for overall progress and time remaining
+    // weights = typical step time on a Max chip (s; colmap: GPU SIFT + our mapper) - for stage progress and time remaining
     static let plan: [(Pipeline.Step, Double)] = [(.sample, 60), (.models, 120), (.frames, 10), (.masks, 75), (.colmap, 250), (.scale, 3), (.session, 15), (.depth, 300), (.split, 9),
                                                  (.depthCons, 20), (.initSplat, 105), (.train, 790)]
     // scaling weights to the recording (measured): steps other than training ~ video duration (plan weights for
@@ -34,6 +34,19 @@ import SwiftUI
         let processing = weights(seconds: seconds, frames: frames).filter { $0.key != .models && $0.key != .sample }
         return processing.values.reduce(0, +)
     }
+    /// How many times longer than the plan weights the steps take on this Mac, by chip tier (machdep.cpu.brand_string, e.g. "Apple M4 Max").
+    /// Base chip: measured on a MacBook Air with 16 GB (New York sample: 75 min); Pro: between the two.
+    static let machineFactor: Double = {
+        var size = 0
+        sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
+        var name = [CChar](repeating: 0, count: size + 1)
+        sysctlbyname("machdep.cpu.brand_string", &name, &size, nil, 0)
+        let chip = String(cString: name)
+        if chip.hasSuffix("Max") || chip.hasSuffix("Ultra") { return 1 }
+        return chip.hasSuffix("Pro") ? 1.5 : 2.3
+    }()
+    /// Share of the run's total weight that the typical pace counts for in the time remaining, next to the pace measured in this run.
+    static let PRIOR_SHARE = 0.15
     private var seconds: Double? = nil
     /// Step weights for this recording (progress and time remaining); frames: number of training frames, once known (split.json).
     func rescale(seconds s: Double, frames: Int? = nil) {
@@ -72,7 +85,6 @@ import SwiftUI
         guard let d = dir else { return "this memory" }
         return PlaceInfo.load(d)?.title ?? d.lastPathComponent
     }
-    var startFrac = 0.0
     private var proc: Process? = nil
     private var buf = Data()
     private var timer: Timer? = nil
@@ -84,13 +96,25 @@ import SwiftUI
         let totalWeight = steps.reduce(0) { $0 + $1.weight }
         return doneWeight / totalWeight
     }
-    var overall: Double { Job.weightedFraction(steps) }
     var elapsed: Double { started.map { now.timeIntervalSince($0) } ?? 0 }
-    /// Time remaining from this run's pace (after the first minute), before that nil.
+    /// Time remaining (s): the weight still to do times the pace (seconds per unit of weight). The pace starts at the typical one for this Mac
+    /// (machineFactor) and moves to the one measured in this run as work gets done (steps finished before this run are "skipped": not counted).
+    /// nil until this run has been measured for a minute and 1 % of the total weight.
     var eta: Double? {
-        let doneThisRun = overall - startFrac
-        guard running, doneThisRun > 0.01, elapsed > 60 else { return nil }
-        return elapsed / doneThisRun * (1 - overall)
+        guard running else { return nil }
+        var total = 0.0, done = 0.0, left = 0.0
+        for step in steps {
+            total += step.weight
+            switch step.state {
+            case .done: done += step.weight
+            case .running: done += step.weight * step.frac; left += step.weight * (1 - step.frac)
+            case .pending: left += step.weight
+            case .skipped, .failed: break
+            }
+        }
+        guard elapsed > 60, done > 0.01 * total else { return nil }
+        let prior = Job.PRIOR_SHARE * total
+        return left * (Job.machineFactor * prior + elapsed) / (prior + done)
     }
 
     func stageFrac(_ stage: Stage) -> Double { Job.weightedFraction(steps.filter { stage.steps.contains($0.id) }) }
@@ -110,6 +134,9 @@ import SwiftUI
         return .pending
     }
 
+    /// What stopping a run costs (the Stop confirmation and the quit prompt): a step has no checkpoints, so the interrupted one starts over.
+    static let stopWarning = "You can continue later, but the part in progress will have to be redone from its beginning. Everything finished before it is kept."
+
     /// Human-friendly error: what happened and what to do.
     var problem: (title: String, advice: String)? {
         guard let f = failedStep else { return nil }
@@ -119,7 +146,7 @@ import SwiftUI
         case .step(.frames): return ("We couldn't open this video.", "Try another video file, or record a new one with your phone's camera app.")
         case .step(.colmap), .step(.scale), .step(.session):
             return ("We couldn't retrace how you moved.", "This usually means the video moves too fast or the room is too dark. Try recording again: walk slowly, turn gently, and switch on the lights.")
-        case .stopped: return ("Paused.", "You can continue any time - everything finished so far is kept.")
+        case .stopped: return ("Stopped.", "You can continue any time. The part that was interrupted is redone, everything finished before it is kept.")
         case .notStarted: return ("Ready to start", "Memorooms turns the video into a 3D memory on this Mac. It takes a while; you can keep using your Mac in the meantime.")
         default: return ("Something went wrong.", "Try again. If it keeps happening, record the room again.")
         }
@@ -136,7 +163,7 @@ import SwiftUI
         running = true; started = Date().addingTimeInterval(-1500); now = Date()
     }
 
-    /// Place state without running: steps from markers, failed step from status.json; otherwise (stopped, interrupted, no file) - paused.
+    /// Place state without running: steps from markers, failed step from status.json; otherwise (stopped, interrupted, no file) - stopped.
     func show(_ placeDir: URL) {
         guard !running else { return }
         dir = placeDir; log = []; started = nil
@@ -184,7 +211,7 @@ import SwiftUI
             Task { @MainActor in self?.ended(code) }
         }
         do { try process.run() } catch { failedStep = .unknown; return }
-        proc = process; running = true; started = Date(); now = Date(); startFrac = overall
+        proc = process; running = true; started = Date(); now = Date()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in Task { @MainActor in self?.now = Date(); self?.poll() } }
     }
 

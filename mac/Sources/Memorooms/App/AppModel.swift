@@ -18,7 +18,7 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
     /// Folder names of places just added (from the iPhone or a file): their tiles are marked “New” until opened or started.
     @Published var fresh = Set<String>()
     var announced = Set<String>()                                          // those of them whose tile has already played its arrival animation
-    /// Working folders (paths) waiting for their turn: the first starts as soon as the running memory finishes (not after Pause).
+    /// Working folders (paths) waiting for their turn: the first starts as soon as the running memory finishes (not after Stop).
     /// Kept only while the app runs.
     @Published var queue = [String]()
     @Published var latest: String? = nil                                   // id of the newest such place: the grid scrolls to its tile
@@ -47,13 +47,13 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
         }
         job.onFinish = { [weak self] ok in
             guard let self else { return }
-            let finished = self.job.dir?.standardizedFileURL.path, paused = self.job.failedStep == .stopped
+            let finished = self.job.dir?.standardizedFileURL.path, stopped = self.job.failedStep == .stopped
             self.reload()
             if ok, let done = self.places.first(where: { $0.dir.standardizedFileURL.path == finished }) {   // now with its file in the library
                 self.notify("Your memory is ready", "\(done.title) is ready to look at.")
                 if case .working(let p) = self.screen, p.dir.standardizedFileURL.path == finished { self.screen = .viewing(done) }
             }
-            if !paused { self.startNextQueued() }
+            if !stopped { self.startNextQueued() }
             // the place on screen is not the one running now: show its own state, not the finished run's
             if case .working(let p) = self.screen, !self.job.isFor(p), !self.job.running { self.job.show(p.dir) }
         }
