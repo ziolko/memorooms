@@ -67,6 +67,7 @@ do {
     case Pipeline.Step.scale.command where args.count == 3: try Scale.run(placeDir: args[2])
     case Pipeline.Step.session.command where args.count == 3: try Session.run(placeDir: args[2])
     case Pipeline.Step.split.command where args.count == 3: try Split.run(placeDir: args[2])
+    case Pipeline.Step.mirrors.command where args.count == 3: try Mirrors.run(placeDir: args[2])
     case Pipeline.Step.depth.command where args.count == 3: try Depth.run(placeDir: args[2])
     case Pipeline.Step.initSplat.command where args.count == 3: try Init.run(placeDir: args[2])
     case Pipeline.Step.train.command where args.count >= 3:                                         // train <D> [steps [output dir]]

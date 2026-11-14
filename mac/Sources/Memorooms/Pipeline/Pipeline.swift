@@ -140,6 +140,11 @@ enum Pipeline {
         if fm.fileExists(atPath: files.marker(.initSplat)), !fm.fileExists(atPath: files.marker(.train)), !fm.fileExists(atPath: files.initPLY) {
             try? fm.removeItem(atPath: files.marker(.initSplat))
         }
+        // a step may send the run back (mirrors: deletes the markers of colmap .. split for a second pass): the steps start over, finished
+        // ones are skipped
+        var restart = true
+        while restart {
+        restart = false
         for step in Step.allCases {
             let doneMarker = files.marker(step)
             if step == .sample && Samples.of(placeDir) == nil { continue }             // regular place: no sample step
@@ -152,12 +157,18 @@ enum Pipeline {
             log("START \(step.rawValue)"); let t0 = Date()
             update { s in s.step = step.rawValue; s.progress = 0; s[step] = .init(state: .running) }
             try runStep(step, arguments(step))
-            if step != .models { FileManager.default.createFile(atPath: doneMarker, contents: nil) }
             let secs = Date().timeIntervalSince(t0)
+            if let back = Step.allCases.prefix(while: { $0 != step }).first(where: { $0 != .sample && $0 != .models && !fm.fileExists(atPath: files.marker($0)) }) {
+                update { s in s.progress = 1; s[step] = .init(state: .done, seconds: secs) }
+                log(String(format: "OK %@ (%.0f s): second pass from %@", step.rawValue, secs, back.rawValue))
+                restart = true; break
+            }
+            if step != .models { FileManager.default.createFile(atPath: doneMarker, contents: nil) }
             update { s in s.progress = 1; s[step] = .init(state: .done, seconds: secs) }
             log(String(format: "OK %@ (%.0f s)", step.rawValue, secs))
             let freed = Cleanup.run(placeDir)
             if freed > 0 { log(String(format: "cleanup: %.2f GB", Double(freed) / 1e9)) }
+        }
         }
         update { s in s.state = .done; s.step = nil }
         log("END: \(Library.file(for: placeDir)?.path ?? Result.path(placeDir))")
@@ -172,8 +183,9 @@ enum Cleanup {
     /// (step after which the data is no longer needed, paths relative to the place folder)
     static let rules: [(Pipeline.Step, [String])] = [
         (.colmap, ["colmap/database.db", "colmap/database.db-shm", "colmap/database.db-wal", "colmap/sparse", "colmap/images", "colmap/masks", "colmap/log.txt"]),
-        (.session, ["colmap/model", "colmap/points_colmap.json", "masks"]),
-        (.depthCons, ["session/depth/da3p", "session/points.json"]),
+        (.session, ["colmap/model", "colmap/points_colmap.json"]),
+        (.mirrors, ["masks"]),                                                   // keyframe masks: a second pass (mirrors) runs COLMAP again
+        (.depthCons, ["session/depth/da3p", "session/points.json", "mirrors/masks"]),
         (.train, ["video", "session/frames", "session/tex", "session/masks", "session/depth", "session/init", "splat/train.json", "splat/gainmap.f32"]),
     ]
 

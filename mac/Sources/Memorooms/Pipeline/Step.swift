@@ -3,7 +3,7 @@ import Foundation
 
 extension Pipeline {
     enum Step: String, CaseIterable {
-        case sample, models, frames, masks, colmap, scale, session, depth, split
+        case sample, models, frames, masks, colmap, scale, session, depth, split, mirrors
         case depthCons = "depth_cons"
         case initSplat = "init"
         case train
@@ -24,6 +24,7 @@ extension Pipeline {
             case .session: "Preparing frames"
             case .depth: "Measuring distances"
             case .split: "Checking frame quality"
+            case .mirrors: "Looking for mirrors"
             case .depthCons: "Making distances agree"
             case .initSplat: "Building a first draft"
             case .train: "Refining the room"

@@ -5,9 +5,11 @@
 // bundle adjustment and retriangulation (GP.swift, BA.swift, Tri.swift). SQLite database and model in the COLMAP layout (COLMAP tools
 // can still read them). A single OPENCV camera (distortion self-calibration) with the initial focal length from step 1 without the “known” flag,
 // refined from the view graph and in BA. SIFT with a lower PEAK threshold (the default 0.0067 yields too few features on low-texture surfaces such as white walls).
+// iPhone recordings: the phone's gyroscope and gravity (motion.json) check the pair rotations before rotation averaging (Mapper.imuCheck).
 // Person masks from step 2. Model -> <place>/colmap/model (+ points_colmap.json: image points with depth), focal length and principal point to video.json.
 // Model read directly from the binary files (cameras.bin, images.bin, points3D.bin).
 import Foundation
+import MemoroomsShared
 import SQLite3
 
 enum Colmap {
@@ -172,7 +174,9 @@ enum Colmap {
         let (kp, names) = try database.keypoints(), cam = try database.camera()
         let lens = Geom.Lens(K: [f0, f0, cx0, cy0, 0, 0, 0, 0], w: Double(cam.w), h: Double(cam.h))
         let matches = try database.matches()
-        let front = try Mapper.front(kp: kp, names: names, matches: matches, lens: lens, log: log, verified: { Progress.report(0.7) })
+        let motion = imu(placeDir: placeDir, names: names, frames: frames)
+        if motion == nil { log("no phone motion data for the images (not an iPhone recording): pair rotations not checked") }
+        let front = try Mapper.front(kp: kp, names: names, matches: matches, lens: lens, log: log, imu: motion, verified: { Progress.report(0.7) })
         var model = front.0
         let pairs = front.1, calibratedLens = front.2
         try database.writeGeometries(pairs); try database.updateCamera(calibratedLens)
@@ -191,6 +195,28 @@ enum Colmap {
         try BA.save(model, "\(files.colmapSparse)/0", rigs: nil)
         Progress.report(1)
         try finish(placeDir: placeDir, nKey: keyframes.count, f0: f0)
+    }
+
+    /// The phone's motion sensors for the images (CoreMotion in motion.json of the iPhone recording): gravity at each image, image times
+    /// and the gyroscope, on the motion clock (recording.json frame times from the first frame + video frame times, as Session.imuUp); nil
+    /// without a recording.
+    static func imu(placeDir: String, names: [UInt32: String], frames: [Frames.FrameRec]) -> Mapper.IMU? {
+        guard let cap = Scale.capture(placeDir), let t0 = cap.frames.first?.t,
+              let d = FileManager.default.contents(atPath: "\(cap.dir)/\(MotionFile.fileName)"),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let samples = j[MotionFile.samplesKey] as? [[Double]], samples.count > 100 else { return nil }
+        let ts = samples.map { $0[MotionFile.time] }, gc = MotionFile.gravity, rc = MotionFile.rotationRate
+        var timeOf = [String: Double](); for f in frames { timeOf[f.file] = f.time }
+        var gravity = [UInt32: Geom.V3](), time = [UInt32: Double]()
+        for (id, name) in names {
+            guard let ft = timeOf[name] else { continue }
+            let t = t0 + ft; var lo = 0, hi = ts.count - 1
+            while lo < hi { let mid = (lo + hi) / 2; if ts[mid] < t { lo = mid + 1 } else { hi = mid } }
+            if lo > 0 && abs(ts[lo - 1] - t) < abs(ts[lo] - t) { lo -= 1 }
+            guard abs(ts[lo] - t) < 0.1 else { continue }
+            gravity[id] = (samples[lo][gc], samples[lo][gc + 1], samples[lo][gc + 2]); time[id] = t
+        }
+        guard gravity.count >= names.count / 2 else { return nil }
+        return Mapper.IMU(gravity: gravity, time: time, ts: ts, rate: samples.map { ($0[rc], $0[rc + 1], $0[rc + 2]) })
     }
 
     /// Abort the pipeline when the result is unreliable: too few images with a pose (< MIN_REG or < MIN_REG_FRAC of keyframes) or

@@ -107,6 +107,9 @@ enum Session {
         let C0 = Cs[0]
         print(String(format: "vertical from phone orientation (agreement %.2f); horizontal plane: %d points, correction %.1f°; scale %.4f m/COLMAP unit",
                      spread, planeInliers, acos(max(-1, min(1, Mat3.dot(up, upGuess)))) * 180 / .pi, s))
+        // per-frame data of an earlier run is removed: the names (img_<n>) follow this model's images, so a run with another image set
+        // (second pass after mirrors, rerun) would otherwise keep links, maps and depth of other frames under the same names
+        for d in [files.sessionTexDir, files.sessionFramesDir, files.sessionMasksDir, files.path("session/depth")] where fm.fileExists(atPath: d) { try fm.removeItem(atPath: d) }
         for d in [files.sessionTexDir, files.sessionFramesDir, files.sessionMasksDir] { try fm.createDirectory(atPath: d, withIntermediateDirectories: true) }
         let cam = m.cameras.values.first!, cp = cam.params                       // model without distortion: identity undistortion
         let dist = cam.dist ?? [cp[0], cp[0], cp[1], cp[2], 0, 0, 0, 0]

@@ -5,7 +5,8 @@
 //    one camera -> one unknown, minimum found globally (log grid + golden-section search) instead of locally like Ceres;
 //    pairs with calibration error > 2 are degenerate, the rest calibrated (E = KᵀFK) and re-estimated with the known camera (threshold 1 px,
 //    >= 30 inliers, ratio >= 0.25, with relative pose).
-// 3. Pose graph (pairs with a pose), largest connected component, rotation averaging like RotationEstimator: start from a maximum spanning
+// 3. Pose graph (pairs with a pose); with the phone's motion sensors (iPhone recording) pair rotations checked first (imuCheck): replaced
+//    by the gyroscope's for pairs close in time, dropped when they contradict gravity. Largest connected component, rotation averaging like RotationEstimator: start from a maximum spanning
 //    tree (weights = inlier count), L1 (ADMM, up to 5 rounds) and IRLS (Geman-McClure, σ 5°, up to 100 rounds), gauge fixed
 //    by the first image; filter pairs with rotation error > 10°, largest component again and refinement without initialization.
 // 4. Tracks: union-find over inliers of valid pairs, in-image consistency 10 px, >= 3 and <= 100 images; model: rotations, positions 0, points 0.
@@ -319,6 +320,128 @@ enum Mapper {
         return (rot, valid)
     }
 
+    /// The phone's motion sensors at the images (iPhone recording): gravity (unit, phone axes) per image, image times and the gyroscope
+    /// (rotation rate, rad/s, phone axes) on the same clock.
+    struct IMU { let gravity: [UInt32: V3]; let time: [UInt32: Double]; let ts: [Double]; let rate: [V3] }
+
+    /// Pose graph check with the phone's motion sensors; P = phone axes -> camera axes (a signed permutation: the one under which the
+    /// gravity fits the pair rotations best).
+    /// - gyroscope: for pairs at most GYRO_MAX_S apart the integrated rotation rate gives the relative rotation (drift ~0.01°/s); a pair
+    ///   rotation off from it by more than GYRO_MAX_DEG is wrong (blur, few or degenerate matches at doorways and quick turns) and is
+    ///   replaced by the gyroscope's - the pair is kept, so its points still tie the two sides together.
+    /// - gravity: every pair rotation R (cam_b from cam_a) must carry camera a's gravity onto camera b's: P g_b ≈ R P g_a. It is independent
+    ///   of the images, so it catches wrong pair rotations that agree with each other - the ones that tilt a whole room. Edges off by more
+    ///   than GRAV_MAX_DEG are dropped. Yaw (rotation about gravity) is checked only by the gyroscope.
+    /// Used only when the gravity fits most pairs (median error <= GRAV_FIT_DEG). Returns the edges (some rotations replaced) and a keep mask.
+    static let GRAV_MAX_DEG = 5.0, GRAV_FIT_DEG = 2.0, GYRO_MAX_S = 2.0, GYRO_MAX_DEG = 3.0
+    /// Phone axes -> camera axes: the signed permutation under which the phone's gravity fits the pair rotations best; nil when even the
+    /// best one does not fit most pairs (median error > GRAV_FIT_DEG) or there are too few pairs with gravity.
+    static func phoneToCamera(_ edges: [Edge], ids: [UInt32], imu: IMU, log: (String) -> Void) -> M3? {
+        let g: [V3?] = ids.map { imu.gravity[$0].map { Mat3.unit($0) } }
+        var best: (M3, Double)? = nil
+        for perm in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            for sx in [1.0, -1.0] { for sy in [1.0, -1.0] { for sz in [1.0, -1.0] {
+                var P: M3 = [0, 0, 0, 0, 0, 0, 0, 0, 0]; P[perm[0]] = sx; P[3 + perm[1]] = sy; P[6 + perm[2]] = sz
+                guard abs(Mat3.det(P) - 1) < 1e-9 else { continue }
+                let err = gravityErrors(edges, g, P).compactMap { $0 }; guard err.count >= 100 else { continue }
+                let med = median(err); if best == nil || med < best!.1 { best = (P, med) }
+            } } }
+        }
+        guard let (P, med) = best else { log("imu check: too few pairs with gravity"); return nil }
+        guard med <= GRAV_FIT_DEG else { log(String(format: "imu check: the phone's gravity does not fit the pairs (median %.1f°) - not used", med)); return nil }
+        return P
+    }
+    static func gravityErrors(_ edges: [Edge], _ g: [V3?], _ P: M3) -> [Double?] {
+        edges.map { e -> Double? in
+            guard let ga = g[e.i], let gb = g[e.j] else { return nil }
+            let a = Mat3.mulv(e.R, Mat3.mulv(P, ga)), b = Mat3.mulv(P, gb)
+            return Mat3.acosClamped(max(-1, min(1, Mat3.dot(a, b)))) * 180 / .pi
+        }
+    }
+    /// Relative rotation cam_b from cam_a from the gyroscope (images at most GYRO_MAX_S apart): D_aᵀ D_b = Π exp([ω] dt) from t_a to t_b
+    /// (D = world from phone), cam_b from cam_a = P (D_aᵀ D_b)ᵀ Pᵀ.
+    static func gyroRotation(_ imu: IMU, _ P: M3, _ a: UInt32, _ b: UInt32) -> M3? {
+        guard let ta = imu.time[a], let tb = imu.time[b], abs(tb - ta) <= GYRO_MAX_S else { return nil }
+        func integrate(_ t0: Double, _ t1: Double) -> M3 {
+            var M = Mat3.I3; var lo = 0, hi = imu.ts.count - 1
+            while lo < hi { let mid = (lo + hi) / 2; if imu.ts[mid] < t0 { lo = mid + 1 } else { hi = mid } }
+            var k = max(lo - 1, 0)
+            while k < imu.ts.count - 1 && imu.ts[k] < t1 {
+                let s = max(imu.ts[k], t0), e = min(imu.ts[k + 1], t1)
+                if e > s { let w = imu.rate[k], dt = e - s; M = Mat3.mul(M, expRot((w.0 * dt, w.1 * dt, w.2 * dt))) }
+                k += 1
+            }
+            return M
+        }
+        let M = ta <= tb ? integrate(ta, tb) : Mat3.tr(integrate(tb, ta))
+        return Mat3.mul(Mat3.mul(P, Mat3.tr(M)), Mat3.tr(P))
+    }
+    /// Pairs close in time that failed verification (blur at doorways and quick turns: too few inliers for F/E/H): with the rotation
+    /// known from the gyroscope only the direction of the translation is left (2 points per RANSAC sample), so GYRO_MIN_INLIERS
+    /// matches consistent with it (epipolar error < 2 px) are enough. Panoramic when the matches fit the rotation alone.
+    /// Returns the indices of the pairs it verified.
+    static let GYRO_MIN_INLIERS = 8
+    static func gyroVerify(_ pairs: inout [Pair], kp: [UInt32: [P2]], lens: Geom.Lens, imu: IMU, P: M3) -> [Int] {
+        let tau = 2 / lens.f; var verified = [Int]()
+        for k in pairs.indices where pairs[k].g.R == nil || pairs[k].g.inliers.count < MIN_INLIERS {
+            guard let R = gyroRotation(imu, P, pairs[k].a, pairs[k].b), let ka = kp[pairs[k].a], let kb = kp[pairs[k].b] else { continue }
+            var ms = [(UInt32, UInt32)](), C = [V3](), A = [V3](), B = [V3]()
+            for (ia, ib) in pairs[k].matches {
+                guard let xa = lens.ray(ka[Int(ia)]), let xb = lens.ray(kb[Int(ib)]) else { continue }
+                let ra = Mat3.mulv(R, xa); ms.append((ia, ib)); A.append(ra); B.append(xb); C.append(Mat3.cross(ra, xb))
+            }
+            guard ms.count >= GYRO_MIN_INLIERS else { continue }
+            let rotationOnly = C.indices.filter { Mat3.norm(C[$0]) < tau }
+            var inl = [Int](), t: V3? = nil
+            if Double(rotationOnly.count) >= 0.7 * Double(ms.count) { inl = rotationOnly } else {
+                let moving = C.indices.filter { Mat3.norm(C[$0]) > 3 * tau }; guard moving.count >= 2 else { continue }
+                var rng = SplitMix(UInt64(Match.DB.pairId(pairs[k].a, pairs[k].b)))
+                for _ in 0..<200 {
+                    let i = moving[Int(rng.next() % UInt64(moving.count))], j = moving[Int(rng.next() % UInt64(moving.count))]; if i == j { continue }
+                    let n = Mat3.cross(C[i], C[j]), ln = Mat3.norm(n); if ln < 1e-12 { continue }
+                    let cand = Mat3.smul(n, 1 / ln), these = C.indices.filter { abs(Mat3.dot(cand, C[$0])) < tau }
+                    if these.count > inl.count { inl = these; t = cand }
+                }
+                // sign of the translation: points in front of both cameras (λa R xa + t = λb xb)
+                if var tt = t {
+                    var front = 0
+                    for q in inl { let a = A[q], b = B[q], ab = Mat3.dot(a, b), den = 1 - ab * ab; if den < 1e-9 { continue }
+                        let la = (Mat3.dot(tt, a) - ab * Mat3.dot(tt, b)) / -den, lb = (Mat3.dot(tt, b) - ab * Mat3.dot(tt, a)) / den
+                        if la > 0 && lb > 0 { front += 1 } else if la < 0 && lb < 0 { front -= 1 } }
+                    if front < 0 { tt = Mat3.smul(tt, -1) }; t = tt
+                }
+            }
+            guard inl.count >= GYRO_MIN_INLIERS, Double(inl.count) >= 0.25 * Double(ms.count) else { continue }
+            pairs[k].g.config = t == nil ? .panoramic : .calibrated; pairs[k].g.R = R; pairs[k].g.t = t; pairs[k].g.inliers = inl.map { ms[$0] }
+            verified.append(k)
+        }
+        return verified
+    }
+    static func imuCheck(_ edges: [Edge], ids: [UInt32], imu: IMU, P: M3, log: (String) -> Void) -> ([Edge], [Bool]) {
+        var edges = edges
+        let g: [V3?] = ids.map { imu.gravity[$0].map { Mat3.unit($0) } }
+        let all = [Bool](repeating: true, count: edges.count)
+        let med = median(gravityErrors(edges, g, P).compactMap { $0 })
+        func gyro(_ e: Edge) -> M3? { gyroRotation(imu, P, ids[e.i], ids[e.j]) }
+        let near = edges.indices.compactMap { k in gyro(edges[k]).map { (k, $0) } }
+        let diffs = near.map { angleDeg(edges[$0.0].R, $0.1) }
+        var replaced = 0
+        if near.count >= 50, median(diffs) <= GRAV_FIT_DEG {
+            for ((k, R), d) in zip(near, diffs) where d > GYRO_MAX_DEG { edges[k] = Edge(i: edges[k].i, j: edges[k].j, R: R, w: edges[k].w); replaced += 1 }
+            let sd = diffs.sorted()
+            log(String(format: "imu check: gyroscope vs pair rotation (%d pairs <= %.0f s apart): median %.2f°, p90 %.2f°; replaced %d (> %.0f°)",
+                       near.count, GYRO_MAX_S, median(diffs), sd[Int(0.9 * Double(sd.count - 1))], replaced, GYRO_MAX_DEG))
+        } else {
+            log(String(format: "imu check: the gyroscope does not fit the pairs (%d pairs, median %.1f°) - not used", near.count, diffs.isEmpty ? 0 : median(diffs)))
+        }
+        let err = gravityErrors(edges, g, P), usable = err.compactMap { $0 }.sorted()
+        var keep = all, dropped = 0
+        for (k, e) in err.enumerated() where (e ?? 0) > GRAV_MAX_DEG { keep[k] = false; dropped += 1 }
+        log(String(format: "imu check: pair rotation vs gravity median %.2f°, p90 %.2f°; dropped %d of %d edges (> %.0f°)", med,
+                   usable[Int(0.9 * Double(usable.count - 1))], dropped, edges.count, GRAV_MAX_DEG))
+        return (edges, keep)
+    }
+
     // MARK: 4. tracks (GlobalMapper::EstablishTracks)
 
     static func tracks(_ pairs: [Pair], valid: [Bool], kp: [UInt32: [P2]], registered: Set<UInt32>) -> [[(UInt32, UInt32)]] {
@@ -378,8 +501,9 @@ enum Mapper {
     /// From features, matches and camera (without a known focal length) to a model with rotations and tracks; pairs after verification and calibration
     /// (for saving to the database and for the retriangulation graph).
     /// verified: after pair verification (step progress is tracked by the caller; the log is for humans only).
+    /// imu: the phone's motion sensors at the images, when the recording has them: pair rotations checked and fixed (see imuCheck).
     static func front(kp: [UInt32: [P2]], names: [UInt32: String], matches: [(UInt32, UInt32, [(UInt32, UInt32)])], lens: Geom.Lens, log: (String) -> Void,
-                      verified: () -> Void = {}) throws -> (BA.Model, [Pair], Geom.Lens) {
+                      imu: IMU? = nil, verified: () -> Void = {}) throws -> (BA.Model, [Pair], Geom.Lens) {
         var t = Date()
         var pairs = verify(matches.filter { $0.2.count >= MIN_INLIERS }, kp: kp, lens: lens, calibrated: false)
         verified()
@@ -399,6 +523,13 @@ enum Mapper {
         for (k, p) in pairs.enumerated() {
             guard let R = p.g.R, p.g.inliers.count >= MIN_INLIERS else { continue }
             edges.append(Edge(i: nodeOf[p.a]!, j: nodeOf[p.b]!, R: R, w: Double(p.g.inliers.count))); edgePair.append(k)
+        }
+        if let imu, let P = phoneToCamera(edges, ids: ids, imu: imu, log: log) {
+            let added = gyroVerify(&pairs, kp: kp, lens: newLens, imu: imu, P: P)
+            for k in added { let p = pairs[k]; edges.append(Edge(i: nodeOf[p.a]!, j: nodeOf[p.b]!, R: p.g.R!, w: Double(p.g.inliers.count))); edgePair.append(k) }
+            log("imu check: pairs verified with the gyroscope's rotation (failed before): \(added.count)")
+            let (checked, keep) = imuCheck(edges, ids: ids, imu: imu, P: P, log: log)
+            edgePair = edgePair.indices.filter { keep[$0] }.map { edgePair[$0] }; edges = checked.indices.filter { keep[$0] }.map { checked[$0] }
         }
         let (rot, valid) = rotations(ids.count, edges, log: log)
         let registered = Set(ids.enumerated().filter { rot[$0.offset] != nil }.map { $0.element })

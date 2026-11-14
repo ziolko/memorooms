@@ -3,12 +3,15 @@
 // width 1920, black padding bands to 4:3 (1920×1440); valid.png = image area (255). Frame sharpness = variance of the
 // grayscale Laplacian (640 px, without bands) - for keyframe selection in step 2.
 // Instead of a video there can be a photo directory (runPhotos): each photo is a frame, ordered by name.
+// The lens the calibration starts from (video.json f, cx, cy): the intrinsics the iPhone recorded with the video (recording.json), otherwise
+// a HFOV° field of view around the image center.
 // Writes <place>/video/f_<n>.jpg, <place>/valid.png, <place>/video.json (frames: file, time, sharpness; up_cam = image “up” direction in the camera frame).
 import Accelerate
 import AVFoundation
 import CoreVideo
 import Foundation
 import ImageIO
+import MemoroomsShared
 
 enum Frames {
     static let W = 1920, H = 1440                                               // largest frame size (video at least 1920 wide)
@@ -19,7 +22,7 @@ enum Frames {
     /// by at most UPSCALE (AVFoundation multiplies width by the pixel aspect ratio, so e.g. a 1918 px video still gets 1920, not 1280).
     static let UPSCALE = 0.05
     static func width(_ srcW: Int) -> Int { 640 * max(1, min(W / 640, Int((Double(srcW) / 640 * (1 + UPSCALE)).rounded(.down)))) }
-    static let HFOV = 95.0                                                      // initial horizontal field of view (iPhone 0.5×); COLMAP determines the focal length
+    static let HFOV = 95.0                                                      // initial horizontal field of view (iPhone 0.5×) when the recording has no intrinsics; COLMAP determines the focal length
 
     struct FrameRec: Codable { let file: String; let time: Double; let sharp: Double }
     struct Video: Codable {
@@ -100,6 +103,28 @@ enum Frames {
     /// Initial focal length in pixels for frame width W (from HFOV).
     static func initialFocal(_ W: Int) -> Double { Double(W) / 2 / tan(HFOV * .pi / 180 / 2) }
 
+    /// Initial focal length and principal point in frame pixels from the intrinsics the iPhone recorded for the video (recording.json
+    /// next to it; median over the frames), or nil without them. A start far from the real lens (the HFOV guess with the 1× camera) can
+    /// make the calibration settle on a wrong focal length / distortion pair, which bends the whole reconstruction.
+    /// lw×lh: landscape size of the video image, shown W wide starting at row `top`; turned: the frames are the sensor image rotated by 180°.
+    static func recordedIntrinsics(videoPath: String, lw: Int, lh: Int, W: Int, H: Int, top: Int, turned: Bool) -> (f: Double, cx: Double, cy: Double)? {
+        let folder = (videoPath as NSString).deletingLastPathComponent
+        guard let data = FileManager.default.contents(atPath: "\(folder)/\(RecordingInfo.fileName)"),
+              let recording = try? JSONDecoder().decode(RecordingInfo.self, from: data), let frames = recording.frames,
+              let rw = recording.width, let rh = recording.height, rw > 0, rh > 0 else { return nil }
+        // intrinsics are in recording pixels of the sensor image: the video must be that image (same shape), possibly resized
+        let recW = Double(max(rw, rh)), recH = Double(min(rw, rh))
+        guard abs(recW / recH - Double(lw) / Double(lh)) < 0.01 else { return nil }
+        func med(_ value: (RecordingInfo.Frame) -> Double?) -> Double? { let v = frames.compactMap(value).sorted(); return v.isEmpty ? nil : v[v.count / 2] }
+        guard let fx = med({ $0.fx }), let fy = med({ $0.fy }), let cx = med({ $0.cx }), let cy = med({ $0.cy }) else { return nil }
+        let scale = Double(W) / recW, f = (fx + fy) / 2 * scale
+        guard f > 0.3 * Double(W), f < 3 * Double(W) else { return nil }
+        // intrinsics of another image format than the video's (seen: a 16:9 principal point with a 4:3 video): not this image
+        guard abs(cx / recW - 0.5) < 0.1, abs(cy / recH - 0.5) < 0.1 else { return nil }
+        let x = turned ? recW - cx : cx, y = turned ? recH - cy : cy
+        return (f, x * scale, Double(top) + y * scale)
+    }
+
     static func run(src: String, placeDir: String) async throws {
         let fm = FileManager.default, files = PlaceFiles(placeDir)
         var isDir: ObjCBool = false
@@ -138,9 +163,12 @@ enum Frames {
             print("warning: the video ends early (interrupted recording?), using the first \(saved) frames: \(String(describing: reader.error))")
         }
         let absSource = (src as NSString).standardizingPath.hasPrefix("/") ? src : fm.currentDirectoryPath + "/" + src
+        let recorded = recordedIntrinsics(videoPath: absSource, lw: lw, lh: lh, W: W, H: H, top: top, turned: abs(rot) % 360 == 180)
         let v = Video(source: absSource, fps: fps, width: W, height: H, valid_rows: [top, top + imageH], up_cam: upCam,
-                      f: initialFocal(W), cx: Double(W) / 2, cy: Double(H) / 2, frames: recs)
+                      f: recorded?.f ?? initialFocal(W), cx: recorded?.cx ?? Double(W) / 2, cy: recorded?.cy ?? Double(H) / 2, frames: recs)
         try JSONEncoder().encode(v).write(to: URL(fileURLWithPath: files.videoJSON))
+        print(String(format: "start lens: focal length %.0f px, principal point (%.1f, %.1f) - %@", v.f, v.cx, v.cy,
+                     recorded != nil ? "recorded by the iPhone" : "assumed \(Int(HFOV))° field of view, image center"))
         print("DONE: \(saved) frames \(W)×\(H) (image \(W)×\(imageH), bands \(top) px; video \(lw)×\(lh)\(W > lw ? ", upscaled" : "")), \(String(format: "%.2f", fps)) fps -> \(placeDir)")
     }
 
