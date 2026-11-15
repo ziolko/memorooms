@@ -75,6 +75,7 @@ import SwiftUI
     @Published var failedStep: Failure? = nil
     @Published var started: Date? = nil
     @Published var now = Date()
+    @Published var again: Pipeline.Step? = nil                                // a step sent the run back for a second pass (mirrors): why, for the window
     var dir: URL? = nil
     /// Whether the run is for this place (path comparison: the folder URL may or may not have a trailing “/”, depending on whether the folder already existed).
     func isFor(_ p: Place) -> Bool { dir.map { $0.standardizedFileURL.path == p.dir.standardizedFileURL.path } ?? false }
@@ -159,9 +160,11 @@ import SwiftUI
     }
 
     /// Demo state (working-screen screenshot without computing): two stages done, the third halfway, 25 min since start.
-    func demo(_ placeDir: URL) {
+    /// mirror: the second pass after a mirror was found (camera tracking again, with the reason shown).
+    func demo(_ placeDir: URL, mirror: Bool = false) {
         dir = placeDir
-        let runningIndex = 6
+        let runningIndex = mirror ? steps.firstIndex { $0.id == .colmap } ?? 6 : 6
+        again = mirror ? .mirrors : nil
         for i in steps.indices {
             if i < runningIndex { steps[i].state = .done } else if i == runningIndex { steps[i].state = .running } else { steps[i].state = .pending }
             steps[i].frac = i == runningIndex ? 0.5 : 0
@@ -172,7 +175,7 @@ import SwiftUI
     /// Place state without running: steps from markers, failed step from status.json; otherwise (stopped, interrupted, no file) - stopped.
     func show(_ placeDir: URL) {
         guard !running else { return }
-        dir = placeDir; log = []; started = nil
+        dir = placeDir; log = []; started = nil; again = nil
         for i in steps.indices {
             let id = steps[i].id
             if !Job.finished(id, placeDir) { steps[i].state = .pending }
@@ -187,7 +190,7 @@ import SwiftUI
 
     func start(video: URL, dir placeDir: URL) {
         guard !running else { return }
-        dir = placeDir; log = []; failedStep = nil
+        dir = placeDir; log = []; failedStep = nil; again = nil
         // step weights for the recording duration
         let knownFrames = Job.trainFrames(placeDir)
         if let sample = Samples.of(placeDir.path), !FileManager.default.fileExists(atPath: video.path) {
@@ -259,8 +262,12 @@ import SwiftUI
     /// Step states from the current run's status.json (a file from a previous run - different pid - is ignored).
     @discardableResult private func poll() -> RunStatus? {
         guard let placeDir = dir, let process = proc, let status = RunStatus.load(placeDir.path), status.pid == process.processIdentifier else { return nil }
+        again = status.again.flatMap(Pipeline.Step.init(rawValue:))
         for i in steps.indices {
-            guard let stepStatus = status[steps[i].id] else { continue }
+            guard let stepStatus = status[steps[i].id] else {                 // cleared (a second pass): to do again
+                if steps[i].state == .done || steps[i].state == .running { steps[i].state = .pending; steps[i].frac = 0 }
+                continue
+            }
             switch stepStatus.state {
             case .running:
                 let trainingStarts = steps[i].state != .running && steps[i].id == .train

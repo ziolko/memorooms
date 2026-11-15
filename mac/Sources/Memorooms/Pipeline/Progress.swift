@@ -49,6 +49,7 @@ struct RunStatus: Codable {
     var progress = 0.0                                                        // fraction of the current step
     var steps = [String: Step]()                                             // keyed by Pipeline.Step.rawValue
     var code: Int32? = nil, signal: Int32? = nil, message: String? = nil       // failed step: exit code or signal, step message
+    var again: String? = nil                                                  // the step that sent the run back for a second pass (mirrors)
     /// State of a step (steps keyed by its rawValue).
     subscript(step: Pipeline.Step) -> Step? {
         get { steps[step.rawValue] }

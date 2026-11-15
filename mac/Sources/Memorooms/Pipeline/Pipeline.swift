@@ -52,7 +52,7 @@ enum Pipeline {
         var status = RunStatus.load(placeDir) ?? RunStatus()
         status.steps = status.steps.filter { $0.value.state == .done }
         status.pid = getpid(); status.state = .running; status.step = nil; status.progress = 0
-        status.code = nil; status.signal = nil; status.message = nil
+        status.code = nil; status.signal = nil; status.message = nil; status.again = nil
         status.save(placeDir)
         do { try FileManager.default.createDirectory(atPath: files.stepsDir, withIntermediateDirectories: true) } catch {   // file of each step (Progress.swift)
             logError("could not create \(files.stepsDir) (step progress and errors won't reach the window): \(error)")
@@ -161,7 +161,10 @@ enum Pipeline {
             try runStep(step, arguments(step))
             let secs = Date().timeIntervalSince(t0)
             if let back = Step.allCases.prefix(while: { $0 != step }).first(where: { applies($0) && $0 != .models && !fm.fileExists(atPath: files.marker($0)) }) {
-                update { s in s.progress = 1; s[step] = .init(state: .done, seconds: secs) }
+                update { s in                                                 // the window: the steps of the second pass start over
+                    s.progress = 0; s.again = step.rawValue                            // (not shown done from the first pass), and why
+                    for again in Step.allCases where applies(again) && again != .models && !fm.fileExists(atPath: files.marker(again)) { s[again] = nil }
+                }
                 log(String(format: "OK %@ (%.0f s): second pass from %@", step.rawValue, secs, back.rawValue))
                 restart = true; break
             }

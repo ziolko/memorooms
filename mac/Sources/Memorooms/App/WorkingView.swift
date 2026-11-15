@@ -162,6 +162,14 @@ struct MemoryNote: View {
 struct StageRow: View {
     @EnvironmentObject var job: Job
     let stage: Job.Stage
+    /// The stage's description; in a second pass after a mirror was found (the stages it repeats): why they run again.
+    var detail: String {
+        let repeated: Set<Pipeline.Step> = [.colmap, .scale, .session, .depth, .split, .mirrors]
+        if job.again == .mirrors, stage.steps.contains(where: repeated.contains) {
+            return "Found a mirror – going over your steps again so the reflection isn't mistaken for a room."
+        }
+        return stage.detail
+    }
     var body: some View {
         let state = job.stageState(stage)
         let tint: Color = switch state {
@@ -183,7 +191,7 @@ struct StageRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(stage.title).font(.headline).foregroundStyle(state == .pending ? .secondary : .primary)
                 if state == .running {
-                    Text(stage.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     ProgressView(value: job.stageFrac(stage)).controlSize(.small)
                 }
             }

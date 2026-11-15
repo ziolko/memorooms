@@ -44,7 +44,8 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
         let args = CommandLine.arguments                                      // Memorooms gui <folder>: go straight to this place
         if args.count > 2 && args[1] == "gui" {
             let p = place(URL(fileURLWithPath: args[2]))
-            if ProcessInfo.processInfo.environment["MEMOROOMS_DEMO"] == "working" { job.demo(p.dir); screen = .working(p) }   // diagnostics: working screen
+            let demo = ProcessInfo.processInfo.environment["MEMOROOMS_DEMO"]   // diagnostics: working screen (mirror: its second pass)
+            if demo == "working" || demo == "mirror" { job.demo(p.dir, mirror: demo == "mirror"); screen = .working(p) }
             else if p.done { screen = .viewing(p) } else { job.show(p.dir); screen = .working(p) }
         }
         job.onFinish = { [weak self] ok in
