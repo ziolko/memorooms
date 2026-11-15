@@ -3,8 +3,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Main screen: window title bar (“How to Record”),
-/// full-width grid of places (Zip-NeRF samples at the end, SampleCard); a video, photo folder or .memorooms file can be dropped anywhere on the window.
+/// Main screen: full-width grid of places (Zip-NeRF samples at the end, SampleCard); a video, photo folder or .memorooms file can be dropped anywhere on the window.
 struct HomeView: View {
     @EnvironmentObject var app: AppModel
     @EnvironmentObject var peer: PeerReceiver
@@ -37,12 +36,6 @@ struct HomeView: View {
             return true
         }
         .alert(app.notice ?? "", isPresented: Binding(get: { app.notice != nil }, set: { if !$0 { app.notice = nil } })) { Button("OK") {} }
-    }
-
-    /// “How to Record” in the “Memories” header row.
-    static func tipsButton(_ show: Binding<Bool>) -> some View {
-        Button { show.wrappedValue.toggle() } label: { Label("How to Record", systemImage: "questionmark.circle").labelStyle(.titleAndIcon) }
-            .popover(isPresented: show, arrowEdge: .bottom) { TipsView().padding(20).frame(width: 560) }
     }
 
     /// Always a grid of tiles (no separate welcome screen; Zip-NeRF samples at the end).
@@ -131,32 +124,6 @@ struct SampleBadge: View {
     }
 }
 
-struct TipsView: View {
-    let tips = [("lightbulb", "Switch on the lights", "Bright rooms come out sharp."),
-                ("figure.walk", "Walk slowly", "Small steps, turn gently."),
-                ("arrow.triangle.2.circlepath", "Go all the way around", "Film every wall, corner and doorway from about 1 m."),
-                ("camera.aperture", "Use the 0.5× lens", "It sees more of the room at once.")]
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("How to record a good video").font(.headline)
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                ForEach(tips, id: \.1) { t in
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: t.0).font(.title2).foregroundStyle(.tint).frame(width: 30)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(t.1).font(.subheadline.weight(.semibold))
-                            Text(t.2).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(12).frame(maxWidth: .infinity, minHeight: 78, alignment: .topLeading)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
-                }
-            }
-        }
-    }
-}
-
 struct PlacesGrid: View {
     @EnvironmentObject var app: AppModel
     @EnvironmentObject var job: Job
@@ -166,17 +133,49 @@ struct PlacesGrid: View {
     @EnvironmentObject var peer: PeerReceiver
     @State var hovered: String? = nil                                         // tile under the mouse: highlight and the “…” menu
     @State var adding = false                                                 // source choice after clicking the “+” tile
-    @State var showTips = false
+    @State var filter = ""                                                    // the list narrowed to names containing it
+    @FocusState var filterFocused: Bool                                       // ⌘F / ⌃F
     static let columns = [GridItem(.adaptive(minimum: 230, maximum: 320), spacing: 22)]
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("Memories").font(.title2.weight(.semibold))
-                if !app.places.isEmpty { Text("\(app.places.count)").font(.title3).foregroundStyle(.tertiary) }
-                Spacer()
-                HomeView.tipsButton($showTips)
+    var filtering: Bool { !filter.trimmingCharacters(in: .whitespaces).isEmpty }
+    func matches(_ title: String) -> Bool {
+        !filtering || Self.plain(title).contains(Self.plain(filter.trimmingCharacters(in: .whitespaces)))
+    }
+    /// For matching without accents and case: “Łazienka” and “lazienka” alike. Folding removes marks (ą, ó, ż…); letters that are
+    /// their own letters, not a letter with a mark (ł, ø, đ, ß, æ…), are spelled with plain ones.
+    static func plain(_ s: String) -> String {
+        let folded = s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        var out = ""
+        for ch in folded {
+            switch ch {
+            case "ł": out += "l"
+            case "ø": out += "o"
+            case "đ", "ð": out += "d"
+            case "ħ": out += "h"
+            case "ı": out += "i"
+            case "ß": out += "ss"
+            case "æ": out += "ae"
+            case "œ": out += "oe"
+            case "þ": out += "th"
+            default: out.append(ch)
             }
-            memories
+        }
+        return out
+    }
+    var body: some View {
+        let shown = app.places.filter { matches($0.title) }
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("Memories").font(.title2.weight(.semibold))
+                if !app.places.isEmpty {
+                    Text(filtering ? "\(shown.count) of \(app.places.count)" : "\(app.places.count)").font(.title3).foregroundStyle(.tertiary)
+                }
+                Spacer()
+                if !app.places.isEmpty { filterField }
+            }
+            memories(shown)
+            if filtering && shown.isEmpty {
+                Text("No memories named like “\(filter)”").foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.top, 40)
+            }
         }
         .alert("Rename Memory", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $newName)
@@ -189,9 +188,42 @@ struct PlacesGrid: View {
     }
 
     /// The “+” tile (from the iPhone or a file), a memory being received, the memories, then the downloadable Zip-NeRF samples.
-    var memories: some View {
+    /// Filter field: tiles whose name contains the text (case and accents ignored); Escape or ✕ clears it.
+    var filterField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
+            TextField("Filter by name", text: $filter).textFieldStyle(.plain).frame(width: 170)
+                .focused($filterFocused)
+                .onExitCommand { filter = ""; filterFocused = false }
+            if !filter.isEmpty {
+                Button { filter = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .background(Color.primary.opacity(0.06), in: Capsule())
+        .background {                                                         // ⌘F and ⌃F: to the field (invisible buttons carry the shortcuts)
+            Button("") { filterFocused = true }.keyboardShortcut("f", modifiers: .command).opacity(0).allowsHitTesting(false)
+            Button("") { filterFocused = true }.keyboardShortcut("f", modifiers: .control).opacity(0).allowsHitTesting(false)
+        }
+    }
+
+    /// While filtering: only the matching memories and samples (no “+” tile, no tile being received).
+    func memories(_ shown: [Place]) -> some View {
         LazyVGrid(columns: Self.columns, alignment: .leading, spacing: 26) {
             // receiving on: the “+” tile waits for the iPhone until the user clicks it again (then receiving turns off)
+            if !filtering { newTile }
+            if !filtering, let i = peer.incoming, !app.places.contains(where: { $0.title == i.session }) { IncomingCard(incoming: i).transition(.opacity) }
+            ForEach(shown) { p in tile(p) }
+            // at the end: downloadable Zip-NeRF samples - always (also next to the user's own memories), except those already added or deleted by the user
+            // (“Delete…” on the sample tile)
+            let added = Set(app.places.compactMap { $0.sample?.id })
+            ForEach(Samples.all.filter { !added.contains($0.id) && !app.hiddenSamples.contains($0.id) && matches($0.title) }) { SampleCard(sample: $0) }
+        }
+        // tiles added, received or removed: the new one fades in and the others slide to their places
+        .animation(.spring(duration: 0.4), value: shown.map(\.id) + [peer.incoming?.session ?? ""])
+    }
+
+    var newTile: some View {
             Button {
                 if peer.denied { PeerReceiver.openSettings() }                     // no local network permission: go to Settings
                 else if peer.on { if peer.incoming == nil { app.receive(false) } } else { adding = true }
@@ -203,12 +235,13 @@ struct PlacesGrid: View {
                     if peer.denied { Button("Cancel") { app.receive(false) }.controlSize(.small).padding(8) }
                 }
                 .popover(isPresented: $adding, arrowEdge: .bottom) { sources }
-            if let i = peer.incoming, !app.places.contains(where: { $0.title == i.session }) { IncomingCard(incoming: i).transition(.opacity) }
-            ForEach(app.places) { p in
+    }
+
+    func tile(_ p: Place) -> some View {
                 let busy = job.running && job.isFor(p)
                 let queued = app.isQueued(p)
                 let fresh = p.file == nil && app.fresh.contains(p.package?.lastPathComponent ?? "")
-                Button { app.open(p) } label: { PlaceCard(place: p, busy: busy, hovered: hovered == p.id, fresh: fresh, queued: queued) }.buttonStyle(.plain)
+                return Button { app.open(p) } label: { PlaceCard(place: p, busy: busy, hovered: hovered == p.id, fresh: fresh, queued: queued) }.buttonStyle(.plain)
                     .contextMenu { menu(p) }
                     .overlay(alignment: .topTrailing) {
                         if hovered == p.id && !busy {
@@ -220,14 +253,6 @@ struct PlacesGrid: View {
                     .onHover { h in if h { hovered = p.id } else if hovered == p.id { hovered = nil } }
                     .modifier(Arrival(animate: fresh && !app.announced.contains(p.id)) { app.announced.insert(p.id) })
                     .transition(.asymmetric(insertion: .identity, removal: .scale(scale: 0.9).combined(with: .opacity)))
-            }
-            // at the end: downloadable Zip-NeRF samples - always (also next to the user's own memories), except those already added or deleted by the user
-            // (“Delete…” on the sample tile)
-            let added = Set(app.places.compactMap { $0.sample?.id })
-            ForEach(Samples.all.filter { !added.contains($0.id) && !app.hiddenSamples.contains($0.id) }) { SampleCard(sample: $0) }
-        }
-        // tiles added, received or removed: the new one fades in and the others slide to their places
-        .animation(.spring(duration: 0.4), value: app.places.map(\.id) + [peer.incoming?.session ?? ""])
     }
 
     /// Two sources for a new memory (the “+” tile).

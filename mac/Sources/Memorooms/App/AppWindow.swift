@@ -87,6 +87,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     appMenu.addItem(withTitle: "Hide \(Brand.name)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     appMenu.addItem(withTitle: "Quit \(Brand.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     appItem.submenu = appMenu; menu.addItem(appItem)
+    let editItem = NSMenuItem(), editMenu = NSMenu(title: "Edit")            // Edit: the standard text shortcuts (⌘Z, ⌘X, ⌘C, ⌘V, ⌘A) in text fields
+    editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+    editMenu.addItem(.separator())
+    editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    editItem.submenu = editMenu; menu.addItem(editItem)
     let helpItem = NSMenuItem(), helpMenu = NSMenu(title: "Help")            // Help: Licenses… (open source used, with licenses)
     let licenses = helpMenu.addItem(withTitle: "Licenses…", action: #selector(AppDelegate.showLicenses(_:)), keyEquivalent: "")
     licenses.target = delegate
