@@ -134,7 +134,7 @@ struct PlacesGrid: View {
     @State var hovered: String? = nil                                         // tile under the mouse: highlight and the “…” menu
     @State var adding = false                                                 // source choice after clicking the “+” tile
     @State var filter = ""                                                    // the list narrowed to names containing it
-    @FocusState var filterFocused: Bool                                       // ⌘F / ⌃F
+    @FocusState var filterFocused: Bool                                       // always, on the home screen: typing filters at once
     static let columns = [GridItem(.adaptive(minimum: 230, maximum: 320), spacing: 22)]
     var filtering: Bool { !filter.trimmingCharacters(in: .whitespaces).isEmpty }
     func matches(_ title: String) -> Bool {
@@ -194,17 +194,17 @@ struct PlacesGrid: View {
             Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
             TextField("Filter by name", text: $filter).textFieldStyle(.plain).frame(width: 170)
                 .focused($filterFocused)
-                .onExitCommand { filter = ""; filterFocused = false }
+                .onExitCommand { filter = "" }
+                .onAppear { DispatchQueue.main.async { filterFocused = true } }
+                .onChange(of: filterFocused) { _, now in                     // focus taken away (a click, a closed dialog): back to the field
+                    if !now { DispatchQueue.main.async { filterFocused = true } }
+                }
             if !filter.isEmpty {
                 Button { filter = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 5)
         .background(Color.primary.opacity(0.06), in: Capsule())
-        .background {                                                         // ⌘F and ⌃F: to the field (invisible buttons carry the shortcuts)
-            Button("") { filterFocused = true }.keyboardShortcut("f", modifiers: .command).opacity(0).allowsHitTesting(false)
-            Button("") { filterFocused = true }.keyboardShortcut("f", modifiers: .control).opacity(0).allowsHitTesting(false)
-        }
     }
 
     /// While filtering: only the matching memories and samples (no “+” tile, no tile being received).

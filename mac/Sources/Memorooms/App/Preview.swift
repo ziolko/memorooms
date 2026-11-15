@@ -22,8 +22,11 @@ import SwiftUI
     private var means = [Float](), opacities = [Float](), logScales = [Float]()   // gaussian data on the CPU (walking grid)
     var recordingFocal = 0.0, recordingWidth = 1.0                            // recording focal length (pixels of a texture of width recordingWidth)
     var C: [Double] = [0, 0, 0], yaw = 0.0, pitch = 0.0                       // camera position (world), view direction angles
-    @Published var walking = true                                             // walking (occupancy grid) / flying
-    @Published var flyHint: String? = nil                                     // bubble at the bottom center: how to switch to flying (Q / E, wall)
+    // movement (occupancy grid, Walker): walking - feet on the ground; flying (E up, Q down) - obstacles still block, the ceiling
+    // stops, touching the ground with Q lands (walking again); throughWalls - ghost mode (Space): moving freely, no walking, no collisions
+    @Published var walking = true
+    @Published var throughWalls = false
+    @Published var flyHint: String? = nil                                     // bubble in the middle: how to go through a wall (and back)
     private var flyHintTask: Task<Void, Never>? = nil
     @Published var speed = 1.0                                                // world units/s (Shift ×3); slider, saved in <place>/viewer.json
     var walker: Walker? = nil
@@ -95,10 +98,21 @@ import SwiftUI
         guard walking, let walker else { return }
         feetTarget = walker.feet(under: C); feet = feetTarget; C[1] = feet + eyeHeight
     }
-    func toggleWalk() {
-        let fromWall = walking && flyHint == Self.WALL_HINT                   // flying after the obstacle bubble: how to go back to walking
-        walking.toggle(); snap(); render()
-        if fromWall { showFlyHint("Press Space again to walk") } else { flyHintTask?.cancel(); flyHint = nil }
+    /// Space: ghost mode on - moving freely everywhere (no walking, no collisions) / off - walking when the ground is right below the
+    /// feet, otherwise flying where you are.
+    func toggleThroughWalls() {
+        let fromWall = !throughWalls && (flyHint == Self.WALL_HINT || flyHint == Self.FLOOR_HINT)   // went through after the obstacle bubble: how to go back
+        throughWalls.toggle()
+        if throughWalls { walking = false } else { landIfNear() }
+        render()
+        if fromWall { showFlyHint("Press Space again to stop going through walls") } else { flyHintTask?.cancel(); flyHint = nil }
+    }
+
+    /// Walking when there's ground within a step below (or above) the feet.
+    private func landIfNear() {
+        guard let walker else { return }
+        let f = C[1] - eyeHeight
+        if let g = walker.support(x: C[0], z: C[2], yLo: f - walker.step, yHi: f + walker.step) { walking = true; feet = f; feetTarget = g; startMoveTimer() }
     }
 
     /// Memory preview settings (<folder>/viewer.json): speed.
@@ -121,12 +135,13 @@ import SwiftUI
     var heldKeys = Set<Character>(), fast = false
     private var velocity = [0.0, 0.0, 0.0], moveTimer: Timer? = nil, lastTick = Date()   // velocity: (forward, side, up)
     static let RAMP = 0.1
-    static let WALL_HINT = "Something's in the way. Press Space to fly through it"
-    static let BLOCKED_HINT = 0.6                                             // s of blocked walking after which the “Space to fly through” bubble appears
+    static let WALL_HINT = "Something's in the way. Press Space to go through it"
+    static let FLOOR_HINT = "You're on the ground. Press Space to go through the floor"
+    static let BLOCKED_HINT = 0.6                                             // s of blocked movement after which the “Space to go through” bubble appears
     private var blockedSince: Date? = nil, lastBlocked = Date.distantPast
 
     func press(_ key: Character, down: Bool, shift: Bool) {
-        if down && walking && (key == "q" || key == "e") { showFlyHint("Press Space to fly up and down") }   // Q / E do nothing while walking
+        if key == "q" && down && walking && !heldKeys.contains("q") { showFlyHint(Self.FLOOR_HINT) }   // Q on the ground: the floor stops it
         if down { heldKeys.insert(key) } else { heldKeys.remove(key) }
         fast = shift
         if !heldKeys.isEmpty { startMoveTimer() }
@@ -169,32 +184,60 @@ import SwiftUI
     func move(fwd: Double, side: Double = 0, up: Double = 0) {
         let (_, right) = axes()
         let dx = sin(yaw) * fwd + right[0] * side, dz = cos(yaw) * fwd + right[2] * side
-        guard walking, let walker else { C[0] += dx; C[2] += dz; C[1] += up; render(); return }   // flying: no collision
-        if walker.body(x: C[0], z: C[2], feet: feetTarget) >= Walker.BLOCK {   // head inside an obstacle (e.g. after flying): exit without collision,
-            C[0] += dx; C[2] += dz; render(); return                           // feet unchanged (there's no ground inside a wall)
+        guard let walker else { C[0] += dx; C[2] += dz; C[1] += up; render(); return }
+        if walking && up > 0 { walking = false; feet = C[1] - eyeHeight }       // E: off the ground (Q: press)
+        if walking { walk(walker, dx, dz) } else { fly(walker, dx, dz, up) }
+        render()
+    }
+
+    /// Walking: feet on the ground (steps up and down, falling off edges), the head blocked by obstacles.
+    private func walk(_ walker: Walker, _ dx: Double, _ dz: Double) {
+        if walker.body(x: C[0], z: C[2], feet: feetTarget) >= Walker.BLOCK {   // head inside an obstacle (e.g. after going through walls): exit
+            C[0] += dx; C[2] += dz; return                                     // without collision, feet unchanged (no ground inside a wall)
         }
-        // with collision; a blocked step tries sliding along one axis
-        guard dx != 0 || dz != 0 else { render(); return }
+        guard dx != 0 || dz != 0 else { return }
         var best: (dx: Double, dz: Double, feet: Double)? = nil                // first possible step: straight or sliding along one axis
         for (ex, ez) in [(dx, dz), (dx, 0), (0, dz)] where best == nil && (ex != 0 || ez != 0) {
             if let newFeet = walker.tryStep(x: C[0] + ex, z: C[2] + ez, feet: feetTarget) { best = (ex, ez, newFeet) }
         }
-        // blocked = progress in the intended direction below half (also sliding along a wall at a sharp angle); after BLOCKED_HINT s
-        // of such attempts a bubble says you go through the obstacle by flying; a pause in attempts longer than 0.3 s restarts the count
-        var progress = 0.0
-        if let best {
-            let along: Double = best.dx * dx + best.dz * dz, intendedLength2: Double = dx * dx + dz * dz
-            progress = along / intendedLength2
-        }
-        let now = Date()
-        if progress >= 0.5 { blockedSince = nil }
-        else {
-            if blockedSince == nil || now.timeIntervalSince(lastBlocked) > 0.3 { blockedSince = now }
-            lastBlocked = now
-            if now.timeIntervalSince(blockedSince!) >= Self.BLOCKED_HINT { showFlyHint(Self.WALL_HINT) }
-        }
+        noteProgress(best.map { ($0.dx, $0.dz) }, dx, dz)
         if let best { C[0] += best.dx; C[2] += best.dz; feetTarget = best.feet }
-        render()
+    }
+
+    /// Flying: the body at its height blocks sideways (sliding along one axis), the ceiling stops going up, and going down onto the
+    /// ground (or the global floor) lands - walking again. Ghost mode: none of it.
+    private func fly(_ walker: Walker, _ dx: Double, _ dz: Double, _ up: Double) {
+        var f = C[1] - eyeHeight
+        if throughWalls || walker.body(x: C[0], z: C[2], feet: f) >= Walker.BLOCK {   // or inside an obstacle: out without collision
+            C[0] += dx; C[2] += dz; C[1] += up; return
+        }
+        if dx != 0 || dz != 0 {
+            var best: (Double, Double)? = nil
+            for (ex, ez) in [(dx, dz), (dx, 0), (0, dz)] where best == nil && (ex != 0 || ez != 0) {
+                if walker.body(x: C[0] + ex, z: C[2] + ez, feet: f) < Walker.BLOCK { best = (ex, ez) }
+            }
+            noteProgress(best, dx, dz)
+            if let best { C[0] += best.0; C[2] += best.1 }
+        }
+        if up > 0, walker.body(x: C[0], z: C[2], feet: f + up) < Walker.BLOCK { f += up }   // E: up to the ceiling
+        if up < 0 {                                                            // Q: down until the feet touch something
+            if let g = walker.support(x: C[0], z: C[2], yLo: f + up, yHi: f) ?? (f + up <= walker.floor ? walker.floor : nil) {
+                f = g; walking = true; feet = g; feetTarget = g
+            } else { f += up }
+        }
+        C[1] = f + eyeHeight
+    }
+
+    /// Blocked = progress in the intended direction below half (also sliding along a wall at a sharp angle); after BLOCKED_HINT s of such
+    /// attempts a bubble says Space goes through; a pause in attempts longer than 0.3 s restarts the count.
+    private func noteProgress(_ made: (Double, Double)?, _ dx: Double, _ dz: Double) {
+        var progress = 0.0
+        if let made { let along: Double = made.0 * dx + made.1 * dz, length2: Double = dx * dx + dz * dz; progress = along / length2 }
+        let now = Date()
+        if progress >= 0.5 { blockedSince = nil; return }
+        if blockedSince == nil || now.timeIntervalSince(lastBlocked) > 0.3 { blockedSince = now }
+        lastBlocked = now
+        if now.timeIntervalSince(blockedSince!) >= Self.BLOCKED_HINT { showFlyHint(Self.WALL_HINT) }
     }
 
     /// Camera forward and right unit vectors (world) from yaw and pitch; right is always horizontal.
@@ -328,16 +371,22 @@ struct PlaceViewer: View {
             HStack(spacing: 12) {
                 BackToMemories { onBack() }
                 Spacer()
-                Text(place.title).font(.headline)
-                Spacer()
-                Button { preview.toggleWalk() } label: { Label(preview.walking ? "Walking" : "Flying", systemImage: preview.walking ? "figure.walk" : "paperplane") }
-                    .help("Space: switch between walking and flying")
-                HStack(spacing: 6) {                                          // speed (saved in the place's viewer.json when the slider is released)
-                    Image(systemName: "hare")
-                    Slider(value: $preview.speed, in: 0.2...5, onEditingChanged: { if !$0 { preview.saveSettings() } }).frame(width: 110)
-                    Text(String(format: "%.1f", preview.speed)).monospacedDigit().frame(width: 28, alignment: .leading)
-                }.help("Walking speed")
+                if preview.throughWalls {                                     // only while collisions are off (Space); clicking turns them back on
+                    Button { preview.toggleThroughWalls() } label: { Label { Text("Ghost mode") } icon: { GhostIcon() } }
+                        .help("Going through walls, ceilings and floors. Space or click: they stop you again")
+                }
+                Menu {                                                        // speed (saved in the place's viewer.json)
+                    ForEach([0.25, 0.5, 1, 1.5, 2, 3], id: \.self) { s in
+                        Button { preview.speed = s; preview.saveSettings() } label: {
+                            if abs(preview.speed - s) < 0.01 { Label(Self.speedText(s), systemImage: "checkmark") } else { Text(Self.speedText(s)) }
+                        }
+                    }
+                } label: { Label(Self.speedText(preview.speed), systemImage: "hare") }
+                    .menuStyle(.borderlessButton).fixedSize().help("Moving speed")
                 Button { place.showInFinder() } label: { Label("Show in Finder", systemImage: "folder") }
+            }
+            .overlay {                                                        // the name in the middle of the window, not of the free space: it stays put
+                Text(place.title).font(.headline).lineLimit(1).truncationMode(.middle).frame(maxWidth: 360)   // when “Ghost mode” comes and goes
             }
             .padding(.horizontal, 16).padding(.top, 34).padding(.bottom, 10)
             .background(LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .top, endPoint: .bottom))
@@ -356,47 +405,65 @@ struct PlaceViewer: View {
                 }
             }.padding(.top, 80)
         }
-        .overlay(alignment: .bottom) {
+        .overlay {                                                            // controls, in the middle until the first drag or key (hideHint)
             if hint {
-                HStack(spacing: 26) {
-                    HintItem(symbol: "hand.draw", text: "Drag to look around")
-                    HintItem(symbol: "keyboard", text: "W A S D or arrows to walk")
-                    HintItem(symbol: "shift", text: "Hold Shift to go faster")
-                    HintItem(symbol: "space", text: "Space to walk or fly")
+                SwiftUI.Grid(alignment: .leading, horizontalSpacing: 44, verticalSpacing: 30) {
+                    GridRow {
+                        HintItem(symbol: "hand.draw", text: "Drag to look around")
+                        HintItem(symbol: "keyboard", text: "W A S D or arrows to walk")
+                    }
+                    GridRow {
+                        HintItem(symbol: "space", text: "Space to go through walls")
+                        HintItem(symbol: "arrow.up.and.down", text: "E / Q to fly up or down")
+                    }
+                    GridRow {
+                        HintItem(symbol: "shift", text: "Hold Shift to go faster")
+                    }
                 }
-                .padding(.horizontal, 22).padding(.vertical, 14).background(.ultraThinMaterial, in: Capsule()).padding(24)
-                .transition(.opacity)
-            } else if let flyHint = preview.flyHint {                         // Q / E or a wall while walking: how to switch to flying
-                HStack(spacing: 10) { Image(systemName: "space"); Text(flyHint) }
-                    .font(.title3).padding(.horizontal, 24).padding(.vertical, 14)
-                    .background(.ultraThinMaterial, in: Capsule()).padding(24)
-                    .transition(.opacity).allowsHitTesting(false)
+                .padding(.horizontal, 52).padding(.vertical, 44)
+                .glassEffect(.regular, in: .rect(cornerRadius: 36))
+                .allowsHitTesting(false).transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
+        }
+        .overlay {                                                            // blocked by a wall: how to go through it - in the middle, like the controls
+            if !hint, let flyHint = preview.flyHint {
+                HintItem(symbol: "space", text: flyHint)
+                    .padding(.horizontal, 52).padding(.vertical, 36)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 36))
+                    .transition(.opacity.combined(with: .scale(scale: 0.96))).allowsHitTesting(false)
             }
         }
         .animation(.easeOut(duration: 0.2), value: preview.flyHint)
-        .onAppear { preview.load(place); DispatchQueue.main.asyncAfter(deadline: .now() + 8) { hideHint() } }
+        .onAppear { preview.load(place) }
         .environment(\.colorScheme, .dark)
     }
+    /// Speed in the menu: 1× = 1 world unit per second (×3 with Shift).
+    static func speedText(_ s: Double) -> String { (s == s.rounded() ? String(format: "%.0f", s) : String(format: "%g", s)) + "×" }
     func hideHint() { if hint { withAnimation(.easeOut(duration: 0.6)) { hint = false } } }
 }
 
 struct HintItem: View {
     let symbol: String, text: String
-    var body: some View { HStack(spacing: 8) { Image(systemName: symbol).font(.title3); Text(text) }.foregroundStyle(.primary) }
+    var body: some View {
+        HStack(spacing: 16) {
+            Image(systemName: symbol).font(.system(size: 34, weight: .regular)).frame(width: 48)
+            Text(text).font(.system(size: 24, weight: .medium))
+        }.foregroundStyle(.primary)
+    }
 }
 
 /// Keyboard, Shift and scroll wheel from the window's event monitor (not via SwiftUI focus: Shift doesn't produce a key event, and a mouse
-/// click took away focus and stopped walking). W S A D Q E - movement (with repeats), Shift - flagsChanged, Space - walk / fly,
+/// click took away focus and stopped walking). W S A D Q E - movement (with repeats), Shift - flagsChanged, Space - through walls on / off,
 /// all keys released when the app is deactivated.
 struct InputCatcher: NSViewRepresentable {
     let preview: PreviewModel
     let onInput: () -> Void
     final class V: NSView {
         var preview: PreviewModel?, onInput: (() -> Void)?
-        var monitors = [Any](), resignObserver: Any?
+        var monitors = [Any](), releaseObservers = [Any]()
         override func viewDidMoveToWindow() {
             for monitor in monitors { NSEvent.removeMonitor(monitor) }; monitors = []
-            if let observer = resignObserver { NotificationCenter.default.removeObserver(observer); resignObserver = nil }
+            for observer in releaseObservers { NotificationCenter.default.removeObserver(observer) }; releaseObservers = []
             guard window != nil else { return }
             // event handlers return nil when they consumed the event, otherwise the event (passed on)
             monitors.append(NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
@@ -422,13 +489,18 @@ struct InputCatcher: NSViewRepresentable {
                 }
                 guard down, !event.isARepeat else { return event }
                 switch event.keyCode {
-                case 49: MainActor.assumeIsolated { preview.toggleWalk() }                               // Space: walk / fly
+                case 49: MainActor.assumeIsolated { preview.toggleThroughWalls() }                       // Space: through walls on / off
                 default: return event
                 }
                 view.onInput?(); return nil
             }!)
-            resignObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.preview?.releaseAll(); self?.preview?.fast = false }
+            // keys let go while something else gets them (another app, a menu - e.g. the speed menu -, a sheet): no key-up comes here,
+            // so moving would go on - all keys released
+            for (name, object) in [(NSApplication.didResignActiveNotification, nil), (NSMenu.didBeginTrackingNotification, nil),
+                                   (NSWindow.didResignKeyNotification, window)] as [(Notification.Name, Any?)] {
+                releaseObservers.append(NotificationCenter.default.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.preview?.releaseAll(); self?.preview?.fast = false }
+                })
             }
         }
     }
@@ -467,5 +539,40 @@ struct RebuildBanner: View {
             }
         }
         .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 8).background(.ultraThinMaterial, in: Capsule())
+    }
+}
+
+/// Ghost (SF Symbols has none): an outline like the other symbols in the bar (the hare), eyes and mouth as dots - in the text's color.
+struct GhostIcon: View {
+    var body: some View {
+        ZStack {
+            GhostShape(face: false).stroke(style: StrokeStyle(lineWidth: 1.0, lineJoin: .round))   // like the hare symbol's line
+            GhostShape(face: true).fill()
+        }.frame(width: 13, height: 15)
+    }
+}
+
+struct GhostShape: Shape {
+    var face: Bool                                                            // false: the outline, true: eyes and mouth
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        let w = r.width, h = r.height, x = r.minX, y = r.minY
+        func pt(_ u: Double, _ v: Double) -> CGPoint { CGPoint(x: x + u * w, y: y + v * h) }   // unit square -> rect
+        if face {
+            p.addEllipse(in: CGRect(origin: pt(0.3, 0.32), size: CGSize(width: 0.13 * w, height: 0.16 * h)))
+            p.addEllipse(in: CGRect(origin: pt(0.57, 0.32), size: CGSize(width: 0.13 * w, height: 0.16 * h)))
+            p.addEllipse(in: CGRect(origin: pt(0.45, 0.6), size: CGSize(width: 0.1 * w, height: 0.1 * h)))
+            return p
+        }
+        // a sheet ghost: round head, sides flaring out a little, a hem of three uneven drapes
+        p.move(to: pt(0.02, 0.92))
+        p.addCurve(to: pt(0.5, 0.0), control1: pt(0.08, 0.55), control2: pt(0.05, 0.0))
+        p.addCurve(to: pt(0.98, 0.92), control1: pt(0.95, 0.0), control2: pt(0.92, 0.55))
+        p.addQuadCurve(to: pt(0.78, 0.86), control: pt(0.9, 1.02))
+        p.addQuadCurve(to: pt(0.5, 0.94), control: pt(0.66, 1.06))
+        p.addQuadCurve(to: pt(0.24, 0.86), control: pt(0.36, 1.0))
+        p.addQuadCurve(to: pt(0.02, 0.92), control: pt(0.1, 1.04))
+        p.closeSubpath()
+        return p
     }
 }
