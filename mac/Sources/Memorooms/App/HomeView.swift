@@ -117,6 +117,13 @@ struct SampleCard: View {
     }
 }
 
+/// “New” badge on a memory never started (its “Start” / “Add to Existing Memory” are on its own screen).
+struct NewBadge: View {
+    var body: some View {
+        Text("New").font(.caption.weight(.semibold)).foregroundStyle(.white).padding(.horizontal, 8).padding(.vertical, 3).background(Color.accentColor, in: Capsule())
+    }
+}
+
 /// “Sample” badge on a sample tile and on memories made from it (not our recording).
 struct SampleBadge: View {
     var body: some View {
@@ -160,6 +167,7 @@ struct PlacesGrid: View {
     @State var hovered: String? = nil                                         // tile under the mouse: highlight and the “…” menu
     @State var adding = false                                                 // source choice after clicking the “+” tile
     @State var showTips = false
+    static let columns = [GridItem(.adaptive(minimum: 230, maximum: 320), spacing: 22)]
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -168,55 +176,7 @@ struct PlacesGrid: View {
                 Spacer()
                 HomeView.tipsButton($showTips)
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 230, maximum: 320), spacing: 22)], alignment: .leading, spacing: 26) {
-                // receiving on: the “+” tile waits for the iPhone until the user clicks it again (then receiving turns off)
-                Button {
-                    if peer.denied { PeerReceiver.openSettings() }                     // no local network permission: go to Settings
-                    else if peer.on { if peer.incoming == nil { app.receive(false) } } else { adding = true }
-                } label: {
-                    NewCard(hovered: hovered == NewCard.id, waiting: peer.on, problem: peer.problem, denied: peer.denied)
-                }.buttonStyle(.plain).help(peer.denied ? PeerReceiver.deniedText : peer.on ? "Click to stop receiving from your iPhone" : "")
-                    .onHover { h in if h { hovered = NewCard.id } else if hovered == NewCard.id { hovered = nil } }
-                    .overlay(alignment: .topTrailing) {                                // no permission: cancel receiving (the tile goes back to “+”)
-                        if peer.denied { Button("Cancel") { app.receive(false) }.controlSize(.small).padding(8) }
-                    }
-                    .popover(isPresented: $adding, arrowEdge: .bottom) { sources }
-                if let i = peer.incoming, !app.places.contains(where: { $0.dir.lastPathComponent == i.session }) { IncomingCard(incoming: i).transition(.opacity) }
-                ForEach(app.places) { p in
-                    let busy = job.running && job.isFor(p)
-                    let fresh = p.file == nil && app.fresh.contains(p.dir.lastPathComponent)
-                    let queued = app.isQueued(p)
-                    Button { app.open(p) } label: { PlaceCard(place: p, busy: busy, hovered: hovered == p.id, fresh: fresh, queued: queued) }.buttonStyle(.plain)
-                        .contextMenu { menu(p) }
-                        .overlay(alignment: .top) {                                    // the next step for a memory never run: “Start”, or the queue while another runs
-                            if p.notStarted && !busy && !queued {
-                                Color.clear.aspectRatio(4 / 3, contentMode: .fit).overlay(alignment: .bottomTrailing) {
-                                    Button { app.resume(p) } label: {
-                                        Label(job.running ? "Add to Queue" : "Start", systemImage: job.running ? "text.badge.plus" : "play.fill")
-                                    }
-                                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.small).padding(8)
-                                    .help(job.running ? "Starts by itself when the memory being created now is done" : "Turn this recording into a 3D memory")
-                                }
-                            }
-                        }
-                        .overlay(alignment: .topTrailing) {
-                            if hovered == p.id && !busy {
-                                Menu { menu(p) } label: { Image(systemName: "ellipsis").font(.body.weight(.bold)).frame(width: 26, height: 26) }
-                                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                                    .background(.regularMaterial, in: Circle()).padding(8)
-                            }
-                        }
-                        .onHover { h in if h { hovered = p.id } else if hovered == p.id { hovered = nil } }
-                        .modifier(Arrival(animate: fresh && !app.announced.contains(p.dir.lastPathComponent)) { app.announced.insert(p.dir.lastPathComponent) })
-                        .transition(.asymmetric(insertion: .identity, removal: .scale(scale: 0.9).combined(with: .opacity)))
-                }
-                // at the end: downloadable Zip-NeRF samples - always (also next to the user's own memories), except those already added or deleted by the user
-                // (“Delete…” on the sample tile)
-                let added = Set(app.places.compactMap { $0.sample?.id })
-                ForEach(Samples.all.filter { !added.contains($0.id) && !app.hiddenSamples.contains($0.id) }) { SampleCard(sample: $0) }
-            }
-            // tiles added, received or removed: the new one fades in and the others slide to their places
-            .animation(.spring(duration: 0.4), value: app.places.map(\.id) + [peer.incoming?.session ?? ""])
+            memories
         }
         .alert("Rename Memory", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $newName)
@@ -225,7 +185,49 @@ struct PlacesGrid: View {
         }
         .confirmationDialog("Move “\(toDelete?.title ?? "")” to the Trash?", isPresented: Binding(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } })) {
             Button("Move to Trash", role: .destructive) { if let p = toDelete { app.trash(p) }; toDelete = nil }
-        } message: { Text("You can get it back from the Trash.") }
+        } message: { Text("With its recordings. You can get it back from the Trash.") }
+    }
+
+    /// The “+” tile (from the iPhone or a file), a memory being received, the memories, then the downloadable Zip-NeRF samples.
+    var memories: some View {
+        LazyVGrid(columns: Self.columns, alignment: .leading, spacing: 26) {
+            // receiving on: the “+” tile waits for the iPhone until the user clicks it again (then receiving turns off)
+            Button {
+                if peer.denied { PeerReceiver.openSettings() }                     // no local network permission: go to Settings
+                else if peer.on { if peer.incoming == nil { app.receive(false) } } else { adding = true }
+            } label: {
+                NewCard(hovered: hovered == NewCard.id, waiting: peer.on, problem: peer.problem, denied: peer.denied)
+            }.buttonStyle(.plain).help(peer.denied ? PeerReceiver.deniedText : peer.on ? "Click to stop receiving from your iPhone" : "")
+                .onHover { h in if h { hovered = NewCard.id } else if hovered == NewCard.id { hovered = nil } }
+                .overlay(alignment: .topTrailing) {                                // no permission: cancel receiving (the tile goes back to “+”)
+                    if peer.denied { Button("Cancel") { app.receive(false) }.controlSize(.small).padding(8) }
+                }
+                .popover(isPresented: $adding, arrowEdge: .bottom) { sources }
+            if let i = peer.incoming, !app.places.contains(where: { $0.title == i.session }) { IncomingCard(incoming: i).transition(.opacity) }
+            ForEach(app.places) { p in
+                let busy = job.running && job.isFor(p)
+                let queued = app.isQueued(p)
+                let fresh = p.file == nil && app.fresh.contains(p.package?.lastPathComponent ?? "")
+                Button { app.open(p) } label: { PlaceCard(place: p, busy: busy, hovered: hovered == p.id, fresh: fresh, queued: queued) }.buttonStyle(.plain)
+                    .contextMenu { menu(p) }
+                    .overlay(alignment: .topTrailing) {
+                        if hovered == p.id && !busy {
+                            Menu { menu(p) } label: { Image(systemName: "ellipsis").font(.body.weight(.bold)).frame(width: 26, height: 26) }
+                                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                                .background(.regularMaterial, in: Circle()).padding(8)
+                        }
+                    }
+                    .onHover { h in if h { hovered = p.id } else if hovered == p.id { hovered = nil } }
+                    .modifier(Arrival(animate: fresh && !app.announced.contains(p.id)) { app.announced.insert(p.id) })
+                    .transition(.asymmetric(insertion: .identity, removal: .scale(scale: 0.9).combined(with: .opacity)))
+            }
+            // at the end: downloadable Zip-NeRF samples - always (also next to the user's own memories), except those already added or deleted by the user
+            // (“Delete…” on the sample tile)
+            let added = Set(app.places.compactMap { $0.sample?.id })
+            ForEach(Samples.all.filter { !added.contains($0.id) && !app.hiddenSamples.contains($0.id) }) { SampleCard(sample: $0) }
+        }
+        // tiles added, received or removed: the new one fades in and the others slide to their places
+        .animation(.spring(duration: 0.4), value: app.places.map(\.id) + [peer.incoming?.session ?? ""])
     }
 
     /// Two sources for a new memory (the “+” tile).
@@ -255,7 +257,7 @@ struct PlacesGrid: View {
     @ViewBuilder func menu(_ p: Place) -> some View {
         if app.isQueued(p) { Button("Remove from Queue") { app.dequeue(p) }; Divider() }
         Button("Rename…") { newName = p.title; renaming = p }
-        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([p.file ?? p.dir]) }
+        Button("Show in Finder") { p.showInFinder() }
         Divider()
         Button("Delete…", role: .destructive) { toDelete = p }.disabled(job.running && job.isFor(p))
     }
@@ -300,7 +302,7 @@ struct NewCard: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.accentColor.opacity(hovered ? 0.6 : 0.35), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
             VStack(alignment: .leading, spacing: 4) {
-                Text(denied ? "Allow local network access" : waiting ? "Ready for your iPhone" : "New memory").font(.body.weight(.semibold))
+                Text(denied ? "Allow local network access" : waiting ? "Ready for your iPhone" : "New memory").font(.body.weight(.semibold)).lineLimit(1)
                 Text(waiting ? "This Mac shows up as “\(Host.current().localizedName ?? "Mac")”" : "From your iPhone, a video or photos").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }
@@ -309,7 +311,7 @@ struct NewCard: View {
     }
 }
 
-/// Memory being received from the iPhone (before place.json and the regular tile exist).
+/// Memory being received from the iPhone (before its regular tile exists).
 struct IncomingCard: View {
     let incoming: PeerReceiver.Incoming
     var body: some View {
@@ -348,7 +350,10 @@ struct PlaceCard: View {
                     if let im = NSImage(contentsOf: place.thumb) { Image(nsImage: im).resizable().scaledToFill() }
                     else { Image(systemName: place.supported ? "photo" : "questionmark.square.dashed").font(.largeTitle).foregroundStyle(.tertiary) }
                 }
-                .overlay(alignment: .topLeading) { if place.isSample { SampleBadge().padding(8).help(Samples.notOurs) } }
+                .overlay(alignment: .topLeading) {
+                    if place.isSample { SampleBadge().padding(8).help(Samples.notOurs) }
+                    else if place.notStarted && !busy && !queued { NewBadge().padding(8).help("Not made yet: open it to start it or add it to another memory") }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(fresh ? Color.accentColor : Color.primary.opacity(hovered ? 0.25 : 0.08), lineWidth: fresh ? 2 : 1))
                 .shadow(color: .black.opacity(hovered ? 0.18 : 0.08), radius: hovered ? 10 : 4, y: hovered ? 4 : 2)
@@ -370,11 +375,98 @@ struct PlaceCard: View {
 
     /// Status dot color and text under the title.
     var status: (color: Color, text: String) {
-        if busy { return (.orange, "Working…") }
+        let recordings = place.recordings.count > 1 ? " · \(place.recordings.count) recordings" : ""
+        if busy { return (.orange, (place.remaking ? "Adding recordings…" : "Working…")) }
         if queued { return (.orange.opacity(0.5), "Queued") }
         if !place.supported { return (.red, "Not supported") }
-        if place.done { return (.green, "Ready") }
+        if place.remaking {
+            return (.secondary, FileManager.default.fileExists(atPath: place.files.runLog) ? "Adding recordings: not finished" : "Recordings added: not made yet")
+        }
+        if place.done { return (.green, "Ready" + recordings) }
         if !place.notStarted { return (.secondary, "Not finished") }
-        return fresh ? (.accentColor, "New") : (.secondary, "Not started")
+        return fresh ? (.accentColor, "New" + recordings) : (.secondary, "Not started" + recordings)
+    }
+}
+
+
+/// “Add to Existing Memory” on a memory never started: its recordings go into another memory (of the same place), which is made again
+/// from all its recordings; this one goes to the Trash (AppModel.add). Hidden when there's no memory to add to.
+struct AddToExisting: View {
+    @EnvironmentObject var app: AppModel
+    let place: Place
+    @State private var choosing = false
+    @State private var target: Place? = nil                                   // chosen: confirmation of what will happen
+
+    var body: some View {
+        let targets = app.targets(for: place)
+        if !targets.isEmpty {
+            Button { choosing = true } label: { Label("Add to Existing Memory", systemImage: "square.and.arrow.down.on.square") }
+                .buttonStyle(.bordered).fixedSize()
+                .sheet(item: $target) { o in AddConfirm(place: place, target: o) { app.add(place, to: o) } }
+                .popover(isPresented: $choosing, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Add “\(place.title)” to:").font(.headline)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(targets) { o in
+                                    Button { choosing = false; target = o } label: {
+                                        Text(o.title).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                    }.buttonStyle(.borderless).padding(.vertical, 3)
+                                }
+                            }
+                        }.frame(maxHeight: 320)
+                    }.padding(14).frame(width: 300)
+                }
+                .help("Use this recording to fill in another memory of the same place: it is copied into that memory, which can then be made again from all its recordings, and this one goes to the Trash.")
+        }
+    }
+}
+
+/// What “Add to Existing Memory” does, as a picture: this recording's tile flows into the other memory's tile (its recording count
+/// grows), then that memory is made again when the user starts it; this one goes away.
+struct AddConfirm: View {
+    let place: Place, target: Place, add: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let total = target.recordings.count + place.recordings.count
+        VStack(spacing: 22) {
+            Text("Add to “\(target.title)”?").font(.title2.weight(.semibold)).multilineTextAlignment(.center)
+            HStack(spacing: 14) {
+                tile(place, caption: place.recordings.count == 1 ? "1 recording" : "\(place.recordings.count) recordings")
+                Image(systemName: "arrow.right.circle.fill").font(.system(size: 30)).foregroundStyle(Color.accentColor)
+                tile(target, caption: "\(total) recordings").overlay(alignment: .topTrailing) {
+                    Text("+\(place.recordings.count)").font(.callout.weight(.bold)).foregroundStyle(.white)
+                        .padding(.horizontal, 9).padding(.vertical, 4).background(Color.accentColor, in: Capsule()).offset(x: 8, y: -8)
+                }
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                step("arrow.triangle.2.circlepath.circle.fill", .green, "Click Rebuild in “\(target.title)” when you're ready - until then you see the current version")
+                step("trash.circle.fill", .secondary, "“\(place.title)” is moved to the Trash")
+            }.font(.callout).frame(maxWidth: 360, alignment: .leading)
+            HStack(spacing: 12) {
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Add") { dismiss(); add() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            }.controlSize(.large)
+        }
+        .padding(28).frame(width: 440)
+    }
+
+    private func tile(_ p: Place, caption: String) -> some View {
+        VStack(spacing: 6) {
+            Color.secondary.opacity(0.15).aspectRatio(4 / 3, contentMode: .fit).frame(width: 150)
+                .overlay { if let im = NSImage(contentsOf: p.thumb) { Image(nsImage: im).resizable().scaledToFill() } }
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.1)))
+            Text(p.title).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).frame(width: 150)
+            Text(caption).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func step(_ icon: String, _ color: Color, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: icon).foregroundStyle(color).font(.body)
+            Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

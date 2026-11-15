@@ -2,9 +2,10 @@
 // link as AirDrop; also over a shared Wi-Fi network) and Bonjour “_memorooms._tcp” (this Mac advertises itself under its own name). Protocol v1 over TCP
 // (PeerProtocol in shared/: message = 4 BE bytes of header length, JSON header {v, session, name, size}, size bytes of content; reply = 4 BE bytes + JSON
 // {ok, photos, state, stage, lines} - a common status shape for all receivers, so the iPhone app doesn't distinguish
-// the target). Special names: "status" (state query, size 0) and "done" (end of session). Files land in Places/<session>/capture/ (“<session> 2”, … when a memory with that name exists); after “done”
-// place.json is created with the video (video.mov, back.mov or the first .mov/.mp4). No automatic processing start: the user
-// starts the place in the window (rule: nothing starts on its own). In the window, listening is toggled by the “+” tile; always off after launch.
+// the target). Special names: "status" (state query, size 0) and "done" (end of session). Files land in Library/.incoming/<session>/
+// (“<session> 2”, … when that session was received before: <session>.received); after “done” the recording becomes a new memory, not
+// made yet (Library.newMemory). Nothing starts on its own: the user starts it in the window. In the window, listening is toggled by
+// the “+” tile; always off after launch.
 import AppKit
 import Foundation
 import MemoroomsShared
@@ -27,7 +28,7 @@ import Network
     }
     /// Local network permission denied: DNS-SD error kDNSServiceErr_PolicyDenied (-65570).
     nonisolated static func policyDenied(_ e: NWError) -> Bool { if case .dns(let c) = e, c == -65570 { return true }; return false }
-    var onSession: ((URL, Bool) -> Void)? = nil                               // after “done”: place folder, whether it contains a video
+    var onSession: ((URL, Bool) -> Void)? = nil                               // after “done”: the new memory's package (no video: the received folder), whether it has a video
     private var listener: NWListener? = nil
     /// Local network permission check: on macOS, when denied, the listener may still be “ready” while the Bonjour advertisement silently
     /// fails - browsing for our own service when denied waits with kDNSServiceErr_PolicyDenied (and returns to “ready” once allowed).
@@ -89,7 +90,7 @@ import Network
         }
         newListener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
-            let session = PeerSession(connection, base: Brand.places, queue: self.queue, mac: name)
+            let session = PeerSession(connection, base: Library.incomingDir, queue: self.queue, mac: name)
             session.progress = { [weak self] incoming in Task { @MainActor in self?.incoming = incoming } }
             session.finished = { [weak self] dir, video in Task { @MainActor in self?.incoming = nil; self?.onSession?(dir, video) } }
             session.closed = { [weak self, weak session] in   // also a bare reachability check from the iPhone (connection without a message)
@@ -114,7 +115,7 @@ import Network
 final class PeerSession: @unchecked Sendable {
     static let chunk = 1 << 20
     private let connection: NWConnection, base: URL, queue: DispatchQueue, mac: String
-    private var dir: URL? = nil, session = "", files = 0                     // dir: <place>/capture of this session
+    private var dir: URL? = nil, session = "", files = 0                     // dir: the session's folder in Library/.incoming
     var progress: (PeerReceiver.Incoming?) -> Void = { _ in }
     var finished: (URL, Bool) -> Void = { _, _ in }
     var closed: () -> Void = {}
@@ -156,40 +157,44 @@ final class PeerSession: @unchecked Sendable {
     }
 
     private func handle(_ header: PeerProtocol.Header) {
-        if dir == nil {                                                       // first message: the session's capture folder
+        if dir == nil {                                                       // first message: the session's recording folder
             let id = URL(fileURLWithPath: header.session).lastPathComponent
             guard !id.isEmpty, !id.hasPrefix(".") else { drop("bad session name “\(header.session)”"); return }
-            // A finished memory with this name is never written into: the session gets the first free name (“id 2”, …), like a file import.
-            // A folder without place.json is an earlier receive of this session that broke off: continue in it.
-            var placeDir = base.appendingPathComponent(id), number = 2
-            while FileManager.default.fileExists(atPath: PlaceFiles(placeDir.path).placeJSON) {
-                placeDir = base.appendingPathComponent("\(id) \(number)"); number += 1
+            // A session received completely (<session>.received next to its folder) is never written into: the session gets the first free
+            // name (“id 2”, …). A folder without it is an earlier receive of this session that broke off: continue in it.
+            var recordingDir = base.appendingPathComponent(id), number = 2
+            while FileManager.default.fileExists(atPath: recordingDir.appendingPathExtension("received").path) {
+                recordingDir = base.appendingPathComponent("\(id) \(number)"); number += 1
             }
-            session = placeDir.lastPathComponent
-            let captureDir = URL(fileURLWithPath: PlaceFiles(placeDir.path).capture, isDirectory: true)
-            do { try FileManager.default.createDirectory(at: captureDir, withIntermediateDirectories: true) } catch {
-                drop("can't create \(captureDir.path): \(error)"); return
+            session = recordingDir.lastPathComponent
+            do { try FileManager.default.createDirectory(at: recordingDir, withIntermediateDirectories: true) } catch {
+                drop("can't create \(recordingDir.path): \(error)"); return
             }
-            dir = captureDir
+            dir = recordingDir
         }
         guard let dir else { return }
-        let doneMarker = dir.appendingPathComponent(".received")              // “done” marker on disk: status after reconnecting is also “done”
+        let doneMarker = dir.appendingPathExtension("received")               // “done” marker on disk: status after reconnecting is also “done”
         switch header.name {
         case PeerProtocol.statusName:
             if let marker = try? String(contentsOf: doneMarker, encoding: .utf8) {
-                replyDone(video: marker == "video")
+                replyDone(video: marker == "video", memory: nil)
             } else {
                 reply(state: "receiving", stage: "Receiving on \(mac)…")
             }
             readMessage()
         case PeerProtocol.doneName:
-            let video: Bool
-            do { video = try makePlace() } catch { drop("can't write place.json: \(error)"); return }   // the phone keeps the recording and can retry
-            let place = dir.deletingLastPathComponent()
+            let video = Library.media(in: dir) != nil
+            var memory = dir
+            if video {                                                         // the phone keeps the recording and can retry
+                for extra in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] where extra.hasPrefix(".") {
+                    try? FileManager.default.removeItem(at: dir.appendingPathComponent(extra))
+                }
+                do { memory = try Library.newMemory(title: session, recordings: [(dir, false)]) } catch { drop("can't make the memory: \(error)"); return }
+            }
             do { try (video ? "video" : "novideo").write(to: doneMarker, atomically: true, encoding: .utf8) } catch {
                 print("peer: can't write \(doneMarker.path) (a reconnecting phone won't see “done”): \(error)")
             }
-            replyDone(video: video); finished(place, video); readMessage()
+            replyDone(video: video, memory: memory); finished(memory, video); readMessage()
         default:
             let name = URL(fileURLWithPath: header.name).lastPathComponent
             guard !name.isEmpty, !name.hasPrefix("."), header.size >= 0 else { drop("bad file name “\(header.name)”"); return }
@@ -222,17 +227,10 @@ final class PeerSession: @unchecked Sendable {
         }
     }
 
-    /// place.json with the session's video (if any); the place appears in the window, started manually. Throws if place.json can't be written.
-    private func makePlace() throws -> Bool {
-        guard let dir else { return false }
-        return try RecordingImport.makePlace(capture: dir, title: session)
-    }
-
-    private func replyDone(video: Bool) {
-        let fileCount = ((try? FileManager.default.contentsOfDirectory(atPath: dir?.path ?? "")) ?? []).filter { !$0.hasPrefix(".") }.count
+    private func replyDone(video: Bool, memory: URL?) {
         reply(state: "done", stage: video ? "Received by Memorooms on \(mac). Open it there and click Start to create the 3D memory."
                                            : "Received by Memorooms on \(mac), but there is no video in this session.",
-              lines: ["\(fileCount) files", "Saved in \(dir?.deletingLastPathComponent().path ?? "")"])
+              lines: ["\(files) files"] + (memory.map { ["Saved as “\($0.lastPathComponent)”"] } ?? []))
     }
 
     /// Sends a reply: 4-byte big-endian length + JSON.

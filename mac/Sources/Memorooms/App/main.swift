@@ -7,14 +7,14 @@ let args = CommandLine.arguments
 func usage() -> Never {
     print("""
     usage:  Memorooms [gui [<D>]]         window: video selection, progress, splat preview (<D>: existing results folder)
-            Memorooms run <video> <D>      whole pipeline (steps with a <D>/.done_<step> marker are skipped)
+            Memorooms run <D> <recording>...  whole pipeline on one or more recordings of a place (steps with a <D>/.done_<step> marker
+                                           are skipped); the result goes to the memory's folder in the library (MEMOROOMS_LIBRARY)
             Memorooms receive              receive recordings from an iPhone without a window (diagnostics; always active in the window)
-            Memorooms import <file>        add a .memorooms recording as a new place (like a network receive), print its folder
-                                           (MEMOROOMS_PLACES=<folder>: places elsewhere, for tests)
+            Memorooms import <file>        add a .memorooms recording to the library's recordings (like a network receive), print its folder
             Memorooms <step> ...
       cleanup <D>...        remove intermediate data of finished steps (MEMOROOMS_KEEP=1 disables cleanup)
       models                step 0: download missing CoreML models (ModelStore.swift)
-      frames <video> <D>    step 1: frames from the video -> <D>/video, valid.png, video.json
+      frames <D> <recording>...  step 1: frames of all recordings -> <D>/video, valid.png, bands/, video.json (Recordings.swift)
       masks <D>             step 2: keyframes and test frames, person masks -> <D>/keyframes.json, masks/
       colmap <D>            step 3: COLMAP -> <D>/colmap/model, points_colmap.json, lens in video.json
       scale <D>             step 4: metric scale -> <D>/colmap/metric_scale.json
@@ -41,27 +41,18 @@ do {
         }
         receiver.start()
         withExtendedLifetime(receiver) { RunLoop.main.run() }
-    case "import" where args.count == 3:                                      // .memorooms file -> new place, not started (Import.swift)
+    case "import" where args.count == 3:                                      // .memorooms file -> a recording in the library (Import.swift)
         print(try RecordingImport.run(URL(fileURLWithPath: args[2])).path)
-    case "run" where args.count == 4: try Pipeline.run(src: args[2], placeDir: args[3])
-    case "library-recorded" where args.count == 2:                             // one-off: recording date in library file headers
-        let iso = ISO8601DateFormatter()
-        for file in Library.plys() {
-            let meta = Library.readHeaderMeta(file.path)
-            guard meta.recorded == nil, let id = meta.id else { continue }
-            let placeDir = Brand.places.appendingPathComponent(id).path
-            guard FileManager.default.fileExists(atPath: placeDir), let recorded = Library.recorded(placeDir: placeDir) else {
-                print("skipped: \(file.lastPathComponent)")
-                continue
-            }
-            try Library.setComments(file.path, ["recorded": iso.string(from: recorded)])
-            print("\(file.lastPathComponent): recorded \(recorded)")
-        }
+    case "run" where args.count >= 4:                                                               // run <place> <recording>... (Recordings.swift)
+        let placeDir = args[2], videos = args.dropFirst(3).map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        try FileManager.default.createDirectory(atPath: placeDir, withIntermediateDirectories: true)
+        try Recordings.save(videos, placeDir: placeDir)
+        try Pipeline.run(recordings: videos, placeDir: placeDir)
     case "cleanup" where args.count >= 3:                                     // clean up places (as after pipeline steps; Pipeline.swift Cleanup)
         for placeDir in args.dropFirst(2) { print(String(format: "%@: %.2f GB", placeDir, Double(Cleanup.run(placeDir)) / 1e9)) }
     case Pipeline.Step.models.command where args.count == 2: try ModelStore.run()               // download missing CoreML models
     case Pipeline.Step.sample.command where args.count == 3: try Samples.run(placeDir: args[2])        // Zip-NeRF sample video into <D>/capture (Samples.swift)
-    case Pipeline.Step.frames.command where args.count == 4: try await Frames.run(src: args[2], placeDir: args[3])
+    case Pipeline.Step.frames.command where args.count >= 4: try await Recordings.decode(Array(args.dropFirst(3)), placeDir: args[2])   // frames <D> <recording>...
     case Pipeline.Step.masks.command where args.count == 3: try Masks.run(placeDir: args[2])
     case Pipeline.Step.colmap.command where args.count == 3: try Colmap.run(placeDir: args[2])
     case Pipeline.Step.scale.command where args.count == 3: try Scale.run(placeDir: args[2])

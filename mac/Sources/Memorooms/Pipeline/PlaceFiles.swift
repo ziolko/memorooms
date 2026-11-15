@@ -54,6 +54,7 @@ struct PlaceFiles {
     var sessionIndex: String { "\(dir)/session/index.json" }                  // Session.Index
     var sessionWorld: String { "\(dir)/session/world.json" }
     var sessionPoints: String { "\(dir)/session/points.json" }
+    var sessionLidar: String { "\(dir)/session/lidar.json" }                  // LiDAR depth as points (Depth, DepthCons; iPhone Pro recordings)
     var goodFrames: String { "\(dir)/session/good_frames.json" }              // Split.GoodFrames
     var splitJSON: String { "\(dir)/session/split.json" }
     var sessionGains: String { "\(dir)/session/gains.json" }                 // FrameGains.Saved: log brightness gain per session frame, tone mapping mode

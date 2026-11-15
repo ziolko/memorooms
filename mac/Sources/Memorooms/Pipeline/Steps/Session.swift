@@ -53,17 +53,17 @@ enum Session {
     /// camera). Result only when the median spread < IMU_MAX_SPREAD; returns (vertical, spread [°]).
     static let IMU_MAX_SPREAD = 3.0
     static func imuUp(placeDir: String, times: [Double], Rs: [M3]) -> (V3, Double)? {
-        guard let cap = Scale.capture(placeDir), let t0 = cap.frames.first?.t,
-              let d = FileManager.default.contents(atPath: "\(cap.dir)/\(MotionFile.fileName)"),
-              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let samples = j[MotionFile.samplesKey] as? [[Double]], samples.count > 100 else { return nil }
+        guard let samples = Recordings.motion(placeDir) else { return nil }                      // all recordings, on the frames' clock
         let ts = samples.map { $0[MotionFile.time] }, gc = MotionFile.gravity
-        func gravityAt(_ t: Double) -> V3 {
+        func gravityAt(_ t: Double) -> V3? {                                   // nil: no sample near (a recording without motion)
             var lo = 0, hi = ts.count - 1
             while lo < hi { let mid = (lo + hi) / 2; if ts[mid] < t { lo = mid + 1 } else { hi = mid } }
             if lo > 0 && abs(ts[lo - 1] - t) < abs(ts[lo] - t) { lo -= 1 }
-            return (samples[lo][gc], samples[lo][gc + 1], samples[lo][gc + 2])
+            return abs(ts[lo] - t) < 0.1 ? (samples[lo][gc], samples[lo][gc + 1], samples[lo][gc + 2]) : nil
         }
-        let gravity = times.map { gravityAt(t0 + $0) }
+        let near = times.indices.compactMap { i in gravityAt(times[i]).map { (Rs[i], $0) } }
+        guard near.count >= times.count / 2 else { return nil }
+        let Rs = near.map { $0.0 }, gravity = near.map { $0.1 }
         var best: (V3, Double)? = nil
         for perm in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
             for sx in [1.0, -1.0] { for sy in [1.0, -1.0] { for sz in [1.0, -1.0] {

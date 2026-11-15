@@ -190,7 +190,14 @@ enum Depth {
         let env = ProcessInfo.processInfo.environment
         let files = PlaceFiles(placeDir), outDir = env["LSP_DEPTH_OUT"] ?? files.depthDA3P, t0 = Date()
         let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionIndex)))
-        let pointsByName = try JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionPoints)))
+        var pointsByName = try JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionPoints)))
+        // iPhone Pro recordings: LiDAR depth as more points (dense where it reaches; DA3 is bent on smooth walls); also for depth-cons
+        let every = Int(ProcessInfo.processInfo.environment["MEMOROOMS_LIDAR_EVERY"] ?? "") ?? 1
+        if every > 0, let lidar = Scale.lidarPoints(placeDir: placeDir, every: every) {
+            print(lidar.note)
+            for (name, pts) in lidar.points { pointsByName[name, default: []] += pts }
+            try JSONSerialization.data(withJSONObject: lidar.points).write(to: URL(fileURLWithPath: files.sessionLidar))
+        } else if FileManager.default.fileExists(atPath: files.sessionLidar) { try FileManager.default.removeItem(atPath: files.sessionLidar) }
         let images = index.images, N = images.count, W = index.tex[0], H = index.tex[1]
         try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
         let units: MLComputeUnits = ["all": .all, "ane": .cpuAndNeuralEngine][env["LSP_DEPTH_UNITS"] ?? ""] ?? .cpuAndGPU

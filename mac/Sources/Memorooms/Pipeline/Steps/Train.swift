@@ -91,7 +91,19 @@ final class Trainer {
         files = PlaceFiles(placeDir)
         let idx = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionIndex)))
         cams = idx.images.map { $0.c2w }; names = idx.images.map { String($0.name.dropLast(4)) }
-        train = (try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: files.splitJSON))) as! [String: Any])["train"] as! [Int]
+        var train = (try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: files.splitJSON))) as! [String: Any])["train"] as! [Int]
+        // evaluation (MEMOROOMS_HOLDOUT=N): training frames whose video frame number (f_/b_<n>) is n ≡ N/2 mod N are left out and listed
+        // in splat/holdout.json - the same video frames in every run; renders of the result at those poses against their photos measure
+        // new views, not the fit to the training frames
+        if let n = Int(ProcessInfo.processInfo.environment["MEMOROOMS_HOLDOUT"] ?? ""), n > 1 {
+            func heldOut(_ k: Int) -> Bool { (Int(idx.images[k].src.dropFirst(2).prefix(while: { $0.isNumber })) ?? 0) % n == n / 2 }
+            let held = train.filter(heldOut)
+            train = train.filter { !heldOut($0) }
+            try? FileManager.default.createDirectory(atPath: files.splatDir, withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: held.map { String(idx.images[$0].name.dropLast(4)) }).write(to: URL(fileURLWithPath: files.path("splat/holdout.json")))
+            print("evaluation: \(held.count) frames left out of training")
+        }
+        self.train = train
         if let w = (try? Frames.Video.load(files.videoJSON))?.width {
             Trainer.W = min(1280, w); Trainer.H = Trainer.W * 3 / 4
         }

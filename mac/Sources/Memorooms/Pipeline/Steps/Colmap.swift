@@ -158,9 +158,9 @@ enum Colmap {
             for y in 0..<H { let sy = y * mask.h / H; for x in 0..<W { big.px[y * W + x] = mask.px[sy * mask.w + x * mask.w / W] } }
             try big.write("\(files.colmapMasks)/\(file).png")
         }
+        let f0 = video.f, cx0 = video.cx, cy0 = video.cy
         log("images: \(keyframes.count) of \(frames.count) frames")
         let db = files.colmapDatabase
-        let f0 = video.f, cx0 = video.cx, cy0 = video.cy
         // database in the COLMAP layout (a single OPENCV camera without the known-focal-length flag) and SIFT features on the GPU (Sift.swift = VLFeat/COLMAP CPU,
         // 99.9 % of the same points); then matching (Match.swift: sequential pairs + loops on the GPU, matching on the GPU) -> matches table
         let imgNames = keyframes.map { frames[$0].file }.sorted()
@@ -188,6 +188,7 @@ enum Colmap {
         try GP.solve(&model); GP.postFilter(&model)
         log("model 0: bundle adjustment"); Progress.report(0.8)
         try BA.iterative(&model)
+        try Recordings.check(model, keyframeNames: keyframes.map { frames[$0].file }, log: log)        // every recording in the model
         log("model 0: retriangulation"); Progress.report(0.9)
         let usablePairs = pairs.filter { $0.g.config != .degenerate && $0.g.config != .undefined }
         let triMatches = usablePairs.map { (Match.DB.pairId($0.a, $0.b), $0.a, $0.b, $0.g.inliers) }
@@ -198,18 +199,16 @@ enum Colmap {
     }
 
     /// The phone's motion sensors for the images (CoreMotion in motion.json of the iPhone recording): gravity at each image, image times
-    /// and the gyroscope, on the motion clock (recording.json frame times from the first frame + video frame times, as Session.imuUp); nil
+    /// and the gyroscope, on the frames' clock (Recordings.motion: every recording, as Session.imuUp); nil
     /// without a recording.
     static func imu(placeDir: String, names: [UInt32: String], frames: [Frames.FrameRec]) -> Mapper.IMU? {
-        guard let cap = Scale.capture(placeDir), let t0 = cap.frames.first?.t,
-              let d = FileManager.default.contents(atPath: "\(cap.dir)/\(MotionFile.fileName)"),
-              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let samples = j[MotionFile.samplesKey] as? [[Double]], samples.count > 100 else { return nil }
+        guard let samples = Recordings.motion(placeDir) else { return nil }                      // all recordings, on the frames' clock
         let ts = samples.map { $0[MotionFile.time] }, gc = MotionFile.gravity, rc = MotionFile.rotationRate
         var timeOf = [String: Double](); for f in frames { timeOf[f.file] = f.time }
         var gravity = [UInt32: Geom.V3](), time = [UInt32: Double]()
         for (id, name) in names {
             guard let ft = timeOf[name] else { continue }
-            let t = t0 + ft; var lo = 0, hi = ts.count - 1
+            let t = ft; var lo = 0, hi = ts.count - 1
             while lo < hi { let mid = (lo + hi) / 2; if ts[mid] < t { lo = mid + 1 } else { hi = mid } }
             if lo > 0 && abs(ts[lo - 1] - t) < abs(ts[lo] - t) { lo -= 1 }
             guard abs(ts[lo] - t) < 0.1 else { continue }

@@ -17,7 +17,7 @@ enum Pipeline {
         return true
     }
 
-    static func run(src: String, placeDir: String) throws {
+    static func run(recordings: [String], placeDir: String) throws {
         let files = PlaceFiles(placeDir)
         try FileManager.default.createDirectory(atPath: placeDir, withIntermediateDirectories: true)
         let lock = open(lockPath, O_CREAT | O_RDWR, 0o644)                    // held until the process ends (descriptor not closed)
@@ -44,7 +44,7 @@ enum Pipeline {
         func arguments(_ step: Step) -> [String] {
             switch step {
             case .models: [step.command]
-            case .frames: [step.command, src, placeDir]
+            case .frames: [step.command, placeDir] + recordings
             default: [step.command, placeDir]
             }
         }
@@ -134,12 +134,14 @@ enum Pipeline {
                 throw Fail("step \(arguments[0]) \(failure)")
             }
         }
-        log("== Memorooms \(src) -> \(placeDir)")
+        log("== Memorooms \(recordings.joined(separator: " + ")) -> \(placeDir)")
         // places written by earlier versions (initial splat in session/init, which is not read): redo init if training has not finished yet
         let fm = FileManager.default
         if fm.fileExists(atPath: files.marker(.initSplat)), !fm.fileExists(atPath: files.marker(.train)), !fm.fileExists(atPath: files.initPLY) {
             try? fm.removeItem(atPath: files.marker(.initSplat))
         }
+        // steps of some places only: sample (Zip-NeRF samples)
+        func applies(_ step: Step) -> Bool { step != .sample || Samples.of(placeDir) != nil }
         // a step may send the run back (mirrors: deletes the markers of colmap .. split for a second pass): the steps start over, finished
         // ones are skipped
         var restart = true
@@ -147,7 +149,7 @@ enum Pipeline {
         restart = false
         for step in Step.allCases {
             let doneMarker = files.marker(step)
-            if step == .sample && Samples.of(placeDir) == nil { continue }             // regular place: no sample step
+            if !applies(step) { continue }
             let alreadyDone = step == .models ? ModelStore.ready : FileManager.default.fileExists(atPath: doneMarker)
             if alreadyDone {
                 log("skipped (done): \(step.rawValue)")
@@ -158,7 +160,7 @@ enum Pipeline {
             update { s in s.step = step.rawValue; s.progress = 0; s[step] = .init(state: .running) }
             try runStep(step, arguments(step))
             let secs = Date().timeIntervalSince(t0)
-            if let back = Step.allCases.prefix(while: { $0 != step }).first(where: { $0 != .sample && $0 != .models && !fm.fileExists(atPath: files.marker($0)) }) {
+            if let back = Step.allCases.prefix(while: { $0 != step }).first(where: { applies($0) && $0 != .models && !fm.fileExists(atPath: files.marker($0)) }) {
                 update { s in s.progress = 1; s[step] = .init(state: .done, seconds: secs) }
                 log(String(format: "OK %@ (%.0f s): second pass from %@", step.rawValue, secs, back.rawValue))
                 restart = true; break
@@ -182,10 +184,10 @@ enum Pipeline {
 enum Cleanup {
     /// (step after which the data is no longer needed, paths relative to the place folder)
     static let rules: [(Pipeline.Step, [String])] = [
-        (.colmap, ["colmap/database.db", "colmap/database.db-shm", "colmap/database.db-wal", "colmap/sparse", "colmap/images", "colmap/masks", "colmap/log.txt"]),
+        (.colmap, ["bands", "colmap/database.db", "colmap/database.db-shm", "colmap/database.db-wal", "colmap/sparse", "colmap/images", "colmap/masks", "colmap/log.txt"]),
         (.session, ["colmap/model", "colmap/points_colmap.json"]),
         (.mirrors, ["masks"]),                                                   // keyframe masks: a second pass (mirrors) runs COLMAP again
-        (.depthCons, ["session/depth/da3p", "session/points.json", "mirrors/masks"]),
+        (.depthCons, ["session/depth/da3p", "session/points.json", "session/lidar.json", "mirrors/masks"]),
         (.train, ["video", "session/frames", "session/tex", "session/masks", "session/depth", "session/init", "splat/train.json", "splat/gainmap.f32"]),
     ]
 

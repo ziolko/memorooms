@@ -112,8 +112,9 @@ enum Frames {
         guard let data = FileManager.default.contents(atPath: "\(folder)/\(RecordingInfo.fileName)"),
               let recording = try? JSONDecoder().decode(RecordingInfo.self, from: data), let frames = recording.frames,
               let rw = recording.width, let rh = recording.height, rw > 0, rh > 0 else { return nil }
-        // intrinsics are in recording pixels of the sensor image: the video must be that image (same shape), possibly resized
-        let recW = Double(max(rw, rh)), recH = Double(min(rw, rh))
+        // intrinsics are in recording pixels of the sensor image: the video must be that image (same shape), possibly resized;
+        // a stretched recording (stretched16x9) has them for the 16:9 image it was made from
+        let recW = Double(max(rw, rh)), recH = stretched16x9(videoPath: videoPath) ? recW * 9 / 16 : Double(min(rw, rh))
         guard abs(recW / recH - Double(lw) / Double(lh)) < 0.01 else { return nil }
         func med(_ value: (RecordingInfo.Frame) -> Double?) -> Double? { let v = frames.compactMap(value).sorted(); return v.isEmpty ? nil : v[v.count / 2] }
         guard let fx = med({ $0.fx }), let fy = med({ $0.fy }), let cx = med({ $0.cx }), let cy = med({ $0.cy }) else { return nil }
@@ -123,6 +124,21 @@ enum Frames {
         guard abs(cx / recW - 0.5) < 0.1, abs(cy / recH - 0.5) < 0.1 else { return nil }
         let x = turned ? recW - cx : cx, y = turned ? recH - cy : cy
         return (f, x * scale, Double(top) + y * scale)
+    }
+
+    /// A recording of the iPhone app made while the camera delivered 16:9 frames that the video writer stretched to the 4:3 size it
+    /// expected (first recording after launch, fixed in the app since): the intrinsics it recorded have their principal point in the
+    /// middle of a 16:9 image (cy ≈ 9/32 of the width) instead of a 4:3 one. Such a video is squeezed back to 16:9 (bands above and below).
+    static func stretched16x9(videoPath: String) -> Bool {
+        let folder = (videoPath as NSString).deletingLastPathComponent
+        guard let data = FileManager.default.contents(atPath: "\(folder)/\(RecordingInfo.fileName)"),
+              let recording = try? JSONDecoder().decode(RecordingInfo.self, from: data), let frames = recording.frames,
+              let rw = recording.width, let rh = recording.height, rw > 0, rh > 0 else { return false }
+        let recW = Double(max(rw, rh)), recH = Double(min(rw, rh))
+        guard abs(recW / recH - 4.0 / 3) < 0.01 else { return false }
+        let cy = frames.compactMap { $0.cy }.sorted(); guard !cy.isEmpty else { return false }
+        let mid = cy[cy.count / 2]
+        return abs(mid / recH - 0.5) > 0.1 && abs(mid / (recW * 9 / 16) - 0.5) < 0.05
     }
 
     static func run(src: String, placeDir: String) async throws {
@@ -141,7 +157,10 @@ enum Frames {
         let portrait = displayH > displayW
         let rot = displayRot - (portrait ? 90 : 0)
         let upCam: [Double] = portrait ? [-1, 0, 0] : [0, -1, 0]
-        let (lw, lh) = portrait ? (displayH, displayW) : (displayW, displayH)   // landscape size of the image
+        let absPath = (src as NSString).standardizingPath.hasPrefix("/") ? src : fm.currentDirectoryPath + "/" + src
+        let stretched = stretched16x9(videoPath: absPath)
+        var (lw, lh) = portrait ? (displayH, displayW) : (displayW, displayH)   // landscape size of the image
+        if stretched { lh = lw * 9 / 16; print("the video is a 16:9 picture stretched to 4:3 (recorded that way by the phone): squeezed back to 16:9") }
         let W = Frames.width(lw), H = W * 3 / 4, EVERY = Frames.every(fps)          // (shadow the constants: size and step from this video)
         let imageH = Int((Double(lh) * Double(W) / Double(lw) / 2).rounded()) * 2, top = (H - imageH) / 2   // even height, centered
         let reader = try AVAssetReader(asset: asset)

@@ -94,6 +94,7 @@ struct WorkingView: View {
                             }
                         }
                         .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        if job.failedStep == .notStarted { AddToExisting(place: place) }
                     }
                 } else {
                     Text(timeLeftText).foregroundStyle(.secondary).monospacedDigit()

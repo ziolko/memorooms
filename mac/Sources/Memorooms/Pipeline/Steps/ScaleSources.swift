@@ -1,7 +1,7 @@
-// Step 4, scale sources from an iPhone app recording. Files next to the video (the “source” directory from video.json, usually <place>/capture):
-//   recording.json (frames t in host clock, intrinsics, lidarToCamera), depth.bin (LiDAR), motion.json (IMU 100 Hz); formats in
-//   shared/ (MemoroomsShared: RecordingInfo, DepthFile, MotionFile), the same code the iPhone app writes them with.
-// Video frame time = t of the first recording frame + frame time from our video.json (Frames: from the first timestamp in the file).
+// Step 4, scale sources from the iPhone app recordings of the place (each one, Recordings.swift). Files next to each video (usually
+//   <place>/capture): recording.json (frames t in host clock, intrinsics, lidarToCamera), depth.bin (LiDAR), motion.json (IMU 100 Hz);
+//   formats in shared/ (MemoroomsShared: RecordingInfo, DepthFile, MotionFile), the same code the iPhone app writes them with.
+// Recording time of a frame = t of the recording's first frame + frame time from video.json − Recordings.offset of the recording.
 // Order: LiDAR (depth in meters vs. COLMAP point depth), IMU (accelerations
 // from the accelerometer vs. the second difference of COLMAP positions), then the existing filming-distance assumption. Each source returns
 // a scale [m / COLMAP unit] and a description; nil when data is missing or unreliable.
@@ -15,9 +15,7 @@ extension Scale {
     typealias M3 = Mat3.M3
 
     /// Recording frames from recording.json next to the video.
-    static func capture(_ placeDir: String) -> Capture? {
-        guard let video = try? Frames.Video.load(PlaceFiles(placeDir).videoJSON) else { return nil }
-        let src = Paths.relocate(video.source, placeDir: placeDir)
+    static func capture(videoPath src: String) -> Capture? {
         var isDir: ObjCBool = false                                             // photo directory: no iPhone recording
         if FileManager.default.fileExists(atPath: src, isDirectory: &isDir), isDir.boolValue { return nil }
         let dir = (src as NSString).deletingLastPathComponent
@@ -30,18 +28,20 @@ extension Scale {
                 if let fx = f.fx, let fy = f.fy, let cx = f.cx, let cy = f.cy { K = [fx, fy, cx, cy] }
                 return CapFrame(t: t, K: K)
             }
-            return Capture(dir: dir, frames: frames, lidarToCam: rec.lidarToCamera, rotation: rec.rotation, width: rec.width, height: rec.height)
+            var width = rec.width, height = rec.height                          // a stretched recording: the intrinsics' 16:9 image (Frames.stretched16x9)
+            if Frames.stretched16x9(videoPath: src), let w = width, let h = height { width = max(w, h); height = max(w, h) * 9 / 16 }
+            return Capture(dir: dir, frames: frames, lidarToCam: rec.lidarToCamera, rotation: rec.rotation, width: width, height: height)
         }
         return nil
     }
 
-    /// COLMAP: images with time in the recording clock: (time, camera center, rotation world -> camera, name).
-    static func colmapTimes(_ files: PlaceFiles, _ cap: Capture) throws -> [(t: Double, C: V3, R: M3, name: String)] {
+    /// COLMAP: images of recording `rec` (Recordings.number) with time in its clock: (time, camera center, rotation world -> camera, name).
+    static func colmapTimes(_ files: PlaceFiles, _ cap: Capture, recording rec: Int = 0) throws -> [(t: Double, C: V3, R: M3, name: String)] {
         let video = try Frames.Video.load(files.videoJSON)
         var time = [String: Double](); for f in video.frames { time[f.file] = f.time }
-        let m = try Colmap.load(files.colmapModel), t0 = cap.frames[0].t
+        let m = try Colmap.load(files.colmapModel), t0 = cap.frames[0].t - Recordings.offset(rec)
         return m.images.values.compactMap { im -> (Double, V3, M3, String)? in
-            guard let tt = time[im.name] else { return nil }
+            guard let tt = time[im.name], Recordings.number(im.name) == rec else { return nil }   // only this recording's frames (its clock, its sensors)
             let R = Mat3.quatToRot(im.q)
             return (t0 + tt, Mat3.smul(Mat3.mulv(Mat3.tr(R), Mat3.vec(im.t)), -1), R, im.name)
         }.sorted { $0.0 < $1.0 }
@@ -125,6 +125,81 @@ extension Scale {
         return (med, String(format: "LiDAR: %d images (%d depth frames), ratio p10/p50/p90 %.4f/%.4f/%.4f", perImage.count, depthFrames.count,
                             s[s.count / 10], med, s[s.count * 9 / 10])
                 + (fromColmap > 0 ? ", COLMAP calibration" : "") + (cap.lidarToCam == nil ? ", no LiDAR -> camera rotation" : ""))
+    }
+
+    /// LiDAR depth as frame points for the depth step (iPhone Pro recordings): for every session frame of this recording, the nearest
+    /// depth frame (< 40 ms); each LIDAR_STEP-th depth pixel in LIDAR_RANGE m that is not on a depth edge (a 4-neighbor differs by more
+    /// than LIDAR_EDGE relative - mixed pixels) -> camera (lidarToCamera rotation; its translation only when it was measured for this
+    /// recording's camera - the phone gives it for the 1× camera) -> session tex pixel (u, v) with depth in world units: LiDAR meters ×
+    /// the world's units per meter (median over the frames of COLMAP point depth / LiDAR depth at the same pixel, so the world's own scale
+    /// is kept). every: only each every-th frame of the recording gets points (an evaluation leaves the others out). nil without LiDAR.
+    static let LIDAR_STEP = 2, LIDAR_RANGE = 0.2...4.0, LIDAR_EDGE: Float = 0.05
+    static func lidarPoints(placeDir: String, every: Int = 1) -> (points: [String: [[Double]]], note: String)? {
+        let files = PlaceFiles(placeDir)
+        guard let index = try? JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionIndex))),
+              let colmapPts = try? JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionPoints))) else { return nil }
+        // every recording of the place (Recordings.swift) with its own depth.bin, clock and LiDAR mounting; one world scale for all
+        var raw = [String: [(Int, Int, Float)]](), ratios = [Double](), notes = [String]()
+        for (rec, cap) in Recordings.captures(placeDir).enumerated() {
+            guard let cap, let r = lidarFrames(cap, index: index, recording: rec, colmapPts: colmapPts, every: every) else { continue }
+            raw.merge(r.raw) { a, _ in a }; ratios += r.ratios; notes.append(r.note)
+        }
+        guard ratios.count >= 100, !raw.isEmpty else { return nil }
+        let unitsPerMeter = median(ratios), spread = median(ratios.map { abs(log($0 / unitsPerMeter)) })
+        var points = [String: [[Double]]]()
+        for (name, list) in raw { points[name] = list.map { [Double($0.0), Double($0.1), Double($0.2) * unitsPerMeter] } }
+        return (points, String(format: "LiDAR points: %d frames, median %d per frame; world units per LiDAR meter %.4f (agreement with COLMAP points: median %.1f %%); ",
+                                 points.count, Int(median(points.values.map { Double($0.count) })), unitsPerMeter, spread * 100) + notes.joined(separator: ", "))
+    }
+    /// LiDAR points (texture pixel, LiDAR meters) of one recording's session frames and its ratios COLMAP depth / LiDAR depth.
+    static func lidarFrames(_ cap: Capture, index: Session.Index, recording rec: Int, colmapPts: [String: [[Double]]], every: Int)
+        -> (raw: [String: [(Int, Int, Float)]], ratios: [Double], note: String)? {
+        guard let data = FileManager.default.contents(atPath: "\(cap.dir)/\(DepthFile.fileName)") else { return nil }
+        let depthFrames = depthIndex(data)
+        guard depthFrames.count >= 10, cap.rotation.map({ $0 == 0 || $0 == 90 }) ?? true, let first = cap.frames.first?.t else { return nil }
+        var camFromLidar: M3 = Mat3.I3, offset: V3 = (0, 0, 0)
+        if let e = cap.lidarToCam, e.count == 16 || e.count == 12 {
+            let stride = e.count == 16 ? 4 : 3
+            for r in 0..<3 { for c in 0..<3 { camFromLidar[3 * r + c] = e[c * stride + r] } }
+            let rec = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "\(cap.dir)/\(RecordingInfo.fileName)")))) as? [String: Any]
+            if stride == 4, let from = rec?["lidarToCameraFrom"] as? String, from == rec?["camera"] as? String {   // millimeters
+                offset = (Double(e[12]) / 1000, Double(e[13]) / 1000, Double(e[14]) / 1000)
+            }
+        }
+        let TW = index.tex[0], TH = index.tex[1], K = index.K
+        var raw = [String: [(Int, Int, Float)]](), ratios = [Double]()
+        let mine = index.images.filter { Recordings.number($0.src) == rec }
+        for (k, im) in mine.enumerated() where k % every == 0 {
+            let t = first + im.t - Recordings.offset(rec)
+            guard let df = depthFrames.min(by: { abs($0.t - t) < abs($1.t - t) }), abs(df.t - t) < 0.04 else { continue }
+            let sx = Double(df.w) / Double(df.K[9]), sy = Double(df.h) / Double(df.K[10])
+            let fxl = Double(df.K[0]) * sx, fyl = Double(df.K[4]) * sy, cxl = Double(df.K[6]) * sx, cyl = Double(df.K[7]) * sy
+            var depth = [Float](repeating: 0, count: df.w * df.h)
+            data.withUnsafeBytes { b in for i in 0..<depth.count { depth[i] = Float(b.loadUnaligned(fromByteOffset: df.off + 2 * i, as: Float16.self)) } }
+            var grid = [Float](repeating: 0, count: TW * TH), out = [(Int, Int, Float)]()
+            for v in stride(from: 1, to: df.h - 1, by: 1) { for u in stride(from: 1, to: df.w - 1, by: 1) {
+                let d = depth[v * df.w + u]
+                guard d.isFinite, LIDAR_RANGE.contains(Double(d)) else { continue }
+                let nb = [depth[v * df.w + u - 1], depth[v * df.w + u + 1], depth[(v - 1) * df.w + u], depth[(v + 1) * df.w + u]]
+                if nb.contains(where: { !$0.isFinite || abs($0 - d) > LIDAR_EDGE * d }) { continue }
+                let Xl: V3 = ((Double(u) + 0.5 - cxl) / fxl * Double(d), (Double(v) + 0.5 - cyl) / fyl * Double(d), Double(d))
+                let Xc = Mat3.add(Mat3.mulv(camFromLidar, Xl), offset)
+                guard Xc.2 > 0.1 else { continue }
+                let pu = Int(K[0] * Xc.0 / Xc.2 + K[2] + 0.5), pv = Int(K[1] * Xc.1 / Xc.2 + K[3] + 0.5)
+                guard pu >= 0, pv >= 0, pu < TW, pv < TH else { continue }
+                let z = Float(Xc.2), g = pv * TW + pu
+                if grid[g] == 0 || z < grid[g] { grid[g] = z }
+                if u % LIDAR_STEP == 0 && v % LIDAR_STEP == 0 { out.append((pu, pv, z)) }
+            } }
+            for p in colmapPts[im.name] ?? [] {                                  // world units per LiDAR meter at the COLMAP points
+                let u = Int(p[0] + 0.5), v = Int(p[1] + 0.5)
+                guard u >= 0, v >= 0, u < TW, v < TH, grid[v * TW + u] > 0 else { continue }
+                ratios.append(p[2] / Double(grid[v * TW + u]))
+            }
+            raw[im.name] = out
+        }
+        guard !raw.isEmpty else { return nil }
+        return (raw, ratios, "recording \(rec + 1): \(raw.count) frames" + (offset.2 == 0 && offset.0 == 0 ? ", rotation only" : ", with the measured offset"))
     }
 
     // MARK: IMU
@@ -224,13 +299,21 @@ extension Scale {
         return r2 >= 0.5 ? (s, note) : (-s, note)                              // negative: unreliable (for the log only)
     }
 
-    /// All sources from the recording; returns the chosen scale (the first reliable one in the order LiDAR, IMU) or nil.
+    /// All sources from the recordings (each with its own sensors; Recordings.swift); returns the chosen scale (the first reliable
+    /// source in the order LiDAR, IMU; with several recordings the median of their reliable values) or nil.
     static func fromRecording(_ placeDir: String) -> (Double, String, [String: Any])? {
         let files = PlaceFiles(placeDir)
-        guard let cap = capture(placeDir), let ims = try? colmapTimes(files, cap), ims.count >= 20 else { return nil }
+        let recs = Recordings.captures(placeDir).enumerated().compactMap { rec, cap -> (Capture, [(t: Double, C: V3, R: M3, name: String)])? in
+            guard let cap, let ims = try? colmapTimes(files, cap, recording: rec), ims.count >= 20 else { return nil }
+            return (cap, ims)
+        }
+        guard !recs.isEmpty else { return nil }
         var all = [String: Any](), pick: (Double, String)? = nil
-        for (name, f) in [("lidar", { fromLiDAR(files, ims, cap) }), ("imu", { fromIMU(ims, cap) })] as [(String, () -> (Double, String)?)] {
-            guard let (s, note) = f() else { continue }
+        for (name, f) in [("lidar", { fromLiDAR(files, $0.1, $0.0) }), ("imu", { fromIMU($0.1, $0.0) })] as [(String, ((Capture, [(t: Double, C: V3, R: M3, name: String)])) -> (Double, String)?)] {
+            let found = recs.compactMap { f($0) }
+            guard !found.isEmpty else { continue }
+            let good = found.filter { $0.0 > 0 }.map { $0.0 }, s = good.isEmpty ? found[0].0 : median(good)
+            let note = found.map { $0.1 }.joined(separator: " | ") + (found.count > 1 ? String(format: " (%d of %d recordings reliable)", good.count, found.count) : "")
             print("scale \(name): " + (s > 0 ? String(format: "%.4f m/unit", s) : String(format: "%.4f m/unit (unreliable, skipped)", -s)) + "; " + note)
             all[name] = ["scale": abs(s), "ok": s > 0, "note": note]
             if pick == nil && s > 0 { pick = (s, name) }

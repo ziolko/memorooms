@@ -2,7 +2,7 @@
 // the same brightness in all of them, so the frames' differences at their common points measure how the camera's tone mapping
 // (a global curve that follows the scene, even under locked exposure) changed between them. One log gain per frame, in the photos'
 // encoded values - what training multiplies the render by before comparing it with the frame's photo. The recording's median frame
-// has gain 0, so the model keeps the brightness most frames have and only the frames that differ are corrected.
+// has gain 0 (all recordings of the place together: their exposure differences are gains too), so the model keeps the brightness most frames have and only the frames that differ are corrected.
 import Foundation
 import MemoroomsShared
 
@@ -18,13 +18,15 @@ enum FrameGains {
         return try? JSONDecoder().decode(Saved.self, from: data)
     }
 
-    /// Whether the place's recording (recording.json next to its video) says every frame was taken with global tone mapping.
+    /// Whether the place's recordings (recording.json next to each video, Recordings.swift) say every frame was taken with global tone mapping.
     static func recordedWithGlobalToneMapping(placeDir: String) -> Bool {
-        guard let video = try? Frames.Video.load(PlaceFiles(placeDir).videoJSON) else { return false }
-        let folder = (Paths.relocate(video.source, placeDir: placeDir) as NSString).deletingLastPathComponent
-        guard let data = FileManager.default.contents(atPath: "\(folder)/\(RecordingInfo.fileName)"),
-              let recording = try? JSONDecoder().decode(RecordingInfo.self, from: data) else { return false }
-        return recording.toneMapping == "global"
+        let all = Recordings.of(placeDir)
+        return !all.isEmpty && all.allSatisfy { video in
+            let folder = (video as NSString).deletingLastPathComponent
+            guard let data = FileManager.default.contents(atPath: "\(folder)/\(RecordingInfo.fileName)"),
+                  let recording = try? JSONDecoder().decode(RecordingInfo.self, from: data) else { return false }
+            return recording.toneMapping == "global"
+        }
     }
     static let MIN_SAMPLES = 20, ROUNDS = 30
 

@@ -28,7 +28,10 @@ enum DepthCons {
         let files = PlaceFiles(placeDir), outDir = files.depthDA3C, t0 = Date()
         let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionIndex)))
         let good = Set(try JSONDecoder().decode(Split.GoodFrames.self, from: Data(contentsOf: URL(fileURLWithPath: files.goodFrames))).good)
-        let pointsByName = try JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionPoints)))
+        var pointsByName = try JSONDecoder().decode([String: [[Double]]].self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionPoints)))
+        if let d = FileManager.default.contents(atPath: files.sessionLidar), let lidar = try? JSONDecoder().decode([String: [[Double]]].self, from: d) {
+            for (name, pts) in lidar { pointsByName[name, default: []] += pts }   // LiDAR depth (Depth step, iPhone Pro recordings)
+        }
         let images = index.images.filter { good.contains($0.name) }, N = images.count
         let W0 = index.tex[0], H0 = index.tex[1], W = W0 / DS, H = H0 / DS
         var Z = [Float](repeating: 0, count: N * W * H), valid = [[Int32]](repeating: [], count: N)   // valid: map pixels with depth, per frame

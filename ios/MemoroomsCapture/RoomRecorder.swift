@@ -365,6 +365,9 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let useLidar = Self.lidarWithUltraWide
         let newSession: AVCaptureSession = useLidar ? AVCaptureMultiCamSession() : AVCaptureSession()
         newSession.automaticallyConfiguresCaptureDeviceForWideColor = false              // we set the color space ourselves (below)
+        // the camera's own format (prepareCamera: 4:3), not the session preset: with the default preset (.high = 1920×1080) adding the
+        // camera replaced the 4:3 format with 16:9, and the first recording after launch came out stretched to 4:3 (wrong geometry)
+        if !useLidar, newSession.canSetSessionPreset(.inputPriority) { newSession.sessionPreset = .inputPriority }
         newSession.beginConfiguration(); defer { newSession.commitConfiguration() }
         do { try build(newSession, cam, useLidar: useLidar) } catch {
             // a half-built session keeps the shared outputs attached (canAddOutput would fail next time): detach everything
@@ -763,6 +766,12 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let (isRecording, currentInput, url) = lock.withLock { (recording, input, videoURL) }
         guard isRecording, let url else { return }
         let frameTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        // the file gets the size of the frames that actually arrive (never scaled to another shape), recording.json the same size
+        if currentInput == nil, let description = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            let size = CMVideoFormatDescriptionGetDimensions(description)
+            if Int(size.width) != width || Int(size.height) != height { print("RoomRecorder: frames \(size.width)×\(size.height), format said \(width)×\(height)") }
+            width = Int(size.width); height = Int(size.height)
+        }
         guard let input = currentInput ?? makeWriter(url, frameTime), input.isReadyForMoreMediaData, input.append(sampleBuffer) else { return }
         // matrix_float3x3, column-major, each column padded to 4 floats: fx = [0], fy = [5], cx = [8], cy = [9]
         var intrinsics: [Float]? = nil

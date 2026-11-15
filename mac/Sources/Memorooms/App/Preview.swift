@@ -304,6 +304,7 @@ struct MetalView: NSViewRepresentable {
 struct PlaceViewer: View {
     let place: Place
     let onBack: () -> Void
+    @EnvironmentObject var app: AppModel
     @StateObject var preview = PreviewModel()
     @State var lastDrag: CGPoint? = nil
     @State var hint = true
@@ -336,27 +337,24 @@ struct PlaceViewer: View {
                     Slider(value: $preview.speed, in: 0.2...5, onEditingChanged: { if !$0 { preview.saveSettings() } }).frame(width: 110)
                     Text(String(format: "%.1f", preview.speed)).monospacedDigit().frame(width: 28, alignment: .leading)
                 }.help("Walking speed")
-                if let video = place.video {                                  // original recording in the default player (if the file still exists)
-                    let exists = FileManager.default.fileExists(atPath: video)
-                    Button { NSWorkspace.shared.open(URL(fileURLWithPath: video)) } label: { Label("Open video", systemImage: "play.rectangle") }
-                        .disabled(!exists).help(exists ? video : "The original video is no longer at \(video)")
-                }
-                Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: place.splat)]) } label: {
-                    Label("Show file", systemImage: "folder") }
+                Button { place.showInFinder() } label: { Label("Show in Finder", systemImage: "folder") }
             }
             .padding(.horizontal, 16).padding(.top, 34).padding(.bottom, 10)
             .background(LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .top, endPoint: .bottom))
             .foregroundStyle(.white).buttonStyle(.borderless)
         }
-        .overlay(alignment: .top) {                                           // lens notice (video not shot at 0.5×), dismissible
-            if place.narrowLens && !lensSeen {
-                HStack(spacing: 10) {
-                    Image(systemName: "camera.aperture").foregroundStyle(.orange)
-                    Text(Place.narrowNote).font(.callout)
-                    Button { lensSeen = true } label: { Image(systemName: "xmark") }.buttonStyle(.borderless)
+        .overlay(alignment: .top) {
+            VStack(spacing: 10) {
+                if place.remaking { RebuildBanner(place: place) }               // recordings added since this version was made
+                if place.narrowLens && !lensSeen {                            // lens notice (video not shot at 0.5×), dismissible
+                    HStack(spacing: 10) {
+                        Image(systemName: "camera.aperture").foregroundStyle(.orange)
+                        Text(Place.narrowNote).font(.callout)
+                        Button { lensSeen = true } label: { Image(systemName: "xmark") }.buttonStyle(.borderless)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 10).background(.ultraThinMaterial, in: Capsule())
                 }
-                .padding(.horizontal, 16).padding(.vertical, 10).background(.ultraThinMaterial, in: Capsule()).padding(.top, 80)
-            }
+            }.padding(.top, 80)
         }
         .overlay(alignment: .bottom) {
             if hint {
@@ -438,3 +436,36 @@ struct InputCatcher: NSViewRepresentable {
     func updateNSView(_ v: V, context: Context) { v.preview = preview; v.onInput = onInput }
 }
 
+
+/// On a memory with recordings added since its 3D was made (AppModel.combine): the old version stays viewable; this offers rebuilding
+/// it from all its recordings (or shows that it's being rebuilt / waiting in the queue).
+struct RebuildBanner: View {
+    let place: Place
+    @EnvironmentObject var app: AppModel
+    @EnvironmentObject var job: Job
+
+    var body: some View {
+        let running = job.running && job.isFor(place), queued = app.isQueued(place)
+        let started = FileManager.default.fileExists(atPath: place.files.runLog)
+        HStack(spacing: 12) {
+            Image(systemName: "plus.square.on.square").font(.title3).foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("New recordings added").font(.callout.weight(.semibold))
+                Text(running ? "Rebuilding from all \(place.recordings.count) recordings…"
+                     : queued ? "Rebuild waiting in the queue"
+                     : "Rebuild to include them - this version stays until the new one is ready")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if running {
+                Button("Show Progress") { app.screen = .working(place) }.buttonStyle(.bordered)
+            } else if queued {
+                Button("Remove from Queue") { app.dequeue(place) }.buttonStyle(.bordered)
+            } else {
+                Button { app.resume(place) } label: {
+                    Label(job.running ? "Add to Queue" : started ? "Continue Rebuild" : "Rebuild", systemImage: job.running ? "text.badge.plus" : "arrow.triangle.2.circlepath")
+                }.buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 8).background(.ultraThinMaterial, in: Capsule())
+    }
+}

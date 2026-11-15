@@ -120,11 +120,13 @@ import SwiftUI
     func stageFrac(_ stage: Stage) -> Double { Job.weightedFraction(steps.filter { stage.steps.contains($0.id) }) }
     /// Step done: a marker in the place folder; models - shared by all places.
     static func finished(_ id: Pipeline.Step, _ d: URL) -> Bool {
-        if id == .sample && Samples.of(d.path) == nil { return true }         // regular place: the sample step doesn't apply
+        if notHere(id, d) { return true }                                     // regular place: the sample and base steps don't apply
         return id == .models ? ModelStore.ready : FileManager.default.fileExists(atPath: PlaceFiles(d.path).marker(id))
     }
     /// A step that doesn't occur in this place or leaves no marker (models, sample in a regular place): “skipped”, not “done”.
-    static func skippable(_ id: Pipeline.Step, _ d: URL) -> Bool { id == .models || (id == .sample && Samples.of(d.path) == nil) }
+    static func skippable(_ id: Pipeline.Step, _ d: URL) -> Bool { id == .models || notHere(id, d) }
+    /// Steps of some places only: sample (Zip-NeRF samples), base (extending another place).
+    static func notHere(_ id: Pipeline.Step, _ d: URL) -> Bool { (id == .sample && Samples.of(d.path) == nil) }
 
     func stageState(_ stage: Stage) -> State {
         let stageSteps = steps.filter { stage.steps.contains($0.id) }
@@ -144,6 +146,10 @@ import SwiftUI
         case .step(.sample): return ("We couldn't download the sample.", "Check your internet connection and try again. What's already downloaded is kept.")
         case .step(.models): return ("We couldn't download what's needed.", "Memorooms downloads its machine vision models the first time it makes a memory. Check your internet connection and try again.")
         case .step(.frames): return ("We couldn't open this video.", "Try another video file, or record a new one with your phone's camera app.")
+        case .step(.frames) where dir.map({ Recordings.of($0.path).count > 1 }) ?? false:
+            return ("We couldn't join these recordings.", "All recordings have to be made the same way - the same iPhone, lens (0.5× or 1×) and settings - and their videos have to be on this Mac. See Details for what differs.")
+        case .step(.colmap) where dir.map({ Recordings.of($0.path).count > 1 }) ?? false:
+            return ("The recordings couldn't be joined.", "Film some of the same spots in every recording, so all videos can be placed in one room. See Details for which one didn't fit.")
         case .step(.colmap), .step(.scale), .step(.session):
             return ("We couldn't retrace how you moved.", "This usually means the video moves too fast or the room is too dark. Try recording again: walk slowly, turn gently, and switch on the lights.")
         case .stopped: return ("Stopped.", "You can continue any time. The part that was interrupted is redone, everything finished before it is kept.")
@@ -188,8 +194,11 @@ import SwiftUI
             rescale(seconds: sample.seconds, frames: knownFrames ?? Int(sample.seconds * 5))   // sample: video not downloaded yet (5 fps)
         } else {
             Task { [weak self] in
-                let duration = await Thumbs.duration(video)
-                self?.rescale(seconds: duration, frames: knownFrames ?? Thumbs.frames(video, seconds: duration))
+                var seconds = 0.0, frames = 0                                  // all recordings of the place (Recordings.swift)
+                for v in [video] + Recordings.added(placeDir.path).map({ URL(fileURLWithPath: $0) }) {
+                    let duration = await Thumbs.duration(v); seconds += duration; frames += Thumbs.frames(v, seconds: duration) ?? 0
+                }
+                self?.rescale(seconds: seconds, frames: knownFrames ?? (frames > 0 ? frames : nil))
             }
         }
         for i in steps.indices {
@@ -197,7 +206,7 @@ import SwiftUI
         }
         let process = Process()
         process.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
-        process.arguments = ["run", video.path, placeDir.path]
+        process.arguments = ["run", placeDir.path, video.path] + Recordings.added(placeDir.path)
         var env = ProcessInfo.processInfo.environment
         env["MEMOROOMS_MODELS"] = Paths.models
         process.environment = env; process.currentDirectoryURL = placeDir
