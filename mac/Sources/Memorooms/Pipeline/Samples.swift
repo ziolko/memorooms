@@ -1,5 +1,6 @@
-// Sample memories: videos made from photos in the Zip-NeRF dataset (Barron et al., Google Research, CC BY 4.0) - not recorded by us
-// (stated on the tile, before download, and in the result file). Sample tiles are always in the grid (until “Delete…”); clicking one creates a place
+// Sample memories: videos made from other people's photos - the Zip-NeRF dataset (Barron et al., Google Research, CC BY 4.0) and Simon
+// Bethke's garage (Kaggle, CC BY-SA 4.0) - not recorded by us (Source: stated on the tile, before download, and in the result file).
+// Sample tiles are always in the grid (until “Delete…”); clicking one creates a place
 // with "sample" in place.json, and the first pipeline step ("sample") downloads the video to <place>/capture/video.mov in 100 MB parts
 // (like models: ModelStore.download, SHA-256 sums, resuming from the missing part). Files and sums: SampleManifest.swift (package_samples.sh),
 // thumbnails: Resources/Samples/<id>.jpg.
@@ -14,10 +15,26 @@ enum Samples {
             return "about \(tensOfMB * 10) MB"
         }
     }
-    static let credit = "Zip-NeRF dataset by Barron et al. (Google Research)"
-    static let notOurs = "This sample wasn't recorded by Memorooms. It's made from photos in the Zip-NeRF dataset by Barron et al. (Google Research), shared under CC BY 4.0, which we turned into a video."
-    static let projectURL = URL(string: "https://jonbarron.info/zipnerf/")!
-    static let licenseURL = URL(string: "https://creativecommons.org/licenses/by/4.0/")!
+    /// Where a sample's photos come from and under which license: the tile's caption, the explanation (tile help, before download),
+    /// the links, and the credit written into the splat (memorooms.credit).
+    struct Source {
+        let caption: String, notOurs: String, credit: String, projectName: String, projectURL: URL, license: String, licenseURL: URL
+        var creditLine: String { "Sample, not recorded by Memorooms: \(credit), \(license), \(projectURL.absoluteString)" }
+    }
+    static let zipNeRF = Source(
+        caption: "Sample from Zip-NeRF · Google Research",
+        notOurs: "This sample wasn't recorded by Memorooms. It's made from photos in the Zip-NeRF dataset by Barron et al. (Google Research), shared under CC BY 4.0, which we turned into a video.",
+        credit: "Zip-NeRF dataset by Barron et al. (Google Research)",
+        projectName: "Zip-NeRF project", projectURL: URL(string: "https://jonbarron.info/zipnerf/")!,
+        license: "CC BY 4.0", licenseURL: URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
+    /// ShareAlike: the video and a memory made from it are adaptations, shared under the same license (stated in notOurs and the credit).
+    static let bethke = Source(
+        caption: "Sample by Simon Bethke · Kaggle",
+        notOurs: "This sample wasn't recorded by Memorooms. It's made from photos of a garage by Simon Bethke, shared on Kaggle under CC BY-SA 4.0, which we turned upright and into a video. Memories made from it are shared under the same license.",
+        credit: "Garage by Simon Bethke (photos turned upright and into a video by Memorooms)",
+        projectName: "Garage dataset", projectURL: URL(string: "https://www.kaggle.com/datasets/simonbethke/garage")!,
+        license: "CC BY-SA 4.0", licenseURL: URL(string: "https://creativecommons.org/licenses/by-sa/4.0/")!)
+    static func source(_ id: String) -> Source { id == "garage" ? bethke : zipNeRF }
     static var base: String { ProcessInfo.processInfo.environment["MEMOROOMS_SAMPLES_URL"] ?? SampleManifest.base }
     static var all: [Item] { SampleManifest.samples }
     static func item(_ id: String) -> Item? { all.first { $0.id == id } }

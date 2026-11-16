@@ -3,7 +3,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Main screen: full-width grid of places (Zip-NeRF samples at the end, SampleCard); a video, photo folder or .memorooms file can be dropped anywhere on the window.
+/// Main screen: full-width grid of places (samples at the end, SampleCard); a video, photo folder or .memorooms file can be dropped anywhere on the window.
 struct HomeView: View {
     @EnvironmentObject var app: AppModel
     @EnvironmentObject var peer: PeerReceiver
@@ -38,7 +38,7 @@ struct HomeView: View {
         .alert(app.notice ?? "", isPresented: Binding(get: { app.notice != nil }, set: { if !$0 { app.notice = nil } })) { Button("OK") {} }
     }
 
-    /// Always a grid of tiles (no separate welcome screen; Zip-NeRF samples at the end).
+    /// Always a grid of tiles (no separate welcome screen; samples at the end).
     var content: some View { PlacesGrid().padding(.horizontal, 32).padding(.top, 8).padding(.bottom, 28) }   // top: right below the title bar
 }
 
@@ -47,6 +47,7 @@ struct HomeView: View {
 struct SampleCard: View {
     @EnvironmentObject var app: AppModel
     let sample: Samples.Item
+    var source: Samples.Source { Samples.source(sample.id) }
     @State var hovered = false
     @State var asking = false
     @State var deleting = false
@@ -65,12 +66,12 @@ struct SampleCard: View {
                     .shadow(color: .black.opacity(hovered ? 0.18 : 0.08), radius: hovered ? 10 : 4, y: hovered ? 4 : 2)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(sample.title).font(.body.weight(.semibold)).lineLimit(1)
-                    Text("Sample from Zip-NeRF · Google Research").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(source.caption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).help(Samples.notOurs)
+        .buttonStyle(.plain).help(source.notOurs)
         .contextMenu { remove }
         .overlay(alignment: .topTrailing) {                                    // like “…” on memory tiles
             if hovered {
@@ -92,10 +93,10 @@ struct SampleCard: View {
     var ask: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Try the \(sample.title) sample").font(.headline)
-            Text(Samples.notOurs).fixedSize(horizontal: false, vertical: true)
+            Text(source.notOurs).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 14) {
-                Link("Zip-NeRF project", destination: Samples.projectURL)
-                Link("CC BY 4.0 license", destination: Samples.licenseURL)
+                Link(source.projectName, destination: source.projectURL)
+                Link("\(source.license) license", destination: source.licenseURL)
             }.font(.callout)
             Text("Memorooms downloads the video (\(sample.sizeText)) and then makes a memory from it on your Mac."
                  + (ModelStore.ready ? "" : " The first time, it also downloads its machine vision models (\(ModelStore.sizeText))."))
@@ -133,7 +134,10 @@ struct PlacesGrid: View {
     @EnvironmentObject var peer: PeerReceiver
     @State var hovered: String? = nil                                         // tile under the mouse: highlight and the “…” menu
     @State var adding = false                                                 // source choice after clicking the “+” tile
-    @State var filter = ""                                                    // the list narrowed to names containing it
+    var filter: String {                                                      // the list narrowed to names containing it (AppModel.homeFilter)
+        get { app.homeFilter }
+        nonmutating set { app.homeFilter = newValue }
+    }
     @FocusState var filterFocused: Bool                                       // always, on the home screen: typing filters at once
     static let columns = [GridItem(.adaptive(minimum: 230, maximum: 320), spacing: 22)]
     var filtering: Bool { !filter.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -192,7 +196,7 @@ struct PlacesGrid: View {
     var filterField: some View {
         HStack(spacing: 6) {
             Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
-            TextField("Filter by name", text: $filter).textFieldStyle(.plain).frame(width: 170)
+            TextField("Filter by name", text: $app.homeFilter).textFieldStyle(.plain).frame(width: 170)
                 .focused($filterFocused)
                 .onExitCommand { filter = "" }
                 .onAppear { DispatchQueue.main.async { filterFocused = true } }
@@ -376,7 +380,7 @@ struct PlaceCard: View {
                     else { Image(systemName: place.supported ? "photo" : "questionmark.square.dashed").font(.largeTitle).foregroundStyle(.tertiary) }
                 }
                 .overlay(alignment: .topLeading) {
-                    if place.isSample { SampleBadge().padding(8).help(Samples.notOurs) }
+                    if place.isSample { SampleBadge().padding(8).help(place.sample.map { Samples.source($0.id).notOurs } ?? place.credit ?? "") }
                     else if place.notStarted && !busy && !queued { NewBadge().padding(8).help("Not made yet: open it to start it or add it to another memory") }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10))

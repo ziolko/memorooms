@@ -4,6 +4,8 @@ import AppKit
 enum Brand {
     static let name = "Memorooms"
     static let tagline = "Keep the places you've lived in. Walk through them again, years from now."
+    /// The community: questions, ideas and feedback (Help › Join Discord…; the same invite as the website and README).
+    static let discord = URL(string: "https://discord.gg/a78rTbx2T")!
     /// Places: ~/Library/Application Support/Memorooms/Places/<name> (inside the sandbox container); MEMOROOMS_PLACES=<folder> for tests.
     static let places: URL = ProcessInfo.processInfo.environment["MEMOROOMS_PLACES"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent(name).appendingPathComponent("Places")
@@ -41,7 +43,7 @@ struct Place: Identifiable, Equatable {
     /// Paths inside the working folder.
     var files: PlaceFiles { PlaceFiles(dir.path) }
     var thumb: URL { URL(fileURLWithPath: files.thumb, isDirectory: false) }
-    /// The Zip-NeRF sample the memory was made from (place.json "sample"), otherwise nil.
+    /// The sample the memory was made from (place.json "sample"), otherwise nil.
     var sample: Samples.Item? { Samples.of(dir.path) }
     /// Memory from a sample (working folder with "sample" or a file with memorooms.credit) - not the user's own recording.
     var isSample: Bool { credit != nil || sample != nil }
@@ -77,7 +79,7 @@ struct Place: Identifiable, Equatable {
 }
 
 /// The pipeline's input in the working folder (written by the app from the memory's recordings, Library.recordings): video - the first
-/// recording, extra - the others (Recordings.swift); sample: Zip-NeRF sample id; allFrames: all frames are keyframes (samples, photo
+/// recording, extra - the others (Recordings.swift); sample: sample id (Samples.swift); allFrames: all frames are keyframes (samples, photo
 /// folders - no picking of the sharpest, Masks.allFrames); package: the memory's folder in the library.
 struct PlaceInfo: Codable {
     var title: String; var video: String; let created: Date; var sample: String? = nil; var allFrames: Bool? = nil

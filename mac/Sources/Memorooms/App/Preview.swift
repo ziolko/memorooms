@@ -22,7 +22,8 @@ import SwiftUI
     private var means = [Float](), opacities = [Float](), logScales = [Float]()   // gaussian data on the CPU (walking grid)
     var recordingFocal = 0.0, recordingWidth = 1.0                            // recording focal length (pixels of a texture of width recordingWidth)
     var C: [Double] = [0, 0, 0], yaw = 0.0, pitch = 0.0                       // camera position (world), view direction angles
-    // movement (occupancy grid, Walker): walking - feet on the ground; flying (E up, Q down) - obstacles still block, the ceiling
+    // movement (occupancy grid, Walker): walking - feet on the ground, Q crouches (the eyes go lower, down to CROUCH_MIN of their
+    // height, and stay there while walking), E stands up and then lifts off; flying (E up, Q down) - obstacles still block, the ceiling
     // stops, touching the ground with Q lands (walking again); throughWalls - ghost mode (Space): moving freely, no walking, no collisions
     @Published var walking = true
     @Published var throughWalls = false
@@ -31,8 +32,13 @@ import SwiftUI
     @Published var speed = 1.0                                                // world units/s (Shift ×3); slider, saved in <place>/viewer.json
     var walker: Walker? = nil
     var feet = 0.0, feetTarget = 0.0, eyeHeight = Walker.EYE                  // feet: current (smoothed) and target (ground)
+    var crouch = 0.0                                                          // walking: how much lower than eyeHeight the eyes are (Q)
+    static let CROUCH_MIN = 0.3                                               // crouching: the eyes no lower than this share of eyeHeight
+    /// Eye height above the feet while walking.
+    var walkingEye: Double { eyeHeight - crouch }
     private let loadQueue = DispatchQueue(label: "preview")
     private var needsRender = false, infoTime = Date.distantPast, snapshotTaken = false
+    private var settleFrames = 0                                              // frames still to draw after the view appears or shows again
 
     func load(_ place: Place) {
         let splatPath = place.splat
@@ -96,14 +102,14 @@ import SwiftUI
     /// Walking: feet on the ground under the camera (or on the global floor), camera at eye height.
     func snap() {
         guard walking, let walker else { return }
-        feetTarget = walker.feet(under: C); feet = feetTarget; C[1] = feet + eyeHeight
+        feetTarget = walker.feet(under: C); feet = feetTarget; C[1] = feet + walkingEye
     }
     /// Space: ghost mode on - moving freely everywhere (no walking, no collisions) / off - walking when the ground is right below the
     /// feet, otherwise flying where you are.
     func toggleThroughWalls() {
         let fromWall = !throughWalls && (flyHint == Self.WALL_HINT || flyHint == Self.FLOOR_HINT)   // went through after the obstacle bubble: how to go back
         throughWalls.toggle()
-        if throughWalls { walking = false } else { landIfNear() }
+        if throughWalls { walking = false; crouch = 0 } else { landIfNear() }
         render()
         if fromWall { showFlyHint("Press Space again to stop going through walls") } else { flyHintTask?.cancel(); flyHint = nil }
     }
@@ -141,7 +147,6 @@ import SwiftUI
     private var blockedSince: Date? = nil, lastBlocked = Date.distantPast
 
     func press(_ key: Character, down: Bool, shift: Bool) {
-        if key == "q" && down && walking && !heldKeys.contains("q") { showFlyHint(Self.FLOOR_HINT) }   // Q on the ground: the floor stops it
         if down { heldKeys.insert(key) } else { heldKeys.remove(key) }
         fast = shift
         if !heldKeys.isEmpty { startMoveTimer() }
@@ -176,7 +181,7 @@ import SwiftUI
         move(fwd: velocity[0] * dt, side: velocity[1] * dt, up: velocity[2] * dt)
         if walking {
             feet += (feetTarget - feet) * (1 - exp(-dt / 0.15))                 // feet approach the ground (~0.15 s): steps without jerks
-            C[1] = feet + eyeHeight; render()
+            C[1] = feet + walkingEye; render()
         }
     }
 
@@ -185,7 +190,14 @@ import SwiftUI
         let (_, right) = axes()
         let dx = sin(yaw) * fwd + right[0] * side, dz = cos(yaw) * fwd + right[2] * side
         guard let walker else { C[0] += dx; C[2] += dz; C[1] += up; render(); return }
-        if walking && up > 0 { walking = false; feet = C[1] - eyeHeight }       // E: off the ground (Q: press)
+        if walking && up < 0 {                                                 // Q on the ground: crouch; at the lowest the floor stops it
+            let lowest = eyeHeight * (1 - Self.CROUCH_MIN)
+            if crouch >= lowest { showFlyHint(Self.FLOOR_HINT) }
+            crouch = min(lowest, crouch - up)
+        }
+        if walking && up > 0 {                                                 // E: stand up first, then off the ground
+            if crouch > 0 { crouch = max(0, crouch - up) } else { walking = false; feet = C[1] - eyeHeight }
+        }
         if walking { walk(walker, dx, dz) } else { fly(walker, dx, dz, up) }
         render()
     }
@@ -250,6 +262,11 @@ import SwiftUI
 
     /// View needs refreshing (MTKView draws on the next screen frame).
     func render() { needsRender = true }
+    /// After the view appears or its window shows again: draw the next SETTLE_FRAMES frames, not one. A view just put on screen (the
+    /// preview opening by itself when a memory finishes) can count as visible before its Metal layer reaches the screen; a single frame
+    /// presented then is lost, and with the camera still nothing would draw another - the view would stay black.
+    func settle() { needsRender = true; settleFrames = Self.SETTLE_FRAMES }
+    static let SETTLE_FRAMES = 30
 
     /// Screen frame: render if the camera changed (window texture, no CPU); resolution = view size in points.
     /// Not while the window is hidden (covered, minimized, display asleep): a frame presented then may never reach the screen, and with
@@ -257,7 +274,7 @@ import SwiftUI
     func draw(_ view: MTKView) {
         guard needsRender, view.window?.occlusionState.contains(.visible) == true else { return }
         guard let renderer = live, let model, let drawable = view.currentDrawable else { return }
-        needsRender = false
+        needsRender = settleFrames > 0; settleFrames = max(settleFrames - 1, 0)
         // world-to-camera rotation R (rows: camera x = right, y = down, z = forward) and translation t = -R·C
         let (forward, right) = axes()
         let down = [forward[1] * right[2] - forward[2] * right[1],
@@ -314,7 +331,7 @@ struct MetalView: NSViewRepresentable {
             for (center, token) in observers { center.removeObserver(token) }
             observers = []
             guard let window else { return }
-            let redraw: @Sendable (Notification) -> Void = { [weak self] _ in MainActor.assumeIsolated { (self?.delegate as? Coord)?.preview.render() } }
+            let redraw: @Sendable (Notification) -> Void = { [weak self] _ in MainActor.assumeIsolated { (self?.delegate as? Coord)?.preview.settle() } }
             func observe(_ center: NotificationCenter, _ name: Notification.Name, _ object: Any?) {
                 observers.append((center, center.addObserver(forName: name, object: object, queue: .main, using: redraw)))
             }
@@ -322,7 +339,7 @@ struct MetalView: NSViewRepresentable {
             observe(.default, NSWindow.didChangeScreenNotification, window)
             observe(.default, NSApplication.didBecomeActiveNotification, nil)
             observe(NSWorkspace.shared.notificationCenter, NSWorkspace.screensDidWakeNotification, nil)
-            (delegate as? Coord)?.preview.render()
+            (delegate as? Coord)?.preview.settle()
         }
     }
     final class Coord: NSObject, MTKViewDelegate {
@@ -414,7 +431,7 @@ struct PlaceViewer: View {
                     }
                     GridRow {
                         HintItem(symbol: "space", text: "Space to go through walls")
-                        HintItem(symbol: "arrow.up.and.down", text: "E / Q to fly up or down")
+                        HintItem(symbol: "arrow.up.and.down", text: "E / Q to go up or down")
                     }
                     GridRow {
                         HintItem(symbol: "shift", text: "Hold Shift to go faster")

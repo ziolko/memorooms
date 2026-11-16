@@ -22,7 +22,7 @@ struct WorkingView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                 .overlay(alignment: .top) {                                    // “‹ My memories” as in the memory preview (Preview.swift)
-                    HStack { BackToMemories { app.reload(); app.screen = .home }; Spacer() }
+                    HStack { BackToMemories { app.goBack() }; Spacer() }
                         .padding(.horizontal, 16).padding(.top, 34).padding(.bottom, 10)
                         .background(LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .top, endPoint: .bottom))
                         .foregroundStyle(.white)

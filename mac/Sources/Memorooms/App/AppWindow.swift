@@ -5,7 +5,6 @@
 // in a program outside a .app bundle sometimes doesn't open a window).
 import AppKit
 import SwiftUI
-import UserNotifications
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
@@ -31,7 +30,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.center(); window.setFrameAutosaveName("main")
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
             if let shotPath = ProcessInfo.processInfo.environment["MEMOROOMS_SHOT"] {   // diagnostics: window snapshot (without Metal layers) after 4 s
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [app, window] in
                     guard let app, let view = window?.contentView else { return }
@@ -77,6 +75,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationWillTerminate(_ n: Notification) { MainActor.assumeIsolated { app?.job.stop() } }
     @objc func showLicenses(_ sender: Any?) { MainActor.assumeIsolated { LicensesWindow.show() } }
+    @objc func openDiscord(_ sender: Any?) { NSWorkspace.shared.open(Brand.discord) }
+    @objc func goBack(_ sender: Any?) { MainActor.assumeIsolated { app?.goBack() } }
+    @objc func goForward(_ sender: Any?) { MainActor.assumeIsolated { app?.goForward() } }
+    /// Go › Back only away from the home screen, Forward only on it with a memory to return to.
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        MainActor.assumeIsolated {
+            guard let app else { return false }
+            switch item.action {
+            case #selector(goBack(_:)): return app.screen != .home
+            case #selector(goForward(_:)): return app.canGoForward
+            default: return true
+            }
+        }
+    }
 }
 
 /// Launches the window (from main.swift).
@@ -96,7 +108,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
     editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     editItem.submenu = editMenu; menu.addItem(editItem)
-    let helpItem = NSMenuItem(), helpMenu = NSMenu(title: "Help")            // Help: Licenses… (open source used, with licenses)
+    let goItem = NSMenuItem(), goMenu = NSMenu(title: "Go")                   // Go: Back to the memories (⌘[), Forward to the last one left (⌘]), as in a browser
+    goMenu.addItem(withTitle: "Back", action: #selector(AppDelegate.goBack(_:)), keyEquivalent: "[").target = delegate
+    goMenu.addItem(withTitle: "Forward", action: #selector(AppDelegate.goForward(_:)), keyEquivalent: "]").target = delegate
+    goItem.submenu = goMenu; menu.addItem(goItem)
+    let helpItem = NSMenuItem(), helpMenu = NSMenu(title: "Help")            // Help: the community on Discord, Licenses… (open source used, with licenses)
+    helpMenu.addItem(withTitle: "Join Discord…", action: #selector(AppDelegate.openDiscord(_:)), keyEquivalent: "").target = delegate
     let licenses = helpMenu.addItem(withTitle: "Licenses…", action: #selector(AppDelegate.showLicenses(_:)), keyEquivalent: "")
     licenses.target = delegate
     helpItem.submenu = helpMenu; menu.addItem(helpItem)
@@ -112,7 +129,7 @@ struct RootView: View {
             switch app.screen {
             case .home: HomeView()
             case .working(let p): WorkingView(place: p)
-            case .viewing(let p): PlaceViewer(place: p) { app.reload(); app.screen = .home }
+            case .viewing(let p): PlaceViewer(place: p) { app.goBack() }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

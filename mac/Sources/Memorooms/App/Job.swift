@@ -97,6 +97,8 @@ import SwiftUI
         let totalWeight = steps.reduce(0) { $0 + $1.weight }
         return doneWeight / totalWeight
     }
+    /// Share of the whole run done (0...1), weighted like the stages (the Dock icon's progress bar).
+    var fraction: Double { Job.weightedFraction(steps) }
     var elapsed: Double { started.map { now.timeIntervalSince($0) } ?? 0 }
     /// Time remaining (s): the weight still to do times the pace (seconds per unit of weight). The pace starts at the typical one for this Mac
     /// (machineFactor) and moves to the one measured in this run as work gets done (steps finished before this run are "skipped": not counted).

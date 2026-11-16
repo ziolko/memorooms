@@ -20,8 +20,8 @@ final class Trainer {
     /// Free space: the pixel's nearest gaussian no closer than FREE × da3c depth - floaters where the XYZ anchor has weight 0
     /// (e.g. background through a door: a blob close in front of the camera against a floor several meters further away).
     static let FREE: Float = 0.5
-    /// Step count (when not given): 12 passes over each training frame, 4000..20000 (66 frames -> 4000, 727 -> 8724, 1700 -> 20000).
-    static let PASSES = 12, MIN_STEPS = 4000, MAX_STEPS = 20000
+    /// Step count (when not given): 12 passes over each training frame, 4000..50000 (66 frames -> 4000, 727 -> 8724, 1700 -> 20400, 4167 -> 50000).
+    static let PASSES = 12, MIN_STEPS = 4000, MAX_STEPS = 50000
     static func steps(frames n: Int) -> Int { min(MAX_STEPS, max(MIN_STEPS, PASSES * n)) }
     static let DENSIFY_FROM = 500, DENSIFY_EVERY = 200, DENSIFY_MAX_FRAC = 0.03
     static let DENSIFY_UNTIL_FRAC = 0.6                                         // densify until 60 % of steps, the rest: refinement

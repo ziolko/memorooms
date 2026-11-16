@@ -166,7 +166,7 @@ enum Library {
 
     struct Meta {
         var id: String? = nil; var start: [Double]? = nil; var fov: Double? = nil; var eye: Double? = nil; var created: Date? = nil; var recorded: Date? = nil
-        var credit: String? = nil                                             // Zip-NeRF sample: where the video comes from (not our recording)
+        var credit: String? = nil                                             // sample: where the video comes from (not our recording)
         var recordings: [String]? = nil                                       // what the splat was made from (Library.recordingName)
         var ours: Bool { id != nil }
     }
@@ -211,7 +211,7 @@ enum Library {
         if let recordedDate = recorded(placeDir: placeDir) { lines.append("memorooms.recorded \(iso.string(from: recordedDate))") }
         let names = Samples.of(placeDir) != nil ? [] : Recordings.of(placeDir).map(recordingName)
         if let json = try? JSONEncoder().encode(names) { lines.append("memorooms.recordings " + String(decoding: json, as: UTF8.self)) }
-        if Samples.of(placeDir) != nil { lines.append("memorooms.credit Sample, not recorded by Memorooms: \(Samples.credit), CC BY 4.0, \(Samples.projectURL.absoluteString)") }
+        if let sample = Samples.of(placeDir) { lines.append("memorooms.credit " + Samples.source(sample.id).creditLine) }
         if let indexData = try? Data(contentsOf: URL(fileURLWithPath: PlaceFiles(placeDir).sessionIndex)),
            let index = try? JSONDecoder().decode(Session.Index.self, from: indexData),
            let firstImage = index.images.first {

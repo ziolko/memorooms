@@ -20,7 +20,7 @@ func usage() -> Never {
       scale <D>             step 4: metric scale -> <D>/colmap/metric_scale.json
       depth <D>             step 7: DA3 depth + COLMAP points -> <D>/session/depth/da3p
       init <D>              step 10: initial splat + densification seeding -> <D>/splat/init.ply (training deletes it before saving the result)
-      train <D> [steps]     step 11: training from <D>/splat/init.ply -> <D>/splat/<place name>.ply (steps: 12 per frame, 4000..20000) or splat_<steps>.ply
+      train <D> [steps]     step 11: training from <D>/splat/init.ply -> <D>/splat/<place name>.ply (steps: 12 per frame, 4000..50000) or splat_<steps>.ply
       split <D>             step 8: pose assessment and split -> <D>/session/good_frames.json, split.json
       depth-cons <D>        step 9: consistent depth -> <D>/session/depth/da3c
       session <D>           step 5: training session -> <D>/session/{index.json, tex, frames, masks, points.json, world.json}

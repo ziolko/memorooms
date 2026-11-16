@@ -1,13 +1,14 @@
 // Window state: the list of memories and actions on them.
 import AppKit
 import SwiftUI
-import UserNotifications
 
 enum Screen: Equatable { case home, working(Place), viewing(Place) }
 
 @MainActor final class AppModel: ObservableObject {
     @Published var screen = Screen.home
     @Published var places = [Place]()
+    /// The home screen's name filter - kept here, not in the grid, so it is still there after a memory is opened and closed.
+    @Published var homeFilter = ""
     @Published var notice: String? = nil
     /// Samples removed from the grid by the user (UserDefaults; they don't come back).
     @Published var hiddenSamples = Set(UserDefaults.standard.stringArray(forKey: "hiddenSamples") ?? []) {
@@ -26,19 +27,21 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
     private var remaking = [String: [String]]()
     let job = Job()
     let peer = PeerReceiver()                                                 // receiving recordings from the iPhone (Peer.swift)
+    lazy var dock = DockStatus(job: job)                                      // progress, count and bounce on the Dock icon (DockStatus.swift)
 
     /// Receiving from the iPhone turned on / off by the user (the “+” tile); always off after relaunch.
     func receive(_ on: Bool) { if on { peer.start() } else { peer.stop() } }
 
     init() {
         reload()
+        _ = dock
         Task.detached { ModelStore.removeObsolete() }                         // the old person mask model (178 MB) is not used anymore
         peer.onSession = { [weak self] package, video in                       // session received: a new memory in the list, not started
             guard let self else { return }
             let name = package.lastPathComponent                               // the received memory shows as a tile; a dialog only on error
             if video { self.arrived(package) } else { self.reload() }
             if !video { self.notice = "Received “\(name)” from your iPhone, but it has no video, so it cannot be turned into a memory here." }
-            self.notify("Received from iPhone", video ? "Open “\(name)” and click Start to create the 3D memory." : "“\(name)” has no video.")
+            self.dock.attention()
         }
                                                                               // listening only after choosing “From your iPhone” in the “+” tile, never at launch
         let args = CommandLine.arguments                                      // Memorooms gui <folder>: go straight to this place
@@ -56,7 +59,7 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
             }
             self.reload()
             if ok, let done = self.places.first(where: { $0.dir.standardizedFileURL.path == finished }) {   // now with its file in the library
-                self.notify("Your memory is ready", "\(done.title) is ready to look at.")
+                self.dock.attention()
                 if case .working(let p) = self.screen, p.dir.standardizedFileURL.path == finished { self.screen = .viewing(done) }
             }
             if !stopped { self.startNextQueued() }
@@ -312,7 +315,7 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
         notice = "Another memory is being created right now. You can \(what) when it's done."; return true
     }
 
-    /// New place from a Zip-NeRF sample: folder with place.json ("sample") and a thumbnail; the first pipeline step downloads the video (Samples.run).
+    /// New place from a sample: folder with place.json ("sample") and a thumbnail; the first pipeline step downloads the video (Samples.run).
     func startSample(_ sample: Samples.Item) {
         if busy("try the sample") { return }
         let fileManager = FileManager.default, title = "\(sample.title) (sample)"
@@ -365,6 +368,25 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
         }
         screen = .working(p); job.start(video: video, dir: p.dir)
     }
+
+    /// The memory last left for the home screen: Go › Forward (⌘]) opens it again, like a browser's forward.
+    var lastOpened: Place? = nil
+    /// Back to the home screen (Go › Back, ⌘[, and the screens' own back buttons), remembering the memory for goForward.
+    func goBack() {
+        switch screen {
+        case .working(let p), .viewing(let p): lastOpened = p
+        case .home: return
+        }
+        reload(); screen = .home
+    }
+    /// From the home screen: the memory last left with goBack, as it is now in the list (gone from it: nothing).
+    func goForward() {
+        guard screen == .home, let last = lastOpened else { return }
+        let dir = last.dir.standardizedFileURL.path
+        guard let p = places.first(where: { $0.dir.standardizedFileURL.path == dir }) else { lastOpened = nil; return }
+        open(p)
+    }
+    var canGoForward: Bool { screen == .home && lastOpened != nil }
 
     func open(_ p: Place) {
         if !p.supported { notice = "“\(p.title)” wasn't made with Memorooms, so it can't be opened here."; return }
@@ -423,9 +445,4 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
         reload()
     }
 
-    func notify(_ title: String, _ body: String) {
-        guard Bundle.main.bundleIdentifier != nil, !NSApp.isActive else { return }
-        let content = UNMutableNotificationContent(); content.title = title; content.body = body; content.sound = .default
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
-    }
 }

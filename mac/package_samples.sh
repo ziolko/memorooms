@@ -1,16 +1,20 @@
 #!/bin/zsh
-# Sample memories (Samples.swift): videos made from Zip-NeRF photos (Barron et al., Google Research, CC BY 4.0) split into 100 MB parts
+# Sample memories (Samples.swift): videos made from Zip-NeRF photos (Barron et al., Google Research, CC BY 4.0) and from Simon Bethke's
+# garage photos (Kaggle simonbethke/garage, CC BY-SA 4.0), split into 100 MB parts
 # (the Cloudflare R2 dashboard accepts at most 300 MB; parts allow resuming a download) + SHA-256 checksums in Sources/Memorooms/Pipeline/SampleManifest.swift.
 # Videos: dist/samples/<id>.mov (HEVC, all frames, from ../Memorooms/data/external/zipnerf/<id>_run/video.mov):
 #   ffmpeg -i <source> -c:v libx265 -crf 21 -preset medium -tag:v hvc1 -pix_fmt yuv420p -an dist/samples/<id>.mov
+# garage: its 430 photos turned upright (the download stores them on their side without an EXIF orientation: sips -r 270), then
+#   ffmpeg -framerate 5 -pattern_type glob -i '<photos>/*.jpg' -vf scale=1284:1920:flags=lanczos -c:v libx265 -crf 21 -preset medium \
+#     -tag:v hvc1 -pix_fmt yuv420p -an dist/samples/garage.mov
 # Thumbnails: Resources/Samples/<id>.jpg. Then: upload all files from dist/samples/parts to <url>/ and rebuild the app.
 # usage: ./package_samples.sh <URL of the directory with the parts, e.g. https://files.memorooms.app/samples>
 set -e
 cd "$(dirname "$0")"
 BASE="${1:?give the URL of the directory that will hold the parts}"
 BASE="${BASE%/}"
-IDS=(alameda berlin london nyc)
-typeset -A TITLES; TITLES=(alameda "Alameda" berlin "Berlin" london "London" nyc "New York")
+IDS=(alameda berlin london nyc garage)
+typeset -A TITLES; TITLES=(alameda "Alameda" berlin "Berlin" london "London" nyc "New York" garage "Garage")
 PART_BYTES=100000000
 SRC=dist/samples; OUT=dist/samples/parts
 rm -rf "$OUT"; mkdir -p "$OUT"

@@ -39,7 +39,7 @@ enum Pipeline {
             print(line, terminator: "")
             append(logPath, Data(line.utf8)); append(outPath, Data(line.utf8))
         }
-        // step process arguments: sample - Zip-NeRF sample video (only places with "sample" in place.json; Samples.swift); models - download
+        // step process arguments: sample - the sample video (only places with "sample" in place.json; Samples.swift); models - download
         // models (only when missing; no marker - models are shared between places); init: splat/init.ply, train: splat/<name>.ply (init.ply deleted)
         func arguments(_ step: Step) -> [String] {
             switch step {
@@ -140,7 +140,14 @@ enum Pipeline {
         if fm.fileExists(atPath: files.marker(.initSplat)), !fm.fileExists(atPath: files.marker(.train)), !fm.fileExists(atPath: files.initPLY) {
             try? fm.removeItem(atPath: files.marker(.initSplat))
         }
-        // steps of some places only: sample (Zip-NeRF samples)
+        // the result is gone (its splat deleted from the memory's folder) while training is marked done: everything starts over - the
+        // intermediate data of finished steps was cleaned up after them, so no finished step can be reused
+        if fm.fileExists(atPath: files.marker(.train)), Library.file(for: placeDir) == nil, Result.find(placeDir) == nil {
+            for step in Step.allCases { try? fm.removeItem(atPath: files.marker(step)) }
+            update { s in s.steps = [:] }                                       // nor the steps of earlier runs shown as done in the window
+            log("no splat although training finished (deleted): starting over")
+        }
+        // steps of some places only: sample (sample memories)
         func applies(_ step: Step) -> Bool { step != .sample || Samples.of(placeDir) != nil }
         // a step may send the run back (mirrors: deletes the markers of colmap .. split for a second pass): the steps start over, finished
         // ones are skipped
