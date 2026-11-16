@@ -29,7 +29,7 @@ import SwiftUI
     @Published var throughWalls = false
     @Published var flyHint: String? = nil                                     // bubble in the middle: how to go through a wall (and back)
     private var flyHintTask: Task<Void, Never>? = nil
-    @Published var speed = 1.0                                                // world units/s (Shift ×3); slider, saved in <place>/viewer.json
+    @Published var speed = 1.0                                                // multiple of BASE_SPEED (Shift ×3); speed menu, saved in <place>/viewer.json
     var walker: Walker? = nil
     var feet = 0.0, feetTarget = 0.0, eyeHeight = Walker.EYE                  // feet: current (smoothed) and target (ground)
     var crouch = 0.0                                                          // walking: how much lower than eyeHeight the eyes are (Q)
@@ -126,7 +126,7 @@ import SwiftUI
     func loadSettings() {
         guard let url = settingsURL, let data = try? Data(contentsOf: url),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        if let savedSpeed = json["speed"] as? Double { speed = min(5, max(0.2, savedSpeed)) }
+        if let savedSpeed = json["speed"] as? Double { speed = min(2, max(0.25, savedSpeed)) }   // within the menu's range (it once went to 3)
     }
     func saveSettings() {
         guard let url = settingsURL else { return }
@@ -141,6 +141,7 @@ import SwiftUI
     var heldKeys = Set<Character>(), fast = false
     private var velocity = [0.0, 0.0, 0.0], moveTimer: Timer? = nil, lastTick = Date()   // velocity: (forward, side, up)
     static let RAMP = 0.1
+    static let BASE_SPEED = 2.0                                               // world units/s at the 1× speed setting
     static let WALL_HINT = "Something's in the way. Press Space to go through it"
     static let FLOOR_HINT = "You're on the ground. Press Space to go through the floor"
     static let BLOCKED_HINT = 0.6                                             // s of blocked movement after which the “Space to go through” bubble appears
@@ -170,7 +171,7 @@ import SwiftUI
         func axis(_ positive: Character, _ negative: Character) -> Double {
             (heldKeys.contains(positive) ? 1 : 0) - (heldKeys.contains(negative) ? 1 : 0)
         }
-        let s = speed * (fast ? 3 : 1)
+        let s = Self.BASE_SPEED * speed * (fast ? 3 : 1)
         let target = [axis("w", "s") * s, axis("d", "a") * s, axis("e", "q") * s]
         let blend = 1 - exp(-dt / Self.RAMP)
         for i in 0..<3 { velocity[i] += (target[i] - velocity[i]) * blend }
@@ -393,7 +394,7 @@ struct PlaceViewer: View {
                         .help("Going through walls, ceilings and floors. Space or click: they stop you again")
                 }
                 Menu {                                                        // speed (saved in the place's viewer.json)
-                    ForEach([0.25, 0.5, 1, 1.5, 2, 3], id: \.self) { s in
+                    ForEach([0.25, 0.5, 0.75, 1, 1.5, 2], id: \.self) { s in
                         Button { preview.speed = s; preview.saveSettings() } label: {
                             if abs(preview.speed - s) < 0.01 { Label(Self.speedText(s), systemImage: "checkmark") } else { Text(Self.speedText(s)) }
                         }
