@@ -141,6 +141,7 @@ struct PlacesGrid: View {
     @FocusState var filterFocused: Bool                                       // always, on the home screen: typing filters at once
     static let columns = [GridItem(.adaptive(minimum: 230, maximum: 320), spacing: 22)]
     var filtering: Bool { !filter.trimmingCharacters(in: .whitespaces).isEmpty }
+    var dialogOpen: Bool { renaming != nil || toDelete != nil || adding }     // its text field (Rename) keeps the focus
     func matches(_ title: String) -> Bool {
         !filtering || Self.plain(title).contains(Self.plain(filter.trimmingCharacters(in: .whitespaces)))
     }
@@ -200,8 +201,11 @@ struct PlacesGrid: View {
                 .focused($filterFocused)
                 .onExitCommand { filter = "" }
                 .onAppear { DispatchQueue.main.async { filterFocused = true } }
-                .onChange(of: filterFocused) { _, now in                     // focus taken away (a click, a closed dialog): back to the field
-                    if !now { DispatchQueue.main.async { filterFocused = true } }
+                .onChange(of: filterFocused) { _, now in                     // focus taken away by a click: back to the field, but not from an open dialog
+                    if !now && !dialogOpen { DispatchQueue.main.async { filterFocused = true } }
+                }
+                .onChange(of: dialogOpen) { _, open in                         // a dialog closed: back to the field
+                    if !open { DispatchQueue.main.async { filterFocused = true } }
                 }
             if !filter.isEmpty {
                 Button { filter = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain)

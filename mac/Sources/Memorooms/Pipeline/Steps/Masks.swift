@@ -1,6 +1,6 @@
 // Step 2: keyframe selection and person masks.
 // - keyframes: in each window of STEP consecutive frames the sharpest one, unless it is among the blurriest (sharpness >= quantile
-//   SHARP_Q over ±1 s) - frames blurred by rotation are dropped;
+//   SHARP_Q over ±WIN_S s) - frames blurred by rotation are dropped;
 // - person mask: Apple Vision person segmentation (VNGeneratePersonSegmentationRequest, accurate) on the 640×480 bicubic frame turned
 //   upright (up_cam), matte >= 0.5, mapped back to the sensor orientation and dilated by a DIL px ellipse; padding bands are cut out
 //   too. Mirrors are not cut out;
