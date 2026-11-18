@@ -4,6 +4,7 @@
 // rescaled, poses relative to the first view with median distance 1; network depth divided by the Umeyama scale (predicted poses
 // vs given), upscaled to 640×480 (bilinear). Correction by a smooth map log(z_point / z_DA3) (Gaussian blur SIGMA px, outlier
 // points > OUTLIER in log skipped, with no points nearby - the frame median).
+// Straight lines of the photo made straight lines in 3D (Lines.straighten).
 // Writes <place>/session/depth/da3p/<frame>.bin: uint16 mm (640×480) + source byte (2 = frame with points, 1 = DA3 only, 0 = none).
 import Accelerate
 import CoreML
@@ -212,7 +213,7 @@ enum Depth {
         let mean: [Float] = [0.485, 0.456, 0.406], std: [Float] = [0.229, 0.224, 0.225]
         let sx = Float(PW) / Float(W), sy = Float(PH) / Float(H)
         let K = index.K.map { Float($0) }
-        var stats = [(Int, Double?)](), firstWriteError: Error? = nil; var jobs = groups(N); var done = 0
+        var stats = [(Int, Double?)](), lineStats = [(Int, Int)](), firstWriteError: Error? = nil; var jobs = groups(N); var done = 0
         if let n = env["LSP_DEPTH_JOBS"].flatMap(Int.init) { jobs = Array(jobs.prefix(n)) }
         let writeQueue = DispatchQueue(label: "write", attributes: .concurrent), writeGroup = DispatchGroup(), lock = NSLock()
         /// camera center of a world -> camera pose [R|t] (row-major 4×4)
@@ -268,7 +269,10 @@ enum Depth {
                 writeQueue.async {
                     defer { writeGroup.leave() }
                     let dz = resizeLinear(d, PW, PH, W, H)
-                    let (fused, fit) = pts.isEmpty ? (dz, nil) : fuse(dz, W, H, pts)
+                    let (fusedPts, fit) = pts.isEmpty ? (dz, nil) : fuse(dz, W, H, pts)
+                    // straight lines of the photo are straight lines in 3D (Lines.straighten)
+                    let gray = (try? Image8.read(files.sessionTex(name.dropLast(4)))).map { Lines.gray($0) }
+                    let (fused, nSeg, nFit) = gray.map { Lines.straighten(fusedPts, $0, W, H) } ?? (fusedPts, 0, 0)
                     let mask = (try? Image8.read(files.sessionMask(name.dropLast(4)), channels: 1))?.px ?? [UInt8](repeating: 255, count: W * H)
                     var outData = Data(count: W * H * 3)
                     outData.withUnsafeMutableBytes { b in
@@ -280,7 +284,7 @@ enum Depth {
                     }
                     var writeError: Error? = nil
                     do { try outData.write(to: URL(fileURLWithPath: "\(outDir)/\(name.dropLast(4)).bin")) } catch { writeError = error }
-                    lock.lock(); stats.append((pts.count, fit)); if firstWriteError == nil { firstWriteError = writeError }; lock.unlock()
+                    lock.lock(); stats.append((pts.count, fit)); lineStats.append((nSeg, nFit)); if firstWriteError == nil { firstWriteError = writeError }; lock.unlock()
                 }
                 done += 1
             }
@@ -291,6 +295,7 @@ enum Depth {
         if let firstWriteError { throw Fail("could not write a depth map to \(outDir): \(firstWriteError)") }
         print(String(format: "time: input (waiting) %.1f s, network %.1f s, groups %d", tPrep, tPred, jobs.count))
         let fits = stats.compactMap { $0.1 }
+        print(String(format: "straight lines: median %.0f segments and %.0f straightened line sides per frame", median(lineStats.map { Double($0.0) }), median(lineStats.map { Double($0.1) })))
         print(String(format: "DONE: %d frames -> %@; median points per frame %.0f, median agreement with points %.1f%%, frames without points %.0f%%; %.0f s",
                      N, outDir, median(stats.map { Double($0.0) }), median(fits) * 100, Double(stats.count - fits.count) / Double(stats.count) * 100, Date().timeIntervalSince(t0)))
     }

@@ -53,9 +53,9 @@ and `Session.swift`). Change those formats only there; its tests (`../shared/tes
 | 3 colmap | `Colmap.swift` (camera tracking, `Pipeline/CameraTracking/`) |
 | 4 scale | `Scale.swift` + `ScaleSources.swift` (LiDAR / IMU from the iPhone, otherwise an assumed filming distance) |
 | 5 session | `Session.swift` |
-| 6 depth | `Depth.swift` (CoreML Depth Anything 3, FP16) |
+| 6 depth | `Depth.swift` (CoreML Depth Anything 3, FP16); straight photo lines made straight in 3D per frame (`Lines.swift`) |
 | 7 split | `Split.swift` |
-| 8 consistent depth | `DepthCons.swift` (Metal) |
+| 8 consistent depth | `DepthCons.swift` (Metal); 3D lines triangulated from many frames anchor the depth (`Lines.swift`) |
 | 9 init | `Init.swift` (Metal, bucket grid for neighbor search) |
 | 10 training | `Train.swift` (Metal: render, losses with hand-written gradients, Adam; densification on the GPU) |
 

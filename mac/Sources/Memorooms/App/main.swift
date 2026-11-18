@@ -77,6 +77,14 @@ do {
         try Colmap.writePoints(try Colmap.load(args[2]), args[3])
     case "debug-colmap-check" where args.count == 4:                            // COLMAP model, keyframe count: plausibility check
         do { try Colmap.check(try Colmap.load(args[2]), Int(args[3])!); print("model plausible") } catch { print("ABORT: \(error)") }
+    case "debug-line-straightness" where args.count == 4: try Lines.straightnessReport(placeDir: args[2], dir: args[3])   // <place> da3p|da3c|prior: depth waviness along photo lines
+    case "debug-lines" where args.count == 4:                                   // photo -> the same photo with detected line segments drawn in red
+        var im = try Image8.read(args[2]); let segs = Lines.detect(Lines.gray(im), im.w, im.h)
+        for s in segs { for k in 0...Int(s.length) {
+            let t = Float(k) / s.length, x = Int(s.x0 + t * (s.x1 - s.x0)), y = Int(s.y0 + t * (s.y1 - s.y0))
+            if x >= 0 && y >= 0 && x < im.w && y < im.h { im.px[3 * (y * im.w + x)] = 0; im.px[3 * (y * im.w + x) + 1] = 0; im.px[3 * (y * im.w + x) + 2] = 255 }
+        } }
+        try im.write(args[3]); print("\(segs.count) segments")
     case "debug-jpeg" where args.count == 4: try Image8.read(args[2]).writeJPEG(args[3])   // read and write JPEG (ImageIO)
     case "debug-shrink" where args.count == 4: try Image8.read(args[2]).shrink(3).write(args[3])
     case "debug-render" where args.count == 7:                                  // model.ply index.json frame width output.f32 (rgb, A, D)

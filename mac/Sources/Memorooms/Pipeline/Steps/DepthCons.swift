@@ -5,7 +5,9 @@
 //   - pair agreement: pixel of frame i -> 3D -> frame j: log(depth in j) = log(z_j·e^c_j) at the hit position (z_j bilinear between
 //     its samples, nearest at depth edges), Cauchy SC, gate GATE;
 //     pairs: temporal neighbors (±4, ±12) and from other loops (position < PAIR_D m, direction < PAIR_A°, gap > 60 frames);
+//   - straight lines seen by many frames (Lines.multiFrame): anchors at the depth of the triangulated 3D line, used like points;
 //   - grid smoothness (W_SM) and a weak prior c = 0 (W_0).
+// After the correction, pixels next to the 3D lines get the line depth exactly (Lines.enforce).
 // Depth maps are used at 1/DS resolution: map pixel x holds the full-resolution pixel DS·x + DS/2, i.e. the depth at map position x + OFF.
 // Pixel and point samples drawn with SplitMix64; gradients computed by hand (exact analytic gradients, including the path
 // through the hit position in frame j). The report splits the pair samples by outcome: used, outside frame j, no depth in j,
@@ -84,6 +86,18 @@ enum DepthCons {
                 ptFrame.append(Int32(i)); ptU.append(Float(pp[k][0] / Double(DS))); ptV.append(Float(pp[k][1] / Double(DS))); ptZ.append(Float(pp[k][2]))
             }
         }
+        // straight lines seen by many frames: one 3D line for all of them -> anchors (pixel, line depth) like points, band at writing
+        let cams = images.map { Lines.Cam(c2w: $0.c2w, fx: index.K[0], fy: index.K[1], cx: index.K[2], cy: index.K[3]) }
+        let (frameLines, linesLog) = Lines.multiFrame(cams, W0, H0, depth: { try? Split.readDepth(files.depthDA3PFile(images[$0].name.dropLast(4)), W0 * H0) },
+                                                      tex: { try? Image8.read(files.sessionTex(images[$0].name.dropLast(4))) })
+        print(linesLog)
+        var nLineAnchors = 0
+        for (i, fl) in frameLines.enumerated() where !fl.anchors.isEmpty {
+            for k in rng.distinct(fl.anchors.count, min(fl.anchors.count, NPT * 2)) {
+                let a = fl.anchors[k]; ptFrame.append(Int32(i)); ptU.append(a.x / Float(DS)); ptV.append(a.y / Float(DS)); ptZ.append(a.z); nLineAnchors += 1
+            }
+        }
+        print("line anchors among the points: \(nLineAnchors)")
         let isTrain = (0..<ptFrame.count).map { _ in rng.next() >> 63 == 0 }   // random half of the points for training, the rest for the report
         func pick<T>(_ a: [T], _ m: Bool) -> [T] { zip(a, isTrain).filter { $0.1 == m }.map { $0.0 } }
         // GPU
@@ -171,7 +185,7 @@ enum DepthCons {
                 var nearPoint = [Bool](repeating: false, count: W0 * H0)
                 for p in pointsByName[im.name] ?? [] { nearPoint[min(max(Int(p[1]), 0), H0 - 1) * W0 + min(max(Int(p[0]), 0), W0 - 1)] = true }
                 nearPoint = Masks.dilate(nearPoint, W0, H0, 2 * SRC_R + 1)
-                var out = Data(count: W0 * H0 * 3)
+                var out = Data(count: W0 * H0 * 3), corrected = [Float](repeating: 0, count: W0 * H0)
                 out.withUnsafeMutableBytes { b in
                     let depthMM = b.bindMemory(to: UInt16.self), sourceByte = b.baseAddress!.advanced(by: W0 * H0 * 2).assumingMemoryBound(to: UInt8.self)
                     for y in 0..<H0 {
@@ -179,10 +193,12 @@ enum DepthCons {
                         for x in 0..<W0 {
                             let (x0, ax) = xNodes[x], node00 = i * GH * GW + y0 * GW + x0
                             let correction = (1 - ax) * (1 - ay) * grid[node00] + ax * (1 - ay) * grid[node00 + 1] + (1 - ax) * ay * grid[node00 + GW] + ax * ay * grid[node00 + GW + 1]
-                            let v: Float = z[y * W0 + x] > 0 ? z[y * W0 + x] * exp(correction) : 0           // computed in Float32
-                            depthMM[y * W0 + x] = UInt16(max(0, min(65535, v * 1000)))
-                            sourceByte[y * W0 + x] = v > 0 ? (nearPoint[y * W0 + x] ? 2 : 1) : 0
+                            corrected[y * W0 + x] = z[y * W0 + x] > 0 ? z[y * W0 + x] * exp(correction) : 0     // computed in Float32
                         }
+                    }
+                    let lined = Lines.enforce(corrected, W0, H0, frameLines[i].fits)          // exact 3D line depth next to the lines
+                    for k in 0..<(W0 * H0) {
+                        depthMM[k] = UInt16(max(0, min(65535, lined[k] * 1000))); sourceByte[k] = lined[k] > 0 ? (nearPoint[k] ? 2 : 1) : 0
                     }
                 }
                 try out.write(to: URL(fileURLWithPath: files.depthDA3CFile(base)))
