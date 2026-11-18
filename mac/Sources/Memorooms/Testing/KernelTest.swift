@@ -12,7 +12,7 @@ enum KernelTest {
          ("project (PBWD_COMPACT)", try Trainer.compactProjectSource(), ["pbwd_c"]),
          ("raster", try Paths.kernel("raster"), ["fwd4", "bwd4"]),
          ("util", try Paths.kernel("util"), ["qnorm"]),
-         ("sort", try Paths.kernel("sort"), ["tile_count", "tile_emit", "scan_excl", "rs_hist", "rs_scatter", "tile_ranges", "tile_len"]),
+         ("sort", try Paths.kernel("sort"), ["tile_count", "tile_emit", "scan_excl", "scan_sums", "scan_blocks", "rs_hist", "rs_scatter", "tile_ranges", "tile_len"]),
          ("train", try Trainer.kernelSource(), ["compact", "vis_u32", "gather_xyz", "gfit", "prep", "ssim_fwd", "ssim_bwd", "inv_fill", "inv_set",
                                                  "adam_s", "plane_c", "plane_g", "grads", "tend", "xyz_norm", "dext", "post", "post2", "thick3"]),
          ("densify", try Paths.kernel("densify"), ["dens_flags", "dens_final", "dens_index", "dens_new", "dens_halve", "dens_rows"]),
@@ -73,5 +73,16 @@ enum KernelTest {
         do { try gpu.load("#include <metal_stdlib>\nusing namespace metal;\n" + probe, library: "kernel-test") } catch { refused = true }
         guard refused else { throw Fail("FAILED: kernels: GPU.load accepted qnorm from a second library") }
         print("  ok: kernels: unique names across \(Set(libraryOf.values).count) libraries, duplicates refused by GPU.load")
+        // exclusive scan (one group and multi-group) against the CPU, sizes around the block boundaries
+        try TileSort.load()
+        var rng = SplitMix(7)
+        for n in [1, 1000, 1025, 4 * GPU.SCAN_BLOCK, 4 * GPU.SCAN_BLOCK + 1, 5 * GPU.SCAN_BLOCK - 3, 3_000_001] {
+            let a = (0..<n).map { _ in UInt32(rng.next() % 5) }, ab = gpu.buf(a), ob = gpu.zeros(4 * n), tb = gpu.zeros(4)
+            gpu.batch { cb in gpu.scan(ab, ob, n, tb, cmd: cb) }
+            var acc: UInt32 = 0; let op = ob.ptr(UInt32.self)
+            for i in 0..<n { guard op[i] == acc else { throw Fail("FAILED: kernels: scan n=\(n) at \(i): \(op[i]) != \(acc)") }; acc += a[i] }
+            guard tb.ptr(UInt32.self)[0] == acc else { throw Fail("FAILED: kernels: scan n=\(n) total") }
+        }
+        print("  ok: kernels: exclusive scan matches the CPU (one group and multi-group)")
     }
 }

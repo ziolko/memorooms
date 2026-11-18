@@ -30,7 +30,7 @@ final class LiveRender {
         g.batch { cb in
             g.run("cull", n, [m.means, m.ls3, cp, vis, Int32(n)], cmd: cb)
             g.run("vis_u32", n, [vis, visu, Int32(n)], cmd: cb)
-            g.run1("scan_excl", [visu, off, Int32(n), tot], cmd: cb)
+            g.scan(visu, off, n, tot, cmd: cb)
         }
         let ns = Int(tot.ptr(UInt32.self)[0])
         let tw = (W + 15) / 16, th = (H + 15) / 16, nt = tw * th, F = 3        // features: color

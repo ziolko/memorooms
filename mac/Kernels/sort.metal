@@ -24,25 +24,50 @@ kernel void tile_emit(device const float* m2 [[buffer(0)]], device const float* 
     uint o = off[i];                                                       // first output slot of this gaussian
     for (int ty = y0; ty <= y1; ty++) for (int tx = x0; tx <= x1; tx++) { keys[o] = (ulong(ty * tw + tx) << 32) | distBits; vals[o] = i; o++; }
 }
-// exclusive scan in a single group (n up to a few million: loop over chunks of 1024)
-kernel void scan_excl(device const uint* a [[buffer(0)]], device uint* o [[buffer(1)]], constant int& n [[buffer(2)]], device uint* total [[buffer(3)]],
-                      uint t [[thread_position_in_threadgroup]], uint s [[simdgroup_index_in_threadgroup]], uint l [[thread_index_in_simdgroup]]) {
-    // simdOffset[s]: first the total of SIMD group s in this chunk, then (after the scan) the sum of all SIMD groups before s
-    threadgroup uint simdOffset[32]; threadgroup uint carry; if (t == 0) carry = 0;   // carry: sum of all previous chunks
+// exclusive scan of a[begin, end) into o, starting at carry (one group of 1024 threads, chunks of 1024); returns the chunk sum + carry
+static uint scan_range(device const uint* a, device uint* o, int begin, int end, uint carry0, threadgroup uint* simdOffset, threadgroup uint& carry,
+                       uint t, uint s, uint l) {
+    if (t == 0) carry = carry0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int base = 0; base < n; base += 1024) {
-        int i = base + int(t); uint x = i < n ? a[i] : 0;
+    for (int base = begin; base < end; base += 1024) {
+        int i = base + int(t); uint x = i < end ? a[i] : 0;
         uint prefixInSimd = simd_prefix_exclusive_sum(x), simdTotal = simd_sum(x);
         if (l == 0) simdOffset[s] = simdTotal;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (s == 0) { uint p = simdOffset[l]; uint pe = simd_prefix_exclusive_sum(p); simdOffset[l] = pe; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (i < n) o[i] = carry + simdOffset[s] + prefixInSimd;
+        if (i < end) o[i] = carry + simdOffset[s] + prefixInSimd;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (t == 1023) carry += simdOffset[s] + prefixInSimd + x;               // the last thread knows the chunk total
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (t == 0) total[0] = carry;
+    return carry;
+}
+// exclusive scan in a single group (small n; large n: scan_sums -> scan_excl over the block sums -> scan_blocks)
+kernel void scan_excl(device const uint* a [[buffer(0)]], device uint* o [[buffer(1)]], constant int& n [[buffer(2)]], device uint* total [[buffer(3)]],
+                      uint t [[thread_position_in_threadgroup]], uint s [[simdgroup_index_in_threadgroup]], uint l [[thread_index_in_simdgroup]]) {
+    // simdOffset[s]: first the total of SIMD group s in this chunk, then (after the scan) the sum of all SIMD groups before s
+    threadgroup uint simdOffset[32]; threadgroup uint carry;                   // carry: sum of all previous chunks
+    uint tot = scan_range(a, o, 0, n, 0, simdOffset, carry, t, s, l);
+    if (t == 0) total[0] = tot;
+}
+// multi-group scan, pass 1: sum of each block of SCAN_BLOCK elements
+constant int SCAN_BLOCK = 8192;
+kernel void scan_sums(device const uint* a [[buffer(0)]], device uint* sums [[buffer(1)]], constant int& n [[buffer(2)]],
+                      uint b [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]], uint s [[simdgroup_index_in_threadgroup]],
+                      uint l [[thread_index_in_simdgroup]]) {
+    threadgroup uint part[32]; uint x = 0; int end = min(n, int(b + 1) * SCAN_BLOCK);
+    for (int i = int(b) * SCAN_BLOCK + int(t); i < end; i += 1024) x += a[i];
+    x = simd_sum(x); if (l == 0) part[s] = x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s == 0) { uint y = simd_sum(part[l]); if (l == 0) sums[b] = y; }
+}
+// pass 3: scan of each block, starting at the scanned block sum
+kernel void scan_blocks(device const uint* a [[buffer(0)]], device uint* o [[buffer(1)]], constant int& n [[buffer(2)]], device const uint* offs [[buffer(3)]],
+                        uint b [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]], uint s [[simdgroup_index_in_threadgroup]],
+                        uint l [[thread_index_in_simdgroup]]) {
+    threadgroup uint simdOffset[32]; threadgroup uint carry;
+    scan_range(a, o, int(b) * SCAN_BLOCK, min(n, int(b + 1) * SCAN_BLOCK), offs[b], simdOffset, carry, t, s, l);
 }
 // block digit histogram: hist[digit * nb + block]
 kernel void rs_hist(device const ulong* keys [[buffer(0)]], device uint* hist [[buffer(1)]], constant int& n [[buffer(2)]], constant int& shift [[buffer(3)]],

@@ -1,5 +1,5 @@
-// Training frame data on the fly, instead of keeping the whole set in memory: the frame order is known in advance, a background thread
-// prepares the next frames into a ring of SLOTS sets of Metal buffers (shared memory - the GPU reads directly, no copy):
+// Training frame data on the fly, instead of keeping the whole set in memory: the frame order is known in advance, WORKERS background threads
+// (worker w: steps w, w + WORKERS, ...) prepare the next frames into a ring of SLOTS sets of Metal buffers (shared memory - the GPU reads directly, no copy):
 // RGB photo W×H (ImageIO + downscaling like cv2.INTER_AREA), mask (bits, like np.packbits), weight map for the depth range loss
 // (photo smoothness 7×7: 1 / (1 + (σ / RANGE_SMOOTH)²), at least the share of pixels with da3c-interpolated depth in a win window), XYZ anchor
 // target 320×240 (prior depth and confidence without depth edges, Float16). A set's buffer returns to the ring after the step (release).
@@ -8,15 +8,15 @@ import ImageIO
 import Metal
 
 final class PhotoStream {
-    static let SLOTS = 4
+    static let WORKERS = 4, SLOTS = 2 * WORKERS                                // SLOTS a multiple of WORKERS: every slot belongs to one worker
     /// Depth inputs (da3c, prior, prior_conf) are DEPTH_W×DEPTH_H; the XYZ target and free-space depth are TARGET_W×TARGET_H (every 2nd pixel).
     private static let DEPTH_W = 640, DEPTH_H = 480, TARGET_W = 320, TARGET_H = 240
     /// photo: RGB, mask: person mask bits, rangeWeights: range loss weights, targetDepth/targetConfidence: XYZ target, freeSpaceDepth: da3c depth.
     struct Slot { let photo: MTLBuffer, mask: MTLBuffer, rangeWeights: MTLBuffer, targetDepth: MTLBuffer, targetConfidence: MTLBuffer, freeSpaceDepth: MTLBuffer; var hasX = false }
     let W: Int, H: Int
     var slots: [Slot]
-    let free = DispatchSemaphore(value: PhotoStream.SLOTS), ready = DispatchSemaphore(value: 0)
-    var thread: Thread? = nil
+    let free = (0..<PhotoStream.SLOTS).map { _ in DispatchSemaphore(value: 1) }, ready = (0..<PhotoStream.SLOTS).map { _ in DispatchSemaphore(value: 0) }
+    var threads = [Thread]()
 
     init(files: PlaceFiles, names: [String], schedule: [Int], W: Int, H: Int, rsm: Float, win: Int) {
         self.W = W; self.H = H; let gpu = GPU.shared
@@ -25,21 +25,26 @@ final class PhotoStream {
             Slot(photo: gpu.zeros(W * H * 3), mask: gpu.zeros((W * H + 7) / 8), rangeWeights: gpu.zeros(4 * W * H),
                  targetDepth: gpu.zeros(targetPixels * 2), targetConfidence: gpu.zeros(targetPixels * 2), freeSpaceDepth: gpu.zeros(targetPixels * 4))
         }
-        // producer: fills slot (step % SLOTS) for each training step once a slot is free
-        thread = Thread { [unowned self] in
-            for (step, frame) in schedule.enumerated() {
-                self.free.wait()
-                let slot = step % PhotoStream.SLOTS
-                self.slots[slot].hasX = PhotoStream.prepare(files, names[frame], self.slots[slot], W, H, rsm, win)
-                self.ready.signal()
+        // producers: worker w fills slot (step % SLOTS) for its steps once the slot is free
+        prepTimes = [Double](repeating: 0, count: PhotoStream.WORKERS)
+        for w in 0..<PhotoStream.WORKERS {
+            let thread = Thread { [unowned self] in
+                for step in stride(from: w, to: schedule.count, by: PhotoStream.WORKERS) {
+                    let slot = step % PhotoStream.SLOTS
+                    self.free[slot].wait()
+                    let t0 = Date(); self.slots[slot].hasX = PhotoStream.prepare(files, names[schedule[step]], self.slots[slot], W, H, rsm, win)
+                    self.prepTimes[w] += Date().timeIntervalSince(t0)
+                    self.ready[slot].signal()
+                }
             }
+            threads.append(thread); thread.start()
         }
-        thread!.start()
     }
 
     /// The set for step t (waits if not ready yet). After the step finishes: release().
-    func take(_ t: Int) -> Slot { ready.wait(); return slots[t % PhotoStream.SLOTS] }
-    func release() { free.signal() }
+    func take(_ t: Int) -> Slot { let t0 = Date(); ready[t % PhotoStream.SLOTS].wait(); waited += Date().timeIntervalSince(t0); return slots[t % PhotoStream.SLOTS] }
+    func release(_ t: Int) { free[t % PhotoStream.SLOTS].signal() }
+    var waited = 0.0, prepTimes = [Double]()                                   // training time spent waiting for frames; per-worker time preparing them
 
     /// Prepares a frame into a set; returns whether there is an XYZ target.
     static func prepare(_ files: PlaceFiles, _ name: String, _ slot: Slot, _ W: Int, _ H: Int, _ rangeSmooth: Float, _ win: Int) -> Bool {

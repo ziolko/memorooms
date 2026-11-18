@@ -13,6 +13,50 @@ final class GPU {
     private init() {
         guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { fatalError("no Metal") }
         dev = d; self.q = q
+        if ProcessInfo.processInfo.environment["MEMOROOMS_KTIME"] != nil, d.supportsCounterSampling(.atStageBoundary),
+           let set = d.counterSets?.first(where: { $0.name == MTLCommonCounterSet.timestamp.rawValue }) {
+            let desc = MTLCounterSampleBufferDescriptor(); desc.counterSet = set; desc.storageMode = .shared; desc.sampleCount = 2 * Self.KT_MAX
+            do { kt = try d.makeCounterSampleBuffer(descriptor: desc) } catch { print("KTIME unavailable: \(error)") }; (ktCpu0, ktGpu0) = d.sampleTimestamps()
+        }
+    }
+
+    // per-kernel GPU time (MEMOROOMS_KTIME): timestamps at the start and end of every compute encoder, resolved after each wait
+    static let KT_MAX = 2048                                       // sample buffer limit: 32 KB = 4096 timestamps
+    private var kt: MTLCounterSampleBuffer?, ktNames = [String](), ktCpu0: MTLTimestamp = 0, ktGpu0: MTLTimestamp = 0
+    private(set) var ktSum = [String: Double](), ktCount = [String: Int](), ktOverlap = 0.0
+    private func encoder(_ c: MTLCommandBuffer, _ name: String) -> MTLComputeCommandEncoder {
+        guard let kt, ktNames.count < Self.KT_MAX else { return c.makeComputeCommandEncoder()! }
+        let pd = MTLComputePassDescriptor(), a = pd.sampleBufferAttachments[0]!
+        a.sampleBuffer = kt; a.startOfEncoderSampleIndex = 2 * ktNames.count; a.endOfEncoderSampleIndex = 2 * ktNames.count + 1
+        ktNames.append(name); return c.makeComputeCommandEncoder(descriptor: pd)!
+    }
+    private func ktCollect() {
+        guard let kt, !ktNames.isEmpty, let data = try? kt.resolveCounterRange(0..<(2 * ktNames.count)) else { ktNames = []; return }
+        let (cpu1, gpu1) = dev.sampleTimestamps()
+        let nsPerTick = Double(cpu1 - ktCpu0) / Double(max(gpu1 - ktGpu0, 1))
+        // encoders without dependencies run concurrently: every instant is split equally among the encoders active then
+        var iv = [(Double, Double, String)]()
+        data.withUnsafeBytes { raw in
+            let ts = raw.bindMemory(to: MTLCounterResultTimestamp.self)
+            for (i, name) in ktNames.enumerated() where ts[2 * i + 1].timestamp > ts[2 * i].timestamp && ts[2 * i].timestamp != MTLCounterErrorValue {
+                iv.append((Double(ts[2 * i].timestamp) * nsPerTick * 1e-9, Double(ts[2 * i + 1].timestamp) * nsPerTick * 1e-9, name)); ktCount[name, default: 0] += 1
+            }
+        }
+        let edges = Array(Set(iv.flatMap { [$0.0, $0.1] })).sorted()
+        for k in 0..<max(edges.count - 1, 0) {
+            let a = edges[k], b = edges[k + 1], active = iv.filter { $0.0 <= a && $0.1 >= b }
+            for x in active { ktSum[x.2, default: 0] += (b - a) / Double(active.count) }
+            if active.count > 1 { ktOverlap += b - a }
+        }
+        ktNames = []
+    }
+    func ktReport(steps: Int) {
+        guard kt != nil else { return }
+        let total = ktSum.values.reduce(0, +)
+        print(String(format: "KTIME total %.2f s (%.2f ms/step), concurrent %.2f ms/step", total, total / Double(steps) * 1000, ktOverlap / Double(steps) * 1000))
+        for (name, t) in ktSum.sorted(by: { $0.value > $1.value }) {
+            print(String(format: "KTIME %-14@ %8.2f ms/step %5.1f %%  (%d calls)", name as NSString, t / Double(steps) * 1000, t / total * 100, ktCount[name] ?? 0))
+        }
     }
 
     /// Kernels from source code (function name -> pipeline). `library` names the Kernels file: reloading it (or a variant of it,
@@ -44,13 +88,26 @@ final class GPU {
 
     /// One kernel dispatch over n threads; arguments: buffers or values (Int32, Float, UInt32) as setBytes.
     func run(_ name: String, _ n: Int, _ args: [Any], cmd: MTLCommandBuffer? = nil) {
-        let c = cmd ?? q.makeCommandBuffer()!; let e = c.makeComputeCommandEncoder()!
+        let c = cmd ?? q.makeCommandBuffer()!; let e = encoder(c, name)
         guard let p = pipes[name] else { fatalError("missing kernel \(name) (not loaded)") }
         e.setComputePipelineState(p); bind(e, args, name)
         let threadsPerGroup = min(p.maxTotalThreadsPerThreadgroup, 256)
         e.dispatchThreads(MTLSize(width: n, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
         e.endEncoding()
-        if cmd == nil { c.commit(); c.waitUntilCompleted(); kernelTime[name, default: 0] += c.gpuEndTime - c.gpuStartTime }
+        if cmd == nil { c.commit(); c.waitUntilCompleted(); kernelTime[name, default: 0] += c.gpuEndTime - c.gpuStartTime; ktCollect() }
+    }
+
+    /// Exclusive scan of n UInt32 (sort library): one group for small n, otherwise block sums -> their scan -> per-block scans; total -> total[0].
+    static let SCAN_BLOCK = 8192                                                // = SCAN_BLOCK in sort.metal
+    private var scanBufs = [MTLBuffer]()
+    func scan(_ a: MTLBuffer, _ o: MTLBuffer, _ n: Int, _ total: MTLBuffer, cmd: MTLCommandBuffer) {
+        let nb = (n + Self.SCAN_BLOCK - 1) / Self.SCAN_BLOCK
+        if nb <= 4 { run1("scan_excl", [a, o, Int32(n), total], cmd: cmd); return }
+        if scanBufs.isEmpty || scanBufs[0].length < 4 * nb { scanBufs = [zeros(4 * nb), zeros(4 * nb)] }
+        let sums = scanBufs[0], offs = scanBufs[1]
+        runGroups("scan_sums", nb, 1024, [a, sums, Int32(n)], cmd: cmd)
+        run1("scan_excl", [sums, offs, Int32(nb), total], cmd: cmd)
+        runGroups("scan_blocks", nb, 1024, [a, o, Int32(n), offs], cmd: cmd)
     }
 
     /// A single group of 1024 threads (scan).
@@ -58,12 +115,12 @@ final class GPU {
 
     /// `groups` threadgroups of `tg` threads each.
     func runGroups(_ name: String, _ groups: Int, _ tg: Int, _ args: [Any], cmd: MTLCommandBuffer? = nil) {
-        let c = cmd ?? q.makeCommandBuffer()!; let e = c.makeComputeCommandEncoder()!
+        let c = cmd ?? q.makeCommandBuffer()!; let e = encoder(c, name)
         guard let p = pipes[name] else { fatalError("missing kernel \(name) (not loaded)") }
         e.setComputePipelineState(p); bind(e, args, name)
         e.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
         e.endEncoding()
-        if cmd == nil { c.commit(); c.waitUntilCompleted() }
+        if cmd == nil { c.commit(); c.waitUntilCompleted(); ktCollect() }
     }
 
     /// Binds kernel arguments in order: argument i -> [[buffer(i)]].
@@ -82,7 +139,7 @@ final class GPU {
         }
     }
 
-    func batch(_ f: (MTLCommandBuffer) -> Void) { let c = q.makeCommandBuffer()!; f(c); c.commit(); c.waitUntilCompleted() }
+    func batch(_ f: (MTLCommandBuffer) -> Void) { let c = q.makeCommandBuffer()!; f(c); c.commit(); c.waitUntilCompleted(); ktCollect() }
 }
 
 extension MTLBuffer {

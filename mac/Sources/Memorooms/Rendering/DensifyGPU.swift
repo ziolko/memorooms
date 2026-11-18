@@ -24,7 +24,7 @@ extension Trainer {
         let tk = buf("d_tk", 4), tc = buf("d_tc", 4), ts = buf("d_ts", 4), cIdx = buf("d_cI", 4 * n), sIdx = buf("d_sI", 4 * n)
         gpu.batch { cb in
             gpu.run("dens_final", n, [meanGrad, fl, kU, cU, sU, Int32(n), gradCut, useGradCut, Int32(room)], cmd: cb)
-            gpu.run1("scan_excl", [kU, kO, Int32(n), tk], cmd: cb); gpu.run1("scan_excl", [cU, cO, Int32(n), tc], cmd: cb); gpu.run1("scan_excl", [sU, sO, Int32(n), ts], cmd: cb)
+            gpu.scan(kU, kO, n, tk, cmd: cb); gpu.scan(cU, cO, n, tc, cmd: cb); gpu.scan(sU, sO, n, ts, cmd: cb)
             gpu.run("dens_index", n, [cU, cO, cIdx, Int32(n)], cmd: cb); gpu.run("dens_index", n, [sU, sO, sIdx, Int32(n)], cmd: cb)
         }
         lap()

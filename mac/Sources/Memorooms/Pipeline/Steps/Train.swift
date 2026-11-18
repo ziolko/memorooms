@@ -149,7 +149,7 @@ final class Trainer {
         gpu.batch { cb in
             gpu.run("cull", n, [model.means, model.ls3, cp, vis, Int32(n)], cmd: cb)
             gpu.run("vis_u32", n, [vis, visu, Int32(n)], cmd: cb)
-            gpu.run1("scan_excl", [visu, off, Int32(n), tot], cmd: cb)
+            gpu.scan(visu, off, n, tot, cmd: cb)
         }
         let ns = Int(tot.ptr(UInt32.self)[0]); let sel = buf("sel", 4 * ns)
         let NPL = 11, ip: [Int32] = [Int32(ns), Int32(model.deg), Int32(model.restK), Int32(NPL)]
@@ -165,7 +165,7 @@ final class Trainer {
         let out = buf("out", nt * 256 * F * 4), outz = buf("outz", nt * 256 * 12), T = buf("T", nt * 256 * 4), ncon = buf("ncon", nt * 256 * 4)
         let imax = buf("imax", nt * 256 * 8), cam: [Float] = K + [0.1, 1.5]
         // photo, mask, frame maps
-        let fr = photoStream!.take(it - 1); defer { photoStream!.release() }       // frame prepared in the background (Metal buffers, no copy)
+        let fr = photoStream!.take(it - 1); defer { photoStream!.release(it - 1) }       // frame prepared in the background (Metal buffers, no copy)
         let gt8 = fr.photo, mb = fr.mask, wsmB = fr.rangeWeights, hasX = fr.hasX, XZ = fr.targetDepth, XC = fr.targetConfidence
         let npx = W * H, Wo = W - 10, Ho = H - 10, nm = Wo * Ho                 // nm: pixels of the SSIM map (11×11 window, no padding)
         // acc (GPU sums): 0 ΣM, 1 Σ covered·M, 6 Σ anchor weight, 9-10 dL/d(vignette a, b),
@@ -336,6 +336,8 @@ final class Trainer {
         if name != nil { try? FileManager.default.removeItem(atPath: seedPath) }   // pipeline run (result <place name>.ply): seed splat no longer needed - saves disk space
         try model.save(ply: "\(out)/\(file).ply", comments: comments.isEmpty ? [] : comments + Library.eyeComment(Library.eye(model, placeDir: files.dir)))
         print(String(format: "densification: %d times, avg %.3f s; vignetting a %.4f b %.4f (frame corner %.3f)", densN, densT / Double(max(densN, 1)), vig[0], vig[1], 1 + vig[0] + vig[1]))
+        gpu.ktReport(steps: steps)
+        if let ps = photoStream { print(String(format: "photo stream: preparing %.1f ms/frame, training waited %.1f ms/step", ps.prepTimes.reduce(0, +) / Double(steps) * 1000, ps.waited / Double(steps) * 1000)) }
         print(String(format: "DONE: %d gaussians -> %@; %.0f s", model.n, out, Date().timeIntervalSince(t0)))
     }
 }

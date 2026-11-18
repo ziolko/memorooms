@@ -23,7 +23,7 @@ enum TileSort {
         let cnt = buf("cnt", n * 4), off = buf("off", n * 4), total = buf("total", 4)
         g.batch { c in
             g.run("tile_count", n, [m2, rad, vis, cnt, Int32(tw), Int32(th), Int32(n)], cmd: c)
-            g.run1("scan_excl", [cnt, off, Int32(n), total], cmd: c)
+            g.scan(cnt, off, n, total, cmd: c)
         }
         let numEntries = Int(total.ptr(UInt32.self)[0])                         // (gaussian, tile) pairs
         // ping-pong buffers: keys / values A and B (each radix pass reads one and writes the other)
@@ -39,7 +39,7 @@ enum TileSort {
             var shift = 0
             while shift < bits {
                 g.runGroups("rs_hist", numBlocks, 256, [keysA, hist, Int32(numEntries), Int32(shift), Int32(numBlocks)], cmd: c)
-                g.run1("scan_excl", [hist, offs, Int32(256 * numBlocks), tot2], cmd: c)
+                g.scan(hist, offs, 256 * numBlocks, tot2, cmd: c)
                 g.runGroups("rs_scatter", numBlocks, 32, [keysA, valsA, keysB, valsB, offs, Int32(numEntries), Int32(shift), Int32(numBlocks)], cmd: c)
                 swap(&keysA, &keysB); swap(&valsA, &valsB); shift += 8
             }
