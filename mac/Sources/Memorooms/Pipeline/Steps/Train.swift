@@ -51,9 +51,12 @@ final class Trainer {
     /// the photos more and the blotches on walls stay - hence a coarse 4×3 map from step GM_START.
     /// Every frame also has a gain known before training, from the brightness of its COLMAP points (session/gains.json,
     /// FrameGains.swift; 0 without it), applied from the first step; the map holds what is left beyond it. A recording made with the
-    /// camera's global tone mapping differs between frames by that gain alone - one curve for the whole frame - so it is trained
-    /// without the map; the map is for recordings with the default local tone mapping, which also changes across the frame.
+    /// camera's global tone mapping was meant to differ between frames by that gain alone, so by default it is trained without the map;
+    /// but a bright lamp or window in view still darkens such a frame unevenly (the surroundings of the light less than the rest of the
+    /// room, ~10 % beyond the frame gain), which shows up as darker opaque layers on white walls. MEMOROOMS_GAIN_MAP fits the map for
+    /// those recordings too (experiment).
     static let GX = 4, GY = 3, GC = 3, GM_START = 2000, GM_BLEND: Float = 0.5, GM_SHRINK: Float = 0.8, GM_MAX: Float = 0.25
+    static let MAP_GLOBAL = ProcessInfo.processInfo.environment["MEMOROOMS_GAIN_MAP"] != nil
 
     /// Kernels/train.metal with the gain map size as #defines.
     static func kernelSource() throws -> String { try "#define TRAIN_GX \(GX)\n#define TRAIN_GY \(GY)\n#define TRAIN_GN \(GX * GY)\n" + Paths.kernel("train") }
@@ -308,8 +311,8 @@ final class Trainer {
         gmap = [Float](repeating: 0, count: cams.count * Trainer.GX * Trainer.GY * Trainer.GC)
         frameGain = [Float](repeating: 0, count: cams.count)
         if let saved = FrameGains.load(files.sessionGains), saved.gains.count == cams.count {
-            frameGain = saved.gains; useMap = !saved.globalToneMapping
-            print("frame gains: \(saved.gains.count) from the session; tone mapping \(saved.globalToneMapping ? "global: no gain maps" : "local: gain maps on top")")
+            frameGain = saved.gains; useMap = !saved.globalToneMapping || Trainer.MAP_GLOBAL
+            print("frame gains: \(saved.gains.count) from the session; tone mapping \(saved.globalToneMapping ? "global" : "local"): \(useMap ? "gain maps on top" : "no gain maps")")
         }
         var tp = Date()
         for it in 1...steps {
