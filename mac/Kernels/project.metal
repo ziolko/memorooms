@@ -76,9 +76,9 @@ inline int shb(float x, float y, float z, int deg, thread float* b, thread float
 // field of view (cxv, cyv = tx / zc, ty / zc); qn, qlen: normalized quaternion and its length; Rg: rotation; l, s: log-scales and scales;
 // cov: 3D covariance; T = J·R, TC = T·cov; a, b, c: 2D covariance (+ BLURV), det its determinant; Rc = R·Rg (axes in camera space);
 // imin: thinnest axis; wq[k] = exp(2·(l_min - l_k)); P = Rc·diag(wq)·Rcᵀ, Am = P·Xc (plane quadric for per-pixel depth);
-// sgn: flips the normal towards the camera; d, dn: unit direction camera -> mean and its length (for SH)
+// d, dn: unit direction camera -> mean and its length (for SH)
 struct Fw {
-  float p[3], Xc[3], zc, J[6], tx, ty, cxv, cyv, qn[4], qlen, Rg[9], l[3], s[3], cov[9], T[6], TC[6], a, b, c, det, Rc[9], wq[3], P[9], Am[3], sgn, d[3], dn;
+  float p[3], Xc[3], zc, J[6], tx, ty, cxv, cyv, qn[4], qlen, Rg[9], l[3], s[3], cov[9], T[6], TC[6], a, b, c, det, Rc[9], wq[3], P[9], Am[3], d[3], dn;
   int imin;
 };
 
@@ -115,8 +115,6 @@ inline void fw(int g, constant float* means, constant float* ls, constant float*
   for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) {
     float sum = 0; for (int k = 0; k < 3; k++) sum += f.Rc[3 * i + k] * f.wq[k] * f.Rc[3 * j + k]; f.P[3 * i + j] = sum; }
   for (int i = 0; i < 3; i++) f.Am[i] = f.P[3 * i] * f.Xc[0] + f.P[3 * i + 1] * f.Xc[1] + f.P[3 * i + 2] * f.Xc[2];
-  float nd = f.Rc[f.imin] * f.Xc[0] + f.Rc[3 + f.imin] * f.Xc[1] + f.Rc[6 + f.imin] * f.Xc[2];
-  f.sgn = nd > 0 ? -1.0f : 1.0f;
   float v0 = f.p[0] - cp[18], v1 = f.p[1] - cp[19], v2 = f.p[2] - cp[20];
   f.dn = max(sqrt(v0 * v0 + v1 * v1 + v2 * v2), 1e-8f);
   f.d[0] = v0 / f.dn; f.d[1] = v1 / f.dn; f.d[2] = v2 / f.dn;
@@ -125,9 +123,9 @@ inline void fw(int g, constant float* means, constant float* ls, constant float*
 kernel void pfwd(constant float* means [[buffer(0)]], constant float* ls [[buffer(1)]], constant float* quats [[buffer(2)]],
                  constant float* dc [[buffer(3)]], constant float* rest [[buffer(4)]], constant int* sel [[buffer(5)]],
                  constant float* cp [[buffer(6)]], constant int* ip [[buffer(7)]],
-                 device float* m2 [[buffer(8)]], device float* con [[buffer(9)]], device float* rad [[buffer(10)]], device float* zo [[buffer(11)]],
-                 device char* vis [[buffer(12)]], device float* pl [[buffer(13)]], device float* col [[buffer(14)]], device float* nc [[buffer(15)]],
-                 device float* kd [[buffer(16)]], device float* lrx [[buffer(17)]], uint i [[thread_position_in_grid]]) {
+                 device float* m2 [[buffer(8)]], device float* con [[buffer(9)]], device float* rad [[buffer(10)]],
+                 device char* vis [[buffer(11)]], device float* pl [[buffer(12)]], device float* col [[buffer(13)]],
+                 device float* kd [[buffer(14)]], device float* lrx [[buffer(15)]], uint i [[thread_position_in_grid]]) {
   int n = ip[0], deg = ip[1], KR = ip[2], NPL = ip[3];
   if ((int)i >= n) return;
   int g = sel[i];
@@ -138,14 +136,13 @@ kernel void pfwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
   float lam = mid + sqrt(max(mid * mid - det, 0.01f));                                  // larger eigenvalue of the 2D covariance
   float r = ceil(3 * sqrt(lam));                                                        // screen radius: 3 sigma
   float u = cp[12] * f.Xc[0] / f.zc + cp[14], v = cp[13] * f.Xc[1] / f.zc + cp[15];
-  m2[2 * i] = u; m2[2 * i + 1] = v; rad[i] = r; zo[i] = f.Xc[2];
+  m2[2 * i] = u; m2[2 * i + 1] = v; rad[i] = r;
   kd[i] = sqrt(f.Xc[0] * f.Xc[0] + f.Xc[1] * f.Xc[1] + f.Xc[2] * f.Xc[2]);            // sort key: radial distance from the camera
   vis[i] = (f.Xc[2] > NEAR) && (u + r > 0) && (u - r < cp[16]) && (v + r > 0) && (v - r < cp[17]);
   device float* q = pl + NPL * i;                      // pl row: upper triangle of P (6), Am (3), camera z, [thinnest scale]
   q[0] = f.P[0]; q[1] = f.P[1]; q[2] = f.P[2]; q[3] = f.P[4]; q[4] = f.P[5]; q[5] = f.P[8];
   q[6] = f.Am[0]; q[7] = f.Am[1]; q[8] = f.Am[2]; q[9] = f.Xc[2];
   if (NPL == 11) q[10] = exp(f.l[f.imin]);
-  for (int k = 0; k < 3; k++) nc[3 * i + k] = f.sgn * f.Rc[3 * k + f.imin];
   // needle penalty: ½ log(σ_r² / σ_p²), σ_r = extent along the ray, σ_p² = (tr Σ - σ_r²) / 2
   float sr2 = 0, tr = 0;
   for (int k = 0; k < 3; k++) {
@@ -167,10 +164,10 @@ kernel void pfwd(constant float* means [[buffer(0)]], constant float* ls [[buffe
 kernel void pbwd_c(constant float* means [[buffer(0)]], constant float* ls [[buffer(1)]], constant float* quats [[buffer(2)]],
                  constant float* dc [[buffer(3)]], constant float* rest [[buffer(4)]], constant int* sel [[buffer(5)]],
                  constant float* cp [[buffer(6)]], constant int* ip [[buffer(7)]],
-                 constant float* gm2 [[buffer(8)]], constant float* gcon [[buffer(9)]], constant float* gzo [[buffer(10)]],
-                 constant float* gpl [[buffer(11)]], constant float* gcol [[buffer(12)]], constant float* gnc [[buffer(13)]],
-                 device float* dmeans [[buffer(14)]], device float* dls [[buffer(15)]], device float* dquats [[buffer(16)]],
-                 device float* ddc [[buffer(17)]], device float* drest [[buffer(18)]], constant float* glrx [[buffer(19)]],
+                 constant float* gm2 [[buffer(8)]], constant float* gcon [[buffer(9)]],
+                 constant float* gpl [[buffer(10)]], constant float* gcol [[buffer(11)]],
+                 device float* dmeans [[buffer(12)]], device float* dls [[buffer(13)]], device float* dquats [[buffer(14)]],
+                 device float* ddc [[buffer(15)]], device float* drest [[buffer(16)]], constant float* glrx [[buffer(17)]],
                  uint i [[thread_position_in_grid]]) {
   int n = ip[0], deg = ip[1], KR = ip[2], NPL = ip[3];
   if ((int)i >= n) return;
@@ -184,7 +181,6 @@ kernel void pbwd_c(constant float* means [[buffer(0)]], constant float* ls [[buf
   // means2d
   float gu = gm2[2 * i], gv = gm2[2 * i + 1];
   gX[0] += gu * fx / f.zc; gX[1] += gv * fy / f.zc; gzc -= (gu * fx * f.Xc[0] + gv * fy * f.Xc[1]) / zc2;
-  gX[2] += gzo[i];
   // conic -> a, b, c
   float g0 = gcon[3 * i], g1 = gcon[3 * i + 1], g2 = gcon[3 * i + 2];
   float det = max(f.det, 1e-12f), inv = 1.0f / det;
@@ -223,7 +219,6 @@ kernel void pbwd_c(constant float* means [[buffer(0)]], constant float* ls [[buf
   float gAm[3] = {gq[6], gq[7], gq[8]};
   for (int p = 0; p < 3; p++) for (int q = 0; q < 3; q++) GP[3 * p + q] += gAm[p] * f.Xc[q];
   for (int q = 0; q < 3; q++) gX[q] += f.P[q] * gAm[0] + f.P[3 + q] * gAm[1] + f.P[6 + q] * gAm[2];
-  gX[2] += gq[9];
   for (int p = 0; p < 3; p++) for (int k = 0; k < 3; k++) {
     float sum = 0; for (int j = 0; j < 3; j++) sum += (GP[3 * p + j] + GP[3 * j + p]) * f.Rc[3 * j + k];
     gRc[3 * p + k] += sum * f.wq[k]; }
@@ -234,8 +229,6 @@ kernel void pbwd_c(constant float* means [[buffer(0)]], constant float* ls [[buf
     gl[k] -= 2 * f.wq[k] * gw; gl[im] += 2 * f.wq[k] * gw;
   }
   if (NPL == 11) gl[im] += gq[10] * exp(f.l[im]);
-  // normal
-  for (int p = 0; p < 3; p++) gRc[3 * p + im] += f.sgn * gnc[3 * i + p];
   // Rc = R Rg
   for (int k = 0; k < 3; k++) for (int j = 0; j < 3; j++) {
     float sum = 0; for (int p = 0; p < 3; p++) sum += R[3 * p + k] * gRc[3 * p + j]; gRg[3 * k + j] += sum; }

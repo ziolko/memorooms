@@ -23,7 +23,7 @@ func usage() -> Never {
       train <D> [steps]     step 11: training from <D>/splat/init.ply -> <D>/splat/<place name>.ply (steps: 12 per frame, 4000..50000) or splat_<steps>.ply
       split <D>             step 8: pose assessment and split -> <D>/session/good_frames.json, split.json
       depth-cons <D>        step 9: consistent depth -> <D>/session/depth/da3c
-      session <D>           step 5: training session -> <D>/session/{index.json, tex, frames, masks, points.json, world.json}
+      session <D>           step 5: training session -> <D>/session/{index.json, tex, frames, masks, points.json}
     """)
     exit(2)
 }
@@ -75,8 +75,6 @@ do {
     case Pipeline.Step.depthCons.command where args.count == 3: try DepthCons.run(placeDir: args[2])
     case "debug-colmap-points" where args.count == 4:                           // COLMAP model -> points_colmap.json (reader check)
         try Colmap.writePoints(try Colmap.load(args[2]), args[3])
-    case "compare-poses" where args.count == 4: try Compare.poses(args[2], args[3])   // camera poses of two COLMAP models (regression test)
-    case "compare-depth" where args.count == 4: try Compare.depth(args[2], args[3])   // consistent depth maps of two runs (regression test)
     case "debug-colmap-check" where args.count == 4:                            // COLMAP model, keyframe count: plausibility check
         do { try Colmap.check(try Colmap.load(args[2]), Int(args[3])!); print("model plausible") } catch { print("ABORT: \(error)") }
     case "debug-jpeg" where args.count == 4: try Image8.read(args[2]).writeJPEG(args[3])   // read and write JPEG (ImageIO)

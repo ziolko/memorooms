@@ -33,21 +33,21 @@ final class LiveRender {
             g.run1("scan_excl", [visu, off, Int32(n), tot], cmd: cb)
         }
         let ns = Int(tot.ptr(UInt32.self)[0])
-        let tw = (W + 15) / 16, th = (H + 15) / 16, nt = tw * th, F = 6
+        let tw = (W + 15) / 16, th = (H + 15) / 16, nt = tw * th, F = 3        // features: color
         let out = buf("out", nt * 256 * F * 4)
         if ns > 0 {
             let sel = buf("sel", 4 * ns), NPL = 11, ip: [Int32] = [Int32(ns), Int32(max(m.deg, 0)), Int32(m.restK), Int32(NPL)]
-            let m2 = buf("m2", ns * 8), con = buf("con", ns * 12), rad = buf("rad", ns * 4), z = buf("z", ns * 4), vis2 = buf("vis2", ns), pl = buf("pl", ns * NPL * 4)
-            let col = buf("col", ns * 12), nc = buf("nc", ns * 12), kd = buf("kd", ns * 4), lrx = buf("lrx", ns * 4), op = buf("op", ns * 4), ft = buf("ft", ns * 24)
+            let m2 = buf("m2", ns * 8), con = buf("con", ns * 12), rad = buf("rad", ns * 4), vis2 = buf("vis2", ns), pl = buf("pl", ns * NPL * 4)
+            let col = buf("col", ns * 12), kd = buf("kd", ns * 4), lrx = buf("lrx", ns * 4), op = buf("op", ns * 4), ft = buf("ft", ns * 12)
             g.batch { cb in
                 g.run("compact", n, [vis, off, sel, Int32(n)], cmd: cb)
-                g.run("pfwd", ns, [m.means, m.ls3, m.quats, m.dc, m.rest, sel, cp, ip, m2, con, rad, z, vis2, pl, col, nc, kd, lrx], cmd: cb)
-                g.run("gather_xyz", ns, [m.opac, sel, col, m.means, op, ft, Int32(ns)], cmd: cb)
+                g.run("pfwd", ns, [m.means, m.ls3, m.quats, m.dc, m.rest, sel, cp, ip, m2, con, rad, vis2, pl, col, kd, lrx], cmd: cb)
+                g.run("gather", ns, [m.opac, sel, col, op, ft, Int32(ns)], cmd: cb)
             }
             let (gidx, starts, counts, _) = try TileSort.bin(m2, rad, vis2, kd, n: ns, W: W, H: H)
-            let outz = buf("outz", nt * 256 * 32), T = buf("T", nt * 256 * 4), ncon = buf("ncon", nt * 256 * 4)
-            let imax = buf("imax", nt * 256 * 12), zc = buf("zc", nt * 256 * 4), cam: [Float] = K + [Render.RANGE.0, Render.RANGE.1]
-            g.batch { cb in g.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, zc, imax], cmd: cb) }
+            let outz = buf("outz", nt * 256 * 12), T = buf("T", nt * 256 * 4), ncon = buf("ncon", nt * 256 * 4)
+            let imax = buf("imax", nt * 256 * 8), cam: [Float] = K + [Render.RANGE.0, Render.RANGE.1]
+            g.batch { cb in g.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, imax], cmd: cb) }
         } else { memset(out.contents(), 0, nt * 256 * F * 4) }
         // tiles -> window texture (custom encoding: GPU.run cannot bind textures)
         let cb = g.q.makeCommandBuffer()!, e = cb.makeComputeCommandEncoder()!, p = g.pipeline("to_tex")

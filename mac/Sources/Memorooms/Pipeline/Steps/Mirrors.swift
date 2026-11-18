@@ -22,7 +22,7 @@
 // Second pass (mirrors/pass1.json present): the mirror as a picture on the wall: mirror pixels of every frame (outlines carried over by
 // the similarity between the two passes' camera centres) get the plane's depth in session/depth/da3p, the session masks go back to the
 // pass-1 ones (people and bands only, the mirror is trained), and the frame evaluation (split) is redone on the new depth.
-// Writes <place>/mirrors/result.json (for humans); session/depth/da3p and session/masks on the second pass.
+// Writes session/depth/da3p and session/masks on the second pass.
 import CoreGraphics
 import Foundation
 import simd
@@ -214,7 +214,6 @@ enum Mirrors {
         if !reflections.isEmpty { mirrors = try find(sc, reflections) }
         Progress.report(0.9)
         let colliding = mirrors.filter { $0.collision >= COLLIDE }
-        try JSONEncoder().encode(mirrors).write(to: URL(fileURLWithPath: "\(dir)/result.json"))
         guard !colliding.isEmpty else {
             print(String(format: "DONE: mirrors %d, colliding with the rooms 0 - nothing to do (%.0f s)", mirrors.count, Date().timeIntervalSince(t0))); return
         }

@@ -52,7 +52,7 @@ kernel void gfit(device const float* out [[buffer(0)]], device const uchar* gt8 
     }
     atomic_fetch_add_explicit(&acc[16 + 3 * GN_ + cell], 1.0f, memory_order_relaxed);
 }
-// preparation: image x = G·rgb·M + gt·(1-M) (for SSIM), sums: ΣM, Σ(A>0.5)·M, |G·rgb-gt|·M (for the log); vg = [a, b, cx, cy],
+// preparation: image x = G·rgb·M + gt·(1-M) (for SSIM), sums: ΣM, Σ(A>0.5)·M; vg = [a, b, cx, cy],
 // gm = frame gain map (GX×GY log), G = vignette · map
 kernel void prep(device const float* out [[buffer(0)]], device const float* T [[buffer(1)]], device const uchar* gt8 [[buffer(2)]],
                  device const uchar* mbits [[buffer(3)]], device float* X [[buffer(4)]], device float* Y [[buffer(5)]], device float* Mf [[buffer(6)]],
@@ -61,21 +61,20 @@ kernel void prep(device const float* out [[buffer(0)]], device const float* T [[
     if ((int)p >= W * H) return;
     int x = p % W, y = p / W, s = tidx(x, y, tw);
     float m = (mbits[p >> 3] >> (7 - (p & 7))) & 1;
-    float a = max(1 - T[s], 1e-4f); float l1 = 0;
+    float a = max(1 - T[s], 1e-4f);
     float3 G = vig(vigr2(x, y, W, H, vg[2], vg[3]), vg[0], vg[1]) * gmapAt(x, y, W, H, gm);
     for (int c = 0; c < 3; c++) {
         float rendered = G[c] * out[6 * s + c], photo = float(gt8[3 * p + c]) / 255.0f;
-        X[c * W * H + p] = rendered * m + photo * (1 - m); Y[c * W * H + p] = photo; l1 += fabs(rendered - photo) * m;
+        X[c * W * H + p] = rendered * m + photo * (1 - m); Y[c * W * H + p] = photo;
     }
     Mf[p] = m;
     atomic_fetch_add_explicit(&acc[0], m, memory_order_relaxed);
     atomic_fetch_add_explicit(&acc[1], (a > 0.5f ? 1.0f : 0.0f) * m, memory_order_relaxed);
-    atomic_fetch_add_explicit(&acc[2], l1, memory_order_relaxed);
 }
 // SSIM in a single pass: 11×11 window (product of Gaussian weights, no padding) on x = rgb·M + gt·(1-M) and y = gt; at a map point
 // S and gradient coefficients w.r.t. μx, E[x²], E[x·y] (with dL/dS); no intermediate maps
-kernel void ssim_fwd(device const float* X [[buffer(0)]], device const float* Y [[buffer(1)]], device float* gc [[buffer(2)]], device atomic_float* acc [[buffer(3)]],
-                     constant float* g [[buffer(4)]], constant int& W [[buffer(5)]], constant int& H [[buffer(6)]], constant float& dLdS [[buffer(7)]],
+kernel void ssim_fwd(device const float* X [[buffer(0)]], device const float* Y [[buffer(1)]], device float* gc [[buffer(2)]],
+                     constant float* g [[buffer(3)]], constant int& W [[buffer(4)]], constant int& H [[buffer(5)]], constant float& dLdS [[buffer(6)]],
                      uint i [[thread_position_in_grid]]) {
     int Wo = W - 10, Ho = H - 10, nm = Wo * Ho; if ((int)i >= 3 * nm) return;
     int c = i / nm, r = i % nm, y = r / Wo, x = r % Wo; float mx = 0, my = 0, exx = 0, eyy = 0, exy = 0;
@@ -87,7 +86,6 @@ kernel void ssim_fwd(device const float* X [[buffer(0)]], device const float* Y 
         } }
     float c1 = 0.0001f, c2 = 0.0009f, vx = exx - mx * mx, vy = eyy - my * my, cxy = exy - mx * my;
     float A1 = 2 * mx * my + c1, A2 = 2 * cxy + c2, B1 = mx * mx + my * my + c1, B2 = vx + vy + c2, S = A1 * A2 / (B1 * B2);
-    atomic_fetch_add_explicit(&acc[3], S, memory_order_relaxed);
     float dA1 = A2 / (B1 * B2), dA2 = A1 / (B1 * B2), dB1 = -S / B1, dB2 = -S / B2;
     gc[i] = dLdS * (dA1 * 2 * my - dA2 * 2 * my + dB1 * 2 * mx - dB2 * 2 * mx); gc[3 * nm + i] = dLdS * dB2; gc[6 * nm + i] = dLdS * 2 * dA2;
 }
@@ -117,15 +115,15 @@ struct LP { float tolr, rsm, xtol, xabs; float fx, fy, cx, cy; float R[9]; float
 // penalty w·(r - tol) for tol < r < cap (cap: depth edge), w = wsm·M; C = w·e/|e|/D (12 floats per pixel) for gathering the gradient in plane_g
 kernel void plane_c(device const float* out [[buffer(0)]], device const float* outz [[buffer(1)]], device const float* T [[buffer(2)]],
                     device const float* Mf [[buffer(3)]], device const float* wsmap [[buffer(4)]], device const half* XC [[buffer(5)]],
-                    device float* C [[buffer(6)]], device atomic_float* acc [[buffer(7)]], constant int& W [[buffer(8)]], constant int& H [[buffer(9)]],
-                    constant int& tw [[buffer(10)]], constant int* sc [[buffer(11)]], constant float& tol [[buffer(12)]], constant float* edge [[buffer(13)]],
+                    device float* C [[buffer(6)]], constant int& W [[buffer(7)]], constant int& H [[buffer(8)]],
+                    constant int& tw [[buffer(9)]], constant int* sc [[buffer(10)]], constant float& tol [[buffer(11)]], constant float* edge [[buffer(12)]],
                     uint p [[thread_position_in_grid]]) {       // edge = [EDGE_REL, EDGE_ABS]
     if ((int)p >= W * H) return;
-    int x = p % W, y = p / W; float w0 = wsmap[p] * Mf[p], loss = 0;
+    int x = p % W, y = p / W; float w0 = wsmap[p] * Mf[p];
     for (int k = 0; k < 12; k++) C[12 * p + k] = 0;
     if (w0 <= 0.05f) return;
     int s0 = tidx(x, y, tw); float a0 = 1 - T[s0]; if (a0 <= 0.5f) return;
-    float D = outz[8 * s0] / a0; if (D <= 0.05f) return;
+    float D = outz[3 * s0] / a0; if (D <= 0.05f) return;
     float P0[3]; for (int c = 0; c < 3; c++) P0[c] = out[6 * s0 + 3 + c] / a0;
     float cap = edge[0] * D + edge[1];
     for (int si = 0; si < 2; si++) { int s = sc[si];
@@ -147,11 +145,9 @@ kernel void plane_c(device const float* out [[buffer(0)]], device const float* o
             for (int c = 0; c < 3; c++) { e[c] = out[6 * s1 + 3 + c] / a1 + out[6 * s2 + 3 + c] / a2 - 2 * P0[c]; normSq += e[c] * e[c]; }
             float nrm = sqrt(normSq), r = nrm / D;
             if (r <= tol || nrm >= cap || nrm <= 0) continue;
-            loss += w * (r - tol);
             for (int c = 0; c < 3; c++) C[12 * p + (si * 2 + d) * 3 + c] = w * e[c] / nrm / D;
         }
     }
-    if (loss > 0) atomic_fetch_add_explicit(&acc[11], loss, memory_order_relaxed);
 }
 // flatness gradient at pixel q: -2·C(q) + C(q - s) + C(q + s) (stencils where q is the center / a neighbor) -> gi (features 3..5), gT
 kernel void plane_g(device const float* C [[buffer(0)]], device const float* out [[buffer(1)]], device const float* T [[buffer(2)]],
@@ -174,7 +170,7 @@ kernel void plane_g(device const float* C [[buffer(0)]], device const float* out
     for (int c = 0; c < 3; c++) { float gP = wp * grad[c]; gi[6 * s0 + 3 + c] += gP / a; gradT += gP * out[6 * s0 + 3 + c] / (a * a); }
     gT[s0] += gradT * aw;
 }
-// loss gradients at a pixel -> tile layout: gi (6 features), gz (8 channels, only 6, 7), gT
+// loss gradients at a pixel -> tile layout: gi (6 features), gz (near z, far z), gT
 kernel void grads(device const float* out [[buffer(0)]], device const float* outz [[buffer(1)]], device const float* T [[buffer(2)]],
                   device const float* X [[buffer(3)]], device const float* Y [[buffer(4)]], device const float* Mf [[buffer(5)]],
                   device const float* dX [[buffer(6)]], device const float* wsmap [[buffer(7)]], device const float* FZ [[buffer(8)]],
@@ -198,23 +194,20 @@ kernel void grads(device const float* out [[buffer(0)]], device const float* out
     }
     if (m > 0) { atomic_fetch_add_explicit(&acc[9], dga, memory_order_relaxed); atomic_fetch_add_explicit(&acc[10], dgb, memory_order_relaxed); }
     // depth range
-    float D = outz[8 * s] / a, zn = outz[8 * s + 6], zf = outz[8 * s + 7];
+    float D = outz[3 * s] / a, zn = outz[3 * s + 1], zf = outz[3 * s + 2];
     bool hasRange = zf > 0 && zn > 0;
     float wsm = wsmap[p];                                                // photo smoothness / share of interpolated - computed on the CPU in the background
     float Dc = max(D, 0.05f), rel = hasRange ? (zf - zn) / Dc : 0.0f;    // depth range relative to the depth
     float wr = covm * (hasRange ? 1.0f : 0.0f) * wsm;
     float gradRange = (rel - L.tolr >= 0 && hasRange) ? wr / Dc / max(L.nCov, 1.0f) : 0.0f;
-    atomic_fetch_add_explicit(&acc[4], max(rel - L.tolr, 0.0f) * wr, memory_order_relaxed);
-    for (int c = 0; c < 8; c++) gz[8 * s + c] = 0;
-    gz[8 * s + 6] = -gradRange; gz[8 * s + 7] = gradRange;
+    gz[2 * s] = -gradRange; gz[2 * s + 1] = gradRange;                  // gz (2 per pixel): dL/d near z, dL/d far z
     // free space: the pixel's nearest gaussian no closer than FREE × da3c depth (also where the depth is uncertain and the XYZ anchor
     // does not act); one-sided penalty with a wide margin - DA3 errors do not trigger it
     {
         float zPrior = FZ[(y * 240 / H) * 320 + x * 320 / W];           // FZ: 320×240 da3c depth
         if (zPrior > 0 && zn > 0 && m > 0 && zn < L.free * zPrior) {
             float gradFree = m / zPrior / max(L.nM, 1.0f);
-            atomic_fetch_add_explicit(&acc[8], (L.free * zPrior - zn) / zPrior * m, memory_order_relaxed);
-            gz[8 * s + 6] -= gradFree;
+            gz[2 * s] -= gradFree;
         }
     }
     // XYZ anchor: P = F / A, target = camera + Rᵀ (ray · z)
@@ -230,7 +223,6 @@ kernel void grads(device const float* out [[buffer(0)]], device const float* out
                 dd[c] = P[c] - Pt[c]; e2 += dd[c] * dd[c];
             }
             float nrm = sqrt(e2), e = nrm - (L.xtol * (1 + L.xsm * wsm) * zt + L.xabs);   // looser on smooth areas (the DA3 prior undulates)
-            atomic_fetch_add_explicit(&acc[5], max(e, 0.0f) * cf, memory_order_relaxed);
             atomic_fetch_add_explicit(&acc[6], cf, memory_order_relaxed);
             if (e >= 0 && nrm > 0) {
                 for (int c = 0; c < 3; c++) { float gP = cf * dd[c] / nrm; gi[6 * s + 3 + c] = gP / a; gradT += gP * out[6 * s + 3 + c] / (a * a); }
@@ -248,15 +240,14 @@ kernel void xyz_norm(device float* gi [[buffer(0)]], device float* gT [[buffer(1
     if ((int)s >= nt) return; float k = 1.0f / max(acc[6], 1.0f);
     for (int c = 3; c < 6; c++) gi[6 * s + c] *= k; gT[s] *= k;
 }
-kernel void dext(device const float* lrx [[buffer(0)]], device float* g [[buffer(1)]], device atomic_float* acc [[buffer(2)]], constant int& n [[buffer(3)]],
-                 constant float& lr0 [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+kernel void dext(device const float* lrx [[buffer(0)]], device float* g [[buffer(1)]], constant int& n [[buffer(2)]],
+                 constant float& lr0 [[buffer(3)]], uint i [[thread_position_in_grid]]) {
     if ((int)i >= n) return; float r = max(lrx[i] - lr0, 0.0f); g[i] = 2 * r / float(n);
-    atomic_fetch_add_explicit(&acc[7], r * r, memory_order_relaxed);
 }
 // after the backward rasterization: opacity (sigmoid), position from features, color to the projection; densification statistics
-kernel void post(device const int* sel [[buffer(0)]], device const float* dop [[buffer(1)]], device const float* op [[buffer(2)]],
-                 device const float* dft [[buffer(3)]], device float* gcol [[buffer(4)]], device float* dopac [[buffer(5)]],
-                 constant int& n [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+kernel void post(device const float* dop [[buffer(0)]], device const float* op [[buffer(1)]],
+                 device const float* dft [[buffer(2)]], device float* gcol [[buffer(3)]], device float* dopac [[buffer(4)]],
+                 constant int& n [[buffer(5)]], uint i [[thread_position_in_grid]]) {
     if ((int)i >= n) return;
     dopac[i] = dop[i] * op[i] * (1 - op[i]);                              // compact gradients: row i = i-th visible
     for (int k = 0; k < 3; k++) gcol[3 * i + k] = dft[6 * i + k];
@@ -267,14 +258,6 @@ kernel void post2(device const int* sel [[buffer(0)]], device const float* dft [
     if ((int)i >= n) return; int src = sel[i];
     for (int k = 0; k < 3; k++) dmeans[3 * i + k] += dft[6 * i + 3 + k];
     gacc[src] += sqrt(dm2[2 * i] * dm2[2 * i] + dm2[2 * i + 1] * dm2[2 * i + 1]) * hw; gcnt[src] += 1;   // screen-space gradient norm (pixels -> NDC)
-}
-// Adam (m, v, bias correction, eps 1e-15)
-kernel void adam(device float* p [[buffer(0)]], device const float* g [[buffer(1)]], device float* m [[buffer(2)]], device float* v [[buffer(3)]],
-                 constant float& lr [[buffer(4)]], constant float& bc1 [[buffer(5)]], constant float& bc2s [[buffer(6)]], constant int& n [[buffer(7)]],
-                 uint i [[thread_position_in_grid]]) {
-    if ((int)i >= n) return;
-    float gg = g[i]; m[i] = 0.9f * m[i] + 0.1f * gg; v[i] = 0.999f * v[i] + 0.001f * gg * gg;
-    p[i] -= lr / bc1 * m[i] / (sqrt(v[i]) / bc2s + 1e-15f);
 }
 // clamp log-thickness (3rd log-scale) to [lo, larger of the two other log-scales]
 kernel void thick3(device float* ls3 [[buffer(0)]], constant int& n [[buffer(1)]], constant float& lo [[buffer(2)]], uint i [[thread_position_in_grid]]) {

@@ -198,7 +198,7 @@ enum Cleanup {
         (.session, ["colmap/model", "colmap/points_colmap.json"]),
         (.mirrors, ["masks"]),                                                   // keyframe masks: a second pass (mirrors) runs COLMAP again
         (.depthCons, ["session/depth/da3p", "session/points.json", "session/lidar.json", "mirrors/masks"]),
-        (.train, ["video", "session/frames", "session/tex", "session/masks", "session/depth", "session/init", "splat/train.json", "splat/gainmap.f32"]),
+        (.train, ["video", "session/frames", "session/tex", "session/masks", "session/depth", "session/init"]),
     ]
 
     /// Deletes unneeded data; returns the number of bytes freed. Also: moves the training result (and old splat.ply, splat_10000.ply) to the library.

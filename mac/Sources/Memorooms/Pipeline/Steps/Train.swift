@@ -6,7 +6,7 @@
 // clone small / split large ones with mean gradient > GRAD_THR, prune transparent and oversized ones; SplitMix64 noise.
 // Saves <place>/splat/<place name>.ply (steps from the frame count) or splat_<step>.ply (steps given). Lens vignetting G(r) = 1 + a r² + b r⁴ (2 parameters shared by the recording, Adam on the
 // CPU) and the per-frame GX×GY gain map (gradient-free fit) multiply the render before the loss - the model keeps colors without vignetting
-// and without per-frame exposure; a, b in <out>/train.json, maps in gainmap.f32. Flatness (PLANE_*) evens out smooth surfaces where the DA3 prior undulates.
+// and without per-frame exposure. Flatness (PLANE_*) evens out smooth surfaces where the DA3 prior undulates.
 import Foundation
 import ImageIO
 import Metal
@@ -137,7 +137,7 @@ final class Trainer {
     }
 
     /// One step on frame `frame` (iteration `it`): render, losses, gradients, Adam. Returns (L1, SSIM, flatness) for the log.
-    func step(_ frame: Int, _ it: Int, _ steps: Int, _ ext: Float) throws -> (Float, Float, Float) {
+    func step(_ frame: Int, _ it: Int, _ steps: Int, _ ext: Float) throws {
         let W = Trainer.W, H = Trainer.H, n = model.n, c2w = cams[frame]
         // world -> camera: R = rotation of c2w transposed, t = -R·(camera center)
         let R: [Float] = [c2w[0], c2w[4], c2w[8], c2w[1], c2w[5], c2w[9], c2w[2], c2w[6], c2w[10]].map { Float($0) }
@@ -153,30 +153,30 @@ final class Trainer {
         }
         let ns = Int(tot.ptr(UInt32.self)[0]); let sel = buf("sel", 4 * ns)
         let NPL = 11, ip: [Int32] = [Int32(ns), Int32(model.deg), Int32(model.restK), Int32(NPL)]
-        let m2 = buf("m2", ns * 8), con = buf("con", ns * 12), rad = buf("rad", ns * 4), z = buf("z", ns * 4), vis2 = buf("vis2", ns), pl = buf("pl", ns * NPL * 4)
-        let col = buf("col", ns * 12), nc = buf("nc", ns * 12), kd = buf("kd", ns * 4), lrx = buf("lrx", ns * 4), op = buf("op", ns * 4), ft = buf("ft", ns * 24)
+        let m2 = buf("m2", ns * 8), con = buf("con", ns * 12), rad = buf("rad", ns * 4), vis2 = buf("vis2", ns), pl = buf("pl", ns * NPL * 4)
+        let col = buf("col", ns * 12), kd = buf("kd", ns * 4), lrx = buf("lrx", ns * 4), op = buf("op", ns * 4), ft = buf("ft", ns * 24)
         gpu.batch { cb in
             gpu.run("compact", n, [vis, off, sel, Int32(n)], cmd: cb)
-            gpu.run("pfwd", ns, [model.means, model.ls3, model.quats, model.dc, model.rest, sel, cp, ip, m2, con, rad, z, vis2, pl, col, nc, kd, lrx], cmd: cb)
+            gpu.run("pfwd", ns, [model.means, model.ls3, model.quats, model.dc, model.rest, sel, cp, ip, m2, con, rad, vis2, pl, col, kd, lrx], cmd: cb)
             gpu.run("gather_xyz", ns, [model.opac, sel, col, model.means, op, ft, Int32(ns)], cmd: cb)
         }
         let (gidx, starts, counts, _) = try TileSort.bin(m2, rad, vis2, kd, n: ns, W: W, H: H)
         let tw = (W + 15) / 16, th = (H + 15) / 16, nt = tw * th, F = 6
-        let out = buf("out", nt * 256 * F * 4), outz = buf("outz", nt * 256 * 32), T = buf("T", nt * 256 * 4), ncon = buf("ncon", nt * 256 * 4)
-        let imax = buf("imax", nt * 256 * 12), zc = buf("zc", nt * 256 * 4, zero: true), cam: [Float] = K + [0.1, 1.5]
+        let out = buf("out", nt * 256 * F * 4), outz = buf("outz", nt * 256 * 12), T = buf("T", nt * 256 * 4), ncon = buf("ncon", nt * 256 * 4)
+        let imax = buf("imax", nt * 256 * 8), cam: [Float] = K + [0.1, 1.5]
         // photo, mask, frame maps
         let fr = photoStream!.take(it - 1); defer { photoStream!.release() }       // frame prepared in the background (Metal buffers, no copy)
         let gt8 = fr.photo, mb = fr.mask, wsmB = fr.rangeWeights, hasX = fr.hasX, XZ = fr.targetDepth, XC = fr.targetConfidence
         let npx = W * H, Wo = W - 10, Ho = H - 10, nm = Wo * Ho                 // nm: pixels of the SSIM map (11×11 window, no padding)
-        // acc (GPU sums): 0 ΣM, 1 Σ covered·M, 2 L1, 3 SSIM, 4 depth range, 5 XYZ anchor, 6 Σ anchor weight, 7 needles, 8 free space,
-        // 9-10 dL/d(vignette a, b), 11 flatness, 16.. gain map fit (per cell and channel: Σ log ratio, then per cell: pixel count)
+        // acc (GPU sums): 0 ΣM, 1 Σ covered·M, 6 Σ anchor weight, 9-10 dL/d(vignette a, b),
+        // 16.. gain map fit (per cell and channel: Σ log ratio, then per cell: pixel count)
         let X = buf("X", 12 * npx), Y = buf("Y", 12 * npx), Mf = buf("Mf", 4 * npx), acc = buf("acc", 4 * (16 + 4 * Trainer.GX * Trainer.GY), zero: true)
         let gcf = buf("gcf", 36 * nm)
         let dX = buf("dX", 12 * npx)
-        let gi = buf("gi", nt * 256 * F * 4), gz = buf("gz", nt * 256 * 32), gT = buf("gT", nt * 256 * 4)
+        let gi = buf("gi", nt * 256 * F * 4), gz = buf("gz", nt * 256 * 8), gT = buf("gT", nt * 256 * 4)
         let vg: [Float] = [vig[0], vig[1], K[2], K[3]], NG = Trainer.GX * Trainer.GY, fitMap = useMap && it >= Trainer.GM_START
         gpu.batch { cb in
-            gpu.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, zc, imax], cmd: cb)
+            gpu.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, imax], cmd: cb)
             if fitMap { gpu.run("gfit", npx, [out, gt8, mb, acc, Int32(W), Int32(H), Int32(tw), vg], cmd: cb) }
         }
         let NC = NG * Trainer.GC                                                // gain map floats per frame
@@ -209,27 +209,27 @@ final class Trainer {
         let glrx = buf("glrx", ns * 4), pC = buf("pC", 48 * npx)
         let psc: [Int32] = Trainer.PLANE_S.map { Int32(max(2, $0 * W / 1280)) }, pw = Trainer.PLANE_W / max(nM, 1)
         gpu.batch { cb in
-            gpu.run("ssim_fwd", 3 * nm, [X, Y, gcf, acc, gwin, Int32(W), Int32(H), dLdS], cmd: cb)
+            gpu.run("ssim_fwd", 3 * nm, [X, Y, gcf, gwin, Int32(W), Int32(H), dLdS], cmd: cb)
             gpu.run("ssim_bwd", 3 * npx, [gcf, X, Y, dX, gwin, Int32(W), Int32(H)], cmd: cb)
             gpu.run("grads", npx, [out, outz, T, X, Y, Mf, dX, wsmB, fr.freeSpaceDepth, XZ, XC, gi, gz, gT, acc, lpb, Int32(W), Int32(H), Int32(tw), gm], cmd: cb)
             gpu.run("xyz_norm", nt * 256, [gi, gT, acc, Int32(nt * 256)], cmd: cb)
-            gpu.run("plane_c", npx, [out, outz, T, Mf, wsmB, XC, pC, acc, Int32(W), Int32(H), Int32(tw), psc, Trainer.PLANE_TOL, [Trainer.EDGE_REL, Trainer.EDGE_ABS]], cmd: cb)
+            gpu.run("plane_c", npx, [out, outz, T, Mf, wsmB, XC, pC, Int32(W), Int32(H), Int32(tw), psc, Trainer.PLANE_TOL, [Trainer.EDGE_REL, Trainer.EDGE_ABS]], cmd: cb)
             gpu.run("plane_g", npx, [pC, out, T, gi, gT, Int32(W), Int32(H), Int32(tw), psc, pw], cmd: cb)
-            gpu.run("dext", ns, [lrx, glrx, acc, Int32(ns), Float(log(Trainer.DEXT_RATIO))], cmd: cb)
+            gpu.run("dext", ns, [lrx, glrx, Int32(ns), Float(log(Trainer.DEXT_RATIO))], cmd: cb)
         }
         // backward
         let dm = buf("dm", ns * 8, zero: true), dcn = buf("dcn", ns * 12, zero: true), dop = buf("dop", ns * 4, zero: true), dft = buf("dft", ns * 24, zero: true)
-        let dpl = buf("dpl", ns * NPL * 4, zero: true), dmabs = buf("dmabs", ns * 8, zero: true), tend = buf("tend", nt * 4)
-        let gcol = buf("gcol", ns * 12), zero3 = buf("zero3", ns * 12, zero: true), zero1 = buf("zero1", ns * 4, zero: true)
+        let dpl = buf("dpl", ns * NPL * 4, zero: true), tend = buf("tend", nt * 4)
+        let gcol = buf("gcol", ns * 12)
         var grads = [String: MTLBuffer]()
         for (name, width) in dims() { grads[name] = buf("g_" + name, 4 * width * ns) }   // compact gradients: visible only (pbwd_c / post write every row)
         let inv = buf("inv", 4 * n)                                             // model row -> visible row (-1: not visible)
         gpu.batch { cb in
             gpu.run("tend", nt, [ncon, tend, Int32(nt)], cmd: cb)
-            gpu.runGroups("bwd4", nt, 256, [m2, con, op, ft, pl, gidx, starts, tend, gi, gz, gT, T, ncon, dm, dcn, dop, dft, dpl, Int32(tw), Int32(F), cam, zc, imax, dmabs], cmd: cb)
-            gpu.run("post", ns, [sel, dop, op, dft, gcol, grads["opac"]!, Int32(ns)], cmd: cb)
+            gpu.runGroups("bwd4", nt, 256, [m2, con, op, ft, pl, gidx, starts, tend, gi, gz, gT, T, ncon, dm, dcn, dop, dft, dpl, Int32(tw), Int32(F), cam, imax], cmd: cb)
+            gpu.run("post", ns, [dop, op, dft, gcol, grads["opac"]!, Int32(ns)], cmd: cb)
             gpu.run("inv_fill", n, [inv, Int32(n)], cmd: cb); gpu.run("inv_set", ns, [sel, inv, Int32(ns)], cmd: cb)
-            gpu.run("pbwd_c", ns, [model.means, model.ls3, model.quats, model.dc, model.rest, sel, cp, ip, dm, dcn, zero1, dpl, gcol, zero3,
+            gpu.run("pbwd_c", ns, [model.means, model.ls3, model.quats, model.dc, model.rest, sel, cp, ip, dm, dcn, dpl, gcol,
                                  grads["means"]!, grads["ls3"]!, grads["quats"]!, grads["dc"]!, grads["rest"]!, glrx], cmd: cb)
             gpu.run("post2", ns, [sel, dft, grads["means"]!, dm, gacc, gcnt, Int32(ns), Float(W) / 2], cmd: cb)
             // Adam
@@ -264,7 +264,6 @@ final class Trainer {
                 vig[j] -= Trainer.LR_VIG / bc1 * vigM[j] / (sqrt(vigV[j]) / bc2s + 1e-15)
             }
         }
-        return (sums[2] / max(nM, 1) / 3, sums[3] / Float(3 * nm), sums[11] * pw)
     }
 
     /// Process memory statistics (resident_size = memory in use).
@@ -312,10 +311,10 @@ final class Trainer {
             frameGain = saved.gains; useMap = !saved.globalToneMapping
             print("frame gains: \(saved.gains.count) from the session; tone mapping \(saved.globalToneMapping ? "global: no gain maps" : "local: gain maps on top")")
         }
-        var tp = Date(); var l1s: Float = 0, sss: Float = 0, pls: Float = 0
+        var tp = Date()
         for it in 1...steps {
             let frame = schedule[it - 1]
-            let (l1, ss, pl) = try autoreleasepool { try step(frame, it, steps, ext) }; l1s += l1; sss += ss; pls += pl
+            try autoreleasepool { try step(frame, it, steps, ext) }
             if Trainer.DENSIFY_FROM <= it && Double(it) <= Trainer.DENSIFY_UNTIL_FRAC * Double(steps) && it % Trainer.DENSIFY_EVERY == 0 {
                 let td = Date()
                 let (pruned, clones, splits) = autoreleasepool { densifyGPU(ext, &srng) }   // old buffers freed immediately (otherwise a GB leak every 200 steps)
@@ -326,20 +325,16 @@ final class Trainer {
                 Progress.report(Double(it) / Double(steps))
                 let ti = Trainer.taskInfo()
                 let gabs = gmap.reduce(0) { $0 + abs($1) } / Float(max(gmap.count, 1))
-                print(String(format: "progress: step %d/%d, %.3f s/step, gaussians %d, L1 %.4f, SSIM %.4f, flatness %.5f, vignette %.4f %.4f, map |log| %.3f; memory: process %.2f GB, GPU %.2f GB",
-                             it, steps, Date().timeIntervalSince(tp) / 100, model.n, l1s / 100, sss / 100, pls / 100, vig[0], vig[1], gabs,
+                print(String(format: "progress: step %d/%d, %.3f s/step, gaussians %d, vignette %.4f %.4f, map |log| %.3f; memory: process %.2f GB, GPU %.2f GB",
+                             it, steps, Date().timeIntervalSince(tp) / 100, model.n, vig[0], vig[1], gabs,
                              Double(ti.resident_size) / 1e9, Double(gpu.dev.currentAllocatedSize) / 1e9))
-                tp = Date(); l1s = 0; sss = 0; pls = 0
+                tp = Date()
             }
         }
         try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
         let file = name ?? "splat_\(String(format: "%05d", steps))"
         if name != nil { try? FileManager.default.removeItem(atPath: seedPath) }   // pipeline run (result <place name>.ply): seed splat no longer needed - saves disk space
         try model.save(ply: "\(out)/\(file).ply", comments: comments.isEmpty ? [] : comments + Library.eyeComment(Library.eye(model, placeDir: files.dir)))
-        if name == nil {                                                        // diagnostics (train <place> <steps>); not needed in a pipeline run - nobody reads them
-            try "{\"vignette\": [\(vig[0]), \(vig[1])], \"gainmap\": [\(Trainer.GX), \(Trainer.GY), \(Trainer.GC)]}\n".write(toFile: "\(out)/train.json", atomically: true, encoding: .utf8)
-            try gmap.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(out)/gainmap.f32")) }   // frame × GY·GX × channel log multiplier (diagnostics)
-        }
         print(String(format: "densification: %d times, avg %.3f s; vignetting a %.4f b %.4f (frame corner %.3f)", densN, densT / Double(max(densN, 1)), vig[0], vig[1], 1 + vig[0] + vig[1]))
         print(String(format: "DONE: %d gaussians -> %@; %.0f s", model.n, out, Date().timeIntervalSince(t0)))
     }

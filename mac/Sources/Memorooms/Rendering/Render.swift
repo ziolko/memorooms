@@ -158,9 +158,9 @@ enum Render {
         let ns = sel.count, NPL = 11
         // projection
         let bsel = g.buf(sel), ip = g.buf([Int32(ns), Int32(m.deg > 0 ? m.deg : 0), Int32(m.restK), Int32(NPL)])
-        let m2 = g.zeros(ns * 8), con = g.zeros(ns * 12), rad = g.zeros(ns * 4), z = g.zeros(ns * 4), vis2 = g.zeros(ns), pl = g.zeros(ns * NPL * 4)
-        let col = g.zeros(ns * 12), nc = g.zeros(ns * 12), kd = g.zeros(ns * 4), lrx = g.zeros(ns * 4)
-        if ns > 0 { g.run("pfwd", ns, [m.means, m.ls3, m.quats, m.dc, m.rest, bsel, cp, ip, m2, con, rad, z, vis2, pl, col, nc, kd, lrx]) }
+        let m2 = g.zeros(ns * 8), con = g.zeros(ns * 12), rad = g.zeros(ns * 4), vis2 = g.zeros(ns), pl = g.zeros(ns * NPL * 4)
+        let col = g.zeros(ns * 12), kd = g.zeros(ns * 4), lrx = g.zeros(ns * 4)
+        if ns > 0 { g.run("pfwd", ns, [m.means, m.ls3, m.quats, m.dc, m.rest, bsel, cp, ip, m2, con, rad, vis2, pl, col, kd, lrx]) }
         if ProcessInfo.processInfo.environment["LSP_CHECK_SORT"] == "1" && ns > 0 { try checkSort(m2, rad, vis2, kd, ns, W, H) }
         // tiles and sorting on the GPU
         let tw = (W + TILE - 1) / TILE, th = (H + TILE - 1) / TILE
@@ -171,19 +171,19 @@ enum Render {
             try Data(bytes: col.contents(), count: ns * 12).write(to: URL(fileURLWithPath: dp + "_col.f32"))
         }
         // rasterization
-        let op = g.zeros(ns * 4), ft = g.zeros(ns * 24)
-        if ns > 0 { g.run("gather", ns, [m.opac, bsel, col, nc, op, ft]) }
-        let nt = tw * th, F = 6
-        let out = g.zeros(nt * 256 * F * 4), outz = g.zeros(nt * 256 * 8 * 4), T = g.zeros(nt * 256 * 4), ncon = g.zeros(nt * 256 * 4), imax = g.zeros(nt * 256 * 3 * 4)
-        let cam = g.buf(K + [RANGE.0, RANGE.1]), zc = g.zeros(nt * 256 * 4)
-        g.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, zc, imax])
+        let op = g.zeros(ns * 4), ft = g.zeros(ns * 12)
+        if ns > 0 { g.run("gather", ns, [m.opac, bsel, col, op, ft, Int32(ns)]) }
+        let nt = tw * th, F = 3                                                 // features: color
+        let out = g.zeros(nt * 256 * F * 4), outz = g.zeros(nt * 256 * 3 * 4), T = g.zeros(nt * 256 * 4), ncon = g.zeros(nt * 256 * 4), imax = g.zeros(nt * 256 * 2 * 4)
+        let cam = g.buf(K + [RANGE.0, RANGE.1])
+        g.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, imax])
         // tiles -> image
         var rgb = [Float](repeating: 0, count: W * H * 3), A = [Float](repeating: 0, count: W * H), D = [Float](repeating: 0, count: W * H)
         let o = out.ptr(Float.self), oz = outz.ptr(Float.self), tp = T.ptr(Float.self)
         for y in 0..<H { for x in 0..<W {
             let tile = (y / TILE) * tw + x / TILE, inTile = (y % TILE) * TILE + x % TILE, s = tile * 256 + inTile, d = y * W + x
             for k in 0..<3 { rgb[3 * d + k] = o[s * F + k] }
-            let a = max(1 - tp[s], 1e-4); A[d] = a; D[d] = oz[s * 8] / a
+            let a = max(1 - tp[s], 1e-4); A[d] = a; D[d] = oz[s * 3] / a
         } }
         return Out(rgb: rgb, A: A, D: D, W: W, H: H)
     }

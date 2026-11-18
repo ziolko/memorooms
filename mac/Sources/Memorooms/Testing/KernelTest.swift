@@ -14,7 +14,7 @@ enum KernelTest {
          ("util", try Paths.kernel("util"), ["qnorm"]),
          ("sort", try Paths.kernel("sort"), ["tile_count", "tile_emit", "scan_excl", "rs_hist", "rs_scatter", "tile_ranges", "tile_len"]),
          ("train", try Trainer.kernelSource(), ["compact", "vis_u32", "gather_xyz", "gfit", "prep", "ssim_fwd", "ssim_bwd", "inv_fill", "inv_set",
-                                                 "adam_s", "plane_c", "plane_g", "grads", "tend", "xyz_norm", "dext", "post", "post2", "adam", "thick3"]),
+                                                 "adam_s", "plane_c", "plane_g", "grads", "tend", "xyz_norm", "dext", "post", "post2", "thick3"]),
          ("densify", try Paths.kernel("densify"), ["dens_flags", "dens_final", "dens_index", "dens_new", "dens_halve", "dens_rows"]),
          ("live", try Paths.kernel("live"), ["to_tex"]),
          ("init", try Init.kernelSource(), ["carve", "confirm", "color", "march"]),

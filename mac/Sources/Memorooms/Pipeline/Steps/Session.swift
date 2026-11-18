@@ -9,7 +9,7 @@
 // - K in tex pixels with the pixel-center convention (cx - 1) · 640 / 1920.
 // - gains.json: log brightness gain of every frame against the others, from the COLMAP points' brightness, and whether the
 //   recording used the camera's global tone mapping (FrameGains.swift);
-// Writes <place>/session/{index.json, tex/, frames/, masks/, points.json, gains.json, world.json (COLMAP -> session world, for step 6)}.
+// Writes <place>/session/{index.json, tex/, frames/, masks/, points.json, gains.json}.
 // Plane RANSAC with the SplitMix64 generator (deterministic sample sequence, points in identifier order).
 import Foundation
 import MemoroomsShared
@@ -19,7 +19,6 @@ enum Session {
 
     struct Img: Codable { let name: String; let src: String; let c2w: [Double]; let t: Double }
     struct Index: Codable { let tex: [Int]; let K: [Double]; let images: [Img] }
-    struct World: Codable { let A: [[Double]]; let s: Double; let C0: [Double] }
     typealias V3 = Mat3.V3
     typealias M3 = Mat3.M3
 
@@ -117,7 +116,6 @@ enum Session {
         if !fm.fileExists(atPath: donePath) { fm.createFile(atPath: donePath, contents: nil) }
         var done = Set((try? String(contentsOfFile: donePath, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? [])
         let doneLog = try FileHandle(forWritingTo: URL(fileURLWithPath: donePath)); defer { try? doneLog.close() }
-        try JSONEncoder().encode(World(A: [[A[0], A[1], A[2]], [A[3], A[4], A[5]], [A[6], A[7], A[8]]], s: s, C0: Mat3.array(C0))).write(to: URL(fileURLWithPath: files.sessionWorld))
         var out = [Img](), pts = [String: [[Double]]](), brightness = [FrameGains.Sample]()
         for (imageNo, (k, im)) in images.enumerated() {
             let name = String(format: "img_%05d", imageNo), f = frames[k], R = Rs[imageNo]

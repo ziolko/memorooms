@@ -52,7 +52,6 @@ struct PlaceFiles {
     // session (frames named by base name, without extension)
     var sessionDir: String { "\(dir)/session" }
     var sessionIndex: String { "\(dir)/session/index.json" }                  // Session.Index
-    var sessionWorld: String { "\(dir)/session/world.json" }
     var sessionPoints: String { "\(dir)/session/points.json" }
     var sessionLidar: String { "\(dir)/session/lidar.json" }                  // LiDAR depth as points (Depth, DepthCons; iPhone Pro recordings)
     var goodFrames: String { "\(dir)/session/good_frames.json" }              // Split.GoodFrames
