@@ -115,12 +115,12 @@ kernel void bwd4(constant float* m2 [[buffer(0)]], constant float* con [[buffer(
         }
       }
     }
+    if (!simd_any(ok)) continue;                         // no pixel of this SIMD group blends the gaussian: nothing to add
     dmx = simd_sum(dmx); dmy = simd_sum(dmy); dca = simd_sum(dca); dcb = simd_sum(dcb); dcc = simd_sum(dcc); dO = simd_sum(dO);
     bool anyNF = simd_any(nf);                          // plane gradients only where some lane's near / far gaussian is this one
     if (anyNF) { for (int j = 0; j < 9; j++) dq[j] = simd_sum(dq[j]); dsm = simd_sum(dsm); }
     for (int f = 0; f < F; f++) dF[f] = simd_sum(dF[f]);
-    bool any = simd_any(ok);
-    if (lane == 0 && any) {
+    if (lane == 0) {
       atomic_fetch_add_explicit(&dm[2 * gauss], dmx, memory_order_relaxed);
       atomic_fetch_add_explicit(&dm[2 * gauss + 1], dmy, memory_order_relaxed);
       atomic_fetch_add_explicit(&dc[3 * gauss], dca, memory_order_relaxed);
