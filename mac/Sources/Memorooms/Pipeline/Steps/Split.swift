@@ -1,6 +1,7 @@
 // Step 8: frame pose evaluation and split. For each frame, 2000 random pixels (SplitMix64) with da3p depth
 // projected into every third frame that is >= 40 apart in the recording (other loops); agreement = fraction of visible points whose depth
-// matches the neighbor's depth within 5 %. Good frame: agreement >= THR or no frames to compare with. Training on all good ones.
+// matches the neighbor's depth within 5 %. Good frame: agreement >= THR, or no frames to compare with and depth backed by COLMAP points
+// (at least MIN_POINT_SHARE of the pixels). Training on all good ones.
 // Outlier poses: a frame farther than max(OUT_K × median, OUT_M m) from the median of camera positions in a symmetric window ±OUT_S s
 // (at least OUT_N frames on each side) is a wrong SfM registration (sudden jumps) and is excluded.
 // Writes <place>/session/good_frames.json, <place>/session/split.json ({"train": [...]}). Computation in Float32.
@@ -33,6 +34,14 @@ enum Split {
     static func readDepth(_ path: String, _ n: Int) throws -> [Float] {
         guard let d = FileManager.default.contents(atPath: path) else { throw Fail("missing \(path)") }
         return d.withUnsafeBytes { b in (0..<n).map { Float(b.loadUnaligned(fromByteOffset: 2 * $0, as: UInt16.self)) / 1000 } }
+    }
+
+    /// A frame without comparison needs at least this share of pixels whose depth comes from a frame with COLMAP points (source byte 2).
+    static let MIN_POINT_SHARE = 0.5
+    /// Share of the depth map's pixels with source byte 2 (DA3 corrected by the frame's COLMAP points; Depth.swift).
+    static func pointShare(_ path: String, _ n: Int) throws -> Double {
+        guard let d = FileManager.default.contents(atPath: path), d.count >= 3 * n else { throw Fail("missing \(path)") }
+        return d.withUnsafeBytes { (b: UnsafeRawBufferPointer) in Double(b[(2 * n)..<(3 * n)].reduce(0) { $0 + ($1 == 2 ? 1 : 0) }) / Double(n) }
     }
 
     static func run(placeDir: String) throws {
@@ -78,12 +87,15 @@ enum Split {
             if visible >= 500 { agreement[k] = Double(agreeing) / Double(visible) }
         }
         let outliers = Set(poseOutliers(index.images))
-        let good = (0..<N).filter { (agreement[$0] == nil || agreement[$0]! >= THR) && !outliers.contains($0) }
+        // a frame without comparison is kept only when COLMAP points back its depth: DA3 alone on a view nothing else checks
+        // (a sheer curtain right in front of the lens: depth jumping 0.8-2.3 m between neighbours) seeds a haze and eats the wall behind it
+        let unchecked = Set((0..<N).filter { agreement[$0] == nil && (try? pointShare(files.depthDA3PFile(index.images[$0].name.dropLast(4)), W * H)) ?? 0 < MIN_POINT_SHARE })
+        let good = (0..<N).filter { (agreement[$0] == nil || agreement[$0]! >= THR) && !outliers.contains($0) && !unchecked.contains($0) }
         var agreementByName = [String: Double?](); for k in 0..<N { agreementByName[index.images[k].name] = agreement[k] }
         try JSONEncoder().encode(GoodFrames(good: good.map { index.images[$0].name }, agree: agreementByName, thr: THR)).write(to: URL(fileURLWithPath: files.goodFrames))
         try JSONSerialization.data(withJSONObject: ["train": good]).write(to: URL(fileURLWithPath: files.splitJSON))
         let a = agreement.compactMap { $0 }.sorted(); let percentile = { (p: Double) in a.isEmpty ? .nan : a[Int(p * Double(a.count - 1))] }
-        print(String(format: "DONE: agreement p10/p50/p90 %.2f/%.2f/%.2f; without comparison %d; outlier poses %d%@; good frames (>= %.1f): %d/%d", percentile(0.1), percentile(0.5), percentile(0.9),
-                     N - a.count, outliers.count, outliers.isEmpty ? "" : " (" + outliers.sorted().map { index.images[$0].name } .joined(separator: ", ") + ")", THR, good.count, N))
+        print(String(format: "DONE: agreement p10/p50/p90 %.2f/%.2f/%.2f; without comparison %d (of them DA3-only depth, dropped: %d); outlier poses %d%@; good frames (>= %.1f): %d/%d",
+                     percentile(0.1), percentile(0.5), percentile(0.9), N - a.count, unchecked.count, outliers.count, outliers.isEmpty ? "" : " (" + outliers.sorted().map { index.images[$0].name } .joined(separator: ", ") + ")", THR, good.count, N))
     }
 }

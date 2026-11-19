@@ -11,7 +11,7 @@ enum Pipeline {
     /// Whether any processing is in progress (lock taken).
     static func busy() -> Bool {
         try? FileManager.default.createDirectory(at: Brand.places.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let fd = open(lockPath, O_CREAT | O_RDWR, 0o644); guard fd >= 0 else { return false }
+        let fd = open(lockPath, O_CREAT | O_RDWR, 0o644); guard fd >= 0 else { return false }   // no lock file possible: no run can hold it
         defer { close(fd) }
         if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return false }
         return true
@@ -20,11 +20,14 @@ enum Pipeline {
     static func run(recordings: [String], placeDir: String) throws {
         let files = PlaceFiles(placeDir)
         try FileManager.default.createDirectory(atPath: placeDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: Brand.places.deletingLastPathComponent(), withIntermediateDirectories: true)
         let lock = open(lockPath, O_CREAT | O_RDWR, 0o644)                    // held until the process ends (descriptor not closed)
-        guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Fail("another processing run is in progress (\(lockPath))") }
+        guard lock >= 0 else { throw Fail("cannot open the processing lock \(lockPath): \(String(cString: strerror(errno)))") }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Fail("another processing run is in progress (\(lockPath))") }
         // second lock in the place folder: one run per folder also between the app (container) and the command line (different global lock)
         let placeLock = open(files.pipelineLock, O_CREAT | O_RDWR, 0o644)
-        guard placeLock >= 0, flock(placeLock, LOCK_EX | LOCK_NB) == 0 else { throw Fail("this place is already being processed (\(placeDir))") }
+        guard placeLock >= 0 else { throw Fail("cannot open the place lock \(files.pipelineLock): \(String(cString: strerror(errno)))") }
+        guard flock(placeLock, LOCK_EX | LOCK_NB) == 0 else { throw Fail("this place is already being processed (\(placeDir))") }
         let logPath = files.runLog, outPath = files.outputLog             // run.log: step markers; output.log: all output (for the window: details)
         func append(_ path: String, _ data: Data) {
             if let file = FileHandle(forWritingAtPath: path) {
