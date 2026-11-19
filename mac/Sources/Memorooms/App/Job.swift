@@ -12,7 +12,7 @@ import SwiftUI
     enum Failure: Equatable { case step(Pipeline.Step), stopped, notStarted, unknown }   // notStarted: never run (e.g. just received from the iPhone)
     // weights = typical step time on a Max chip (s; colmap: GPU SIFT + our mapper) - for stage progress and time remaining
     static let plan: [(Pipeline.Step, Double)] = [(.sample, 60), (.models, 120), (.frames, 10), (.masks, 75), (.colmap, 250), (.scale, 3), (.session, 15), (.depth, 300), (.split, 9),
-                                                 (.mirrors, 60), (.depthCons, 20), (.initSplat, 105), (.train, 790)]
+                                                 (.mirrors, 60), (.depthCons, 20), (.photometric, 60), (.initSplat, 105), (.train, 790)]
     // scaling weights to the recording (measured): steps other than training ~ video duration (plan weights for
     // REF_SECONDS s of video), training ~ number of steps (Trainer.steps from the frame count; ~KEYS_PER_SECOND keyframes per second of video)
     static let REF_SECONDS = 140.0, KEYS_PER_SECOND = 9.0, TRAIN_STEP_SECONDS = 0.07
@@ -66,7 +66,7 @@ import SwiftUI
         Stage(title: "Watching your video", detail: "Extracting sharp images from your video and masking people.", symbol: "film", steps: [.frames, .masks]),
         Stage(title: "Retracing your steps", detail: "Working out where you stood and where you looked.", symbol: "figure.walk", steps: [.colmap, .scale, .session]),
         Stage(title: "Measuring the room", detail: "Finding how far away every wall and object is.", symbol: "ruler", steps: [.depth, .split, .mirrors, .depthCons]),
-        Stage(title: "Rebuilding the room", detail: "Shaping the room in 3D until it looks just like your video.", symbol: "cube.transparent", steps: [.initSplat, .train]),
+        Stage(title: "Rebuilding the room", detail: "Shaping the room in 3D until it looks just like your video.", symbol: "cube.transparent", steps: [.photometric, .initSplat, .train]),
     ]
 
     @Published var steps = Job.plan.map { Step(id: $0.0, weight: $0.1) }

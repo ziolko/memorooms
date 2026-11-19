@@ -73,6 +73,7 @@ do {
         let resultName = hasStepCount ? nil : Result.name(placeDir)
         try trainer.run(steps: steps, out: outDir, name: resultName, comments: Library.comments(placeDir: placeDir))
     case Pipeline.Step.depthCons.command where args.count == 3: try DepthCons.run(placeDir: args[2])
+    case Pipeline.Step.photometric.command where args.count == 3: try Photometric.run(placeDir: args[2])
     case "debug-colmap-points" where args.count == 4:                           // COLMAP model -> points_colmap.json (reader check)
         try Colmap.writePoints(try Colmap.load(args[2]), args[3])
     case "debug-colmap-check" where args.count == 4:                            // COLMAP model, keyframe count: plausibility check

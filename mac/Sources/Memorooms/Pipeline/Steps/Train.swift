@@ -310,7 +310,10 @@ final class Trainer {
         print("training frames \(train.count); frame data prepared in the background")
         gmap = [Float](repeating: 0, count: cams.count * Trainer.GX * Trainer.GY * Trainer.GC)
         frameGain = [Float](repeating: 0, count: cams.count)
-        if let saved = FrameGains.load(files.sessionGains), saved.gains.count == cams.count {
+        if FileManager.default.fileExists(atPath: files.photometric) {
+            // frames re-rendered to one look (Photometric: tone curves and color casts removed) - nothing left for gains or maps
+            useMap = false; print("frame gains: none (frames calibrated: session/frames_cal)")
+        } else if let saved = FrameGains.load(files.sessionGains), saved.gains.count == cams.count {
             frameGain = saved.gains; useMap = !saved.globalToneMapping || Trainer.MAP_GLOBAL
             print("frame gains: \(saved.gains.count) from the session; tone mapping \(saved.globalToneMapping ? "global" : "local"): \(useMap ? "gain maps on top" : "no gain maps")")
         }

@@ -50,7 +50,8 @@ final class PhotoStream {
     static func prepare(_ files: PlaceFiles, _ name: String, _ slot: Slot, _ W: Int, _ H: Int, _ rangeSmooth: Float, _ win: Int) -> Bool {
         let n = W * H
         let rgb = slot.photo.ptr(UInt8.self)
-        loadPhoto(files.sessionFrame(name), into: rgb, W, H)
+        let calibrated = files.frameCal(name)                                   // frames re-rendered to one look (Photometric), when present
+        loadPhoto(FileManager.default.fileExists(atPath: calibrated) ? calibrated : files.sessionFrame(name), into: rgb, W, H)
         loadMask(files.sessionMask(name), into: slot.mask.ptr(UInt8.self), W, H)
         var weights = smoothnessWeights(rgb, W, H, rangeSmooth)
         let freeDepth = slot.freeSpaceDepth.ptr(Float.self); memset(freeDepth, 0, TARGET_W * TARGET_H * 4)

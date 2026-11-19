@@ -496,7 +496,9 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     /// picture with what is in the frame even under locked exposure (the same surface comes out darker from afar than up close, a
     /// mirror's content darker than the room it shows). The global curve still follows the scene over time, but equally for every
     /// pixel of a frame. The camera drops the setting when its input is added to a session or its format changes, so it is set with
-    /// the session running: when locking and on every re-lock. The device must be locked for configuration.
+    /// the session running: when locking and on every re-lock. The device must be locked for configuration. Set it before
+    /// setExposureModeCustom: exposure properties are modifiers that the exposure mode setter applies all at once (Apple, developer
+    /// forums thread 130735) - set after it, the flag reads true but the camera may keep its local tone mapping.
     private static func useGlobalToneMapping(_ device: AVCaptureDevice) {
         if globalToneMapping && device.activeFormat.isGlobalToneMappingSupported { device.isGlobalToneMappingEnabled = true }
     }
@@ -535,11 +537,11 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             // go on once the camera confirms the settings; without confirmation, lock again after 1.5 s, go on after 3 attempts
             lockTries += 1
             let attempt = lockTries
+            Self.useGlobalToneMapping(device)                              // before the exposure mode: it applies the modifiers set so far
             device.setExposureModeCustom(duration: target, iso: iso) { [weak self] _ in
                 guard let self else { return }
                 DispatchQueue.main.async { self.exposureLocked(attempt: attempt) }
             }
-            Self.useGlobalToneMapping(device)
             device.unlockForConfiguration()
             lock.withLock { confirmFrames = 0 }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -690,8 +692,8 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                                                              blueGain: clamped(target.wb.blueGain)))
             }
             if device.isLockingFocusWithCustomLensPositionSupported { device.setFocusModeLocked(lensPosition: target.lens) }
+            Self.useGlobalToneMapping(device)                              // before the exposure mode (see useGlobalToneMapping)
             device.setExposureModeCustom(duration: target.duration, iso: target.iso, completionHandler: nil)
-            Self.useGlobalToneMapping(device)
             device.unlockForConfiguration()
         }
     }

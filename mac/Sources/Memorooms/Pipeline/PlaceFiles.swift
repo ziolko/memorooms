@@ -61,6 +61,9 @@ struct PlaceFiles {
     var sessionTexDir: String { "\(dir)/session/tex" }
     var sessionMasksDir: String { "\(dir)/session/masks" }
     func sessionFrame(_ base: some StringProtocol) -> String { "\(dir)/session/frames/\(base).jpg" }
+    var photometric: String { "\(dir)/session/photometric.json" }               // Photometric.Saved: tone curves, typical curve, color terms
+    var framesCalDir: String { "\(dir)/session/frames_cal" }                     // training frames re-rendered to one look (Photometric)
+    func frameCal(_ base: some StringProtocol) -> String { "\(dir)/session/frames_cal/\(base).jpg" }
     func sessionTex(_ base: some StringProtocol) -> String { "\(dir)/session/tex/\(base).jpg" }
     func sessionMask(_ base: some StringProtocol) -> String { "\(dir)/session/masks/\(base).png" }
     var depthDA3P: String { "\(dir)/session/depth/da3p" }                     // DA3 depth fitted to COLMAP points (depth)

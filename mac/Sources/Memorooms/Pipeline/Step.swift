@@ -5,6 +5,7 @@ extension Pipeline {
     enum Step: String, CaseIterable {
         case sample, models, frames, masks, colmap, scale, session, depth, split, mirrors
         case depthCons = "depth_cons"
+        case photometric
         case initSplat = "init"
         case train
 
@@ -26,6 +27,7 @@ extension Pipeline {
             case .split: "Checking frame quality"
             case .mirrors: "Looking for mirrors"
             case .depthCons: "Making distances agree"
+            case .photometric: "Evening out brightness"
             case .initSplat: "Building a first draft"
             case .train: "Refining the room"
             }
