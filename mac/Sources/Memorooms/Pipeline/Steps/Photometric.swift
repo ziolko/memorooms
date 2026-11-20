@@ -4,15 +4,17 @@
 // into geometry (grey layers in front of white walls). Here they are measured from the frames themselves, before training and
 // independently of the splat, and the frames are re-rendered onto one shared look:
 //   - pairs: a sample pixel of frame i with its consistent depth (da3c) -> world point -> frame j, kept when j's depth there agrees
-//     (visible, not occluded); frames i+1..i+16 and up to LOOPS frames far apart in time that see the same surface (they close the loops);
+//     (visible, not occluded); frames i+1..i+16 of the same recording (the end of one recording and the start of the next are not
+//     neighbours: the light may differ between them) and up to LOOPS frames far apart in time that see the same surface (they close the loops);
 //   - tone curves: g_k(code) = log2 luminance = g0(code) + h_k(code), h_k piecewise linear over NODES; equations g_i(code in i) =
-//     g_j(code in j) per 4-code bin (median, both directions); smoothness over time (LT) and codes (LC), nodes with little data pulled
-//     to the shared curve (SUP_MIN), mean of h over frames = 0; Huber IRLS, Jacobi-preconditioned CGLS;
+//     g_j(code in j) per 4-code bin (median, both directions); smoothness over time within a recording (LT) and codes (LC), nodes with little data pulled
+//     to the shared curve (SUP_MIN), mean of h over frames = 0 at every node (a nearly hard constraint, GAUGE_WEIGHT); Huber IRLS,
+//     Jacobi-preconditioned CGLS;
 //   - color: per-frame offsets of log(R/G), log(B/G) from the pairs' median differences on bright surfaces (least squares, mean 0,
-//     weak smoothness over time); color vignetting log(R/G), log(B/G) = k·r² from the same samples (r² normalized to the corner);
+//     weak smoothness over time, a prior towards 0, capped at ±CHROMA_MAX); color vignetting log(R/G), log(B/G) = k·r² from the same samples (r² normalized to the corner);
 //   - re-rendering: luminance from the frame's curve to the typical curve (median of the curves per code), channel ratios kept, the
 //     color casts removed (luminance kept), clipped at 255 (highlights brighter than white in the typical look are white, not masked).
-// On salon-2: grey layers on the poster wall 2.4 % -> 0.0 % of the wall's gaussians, close-view consistency 6.25 -> 1.78.
+// When many curves come out flat, the step leaves the frames as they are.
 // Writes <place>/session/photometric.json (curves, typical curve, color terms) and session/frames_cal/<frame>.jpg (training frames,
 // PhotoStream prefers them); with them training uses no frame gains and no gain maps.
 import Foundation
@@ -20,9 +22,18 @@ import Foundation
 enum Photometric {
     static let NODES: [Int] = Array(stride(from: 0, to: 256, by: 16)) + [255]
     static let LT = 3.0, LC = 1.0, LR = 0.01, SUP_MIN = 20.0, HUBER = 0.1, GAUGE = 10.0
+    /// weight of the curves' gauge rows (mean of h over the frames = 0 at every node): a nearly hard constraint - only the differences
+    /// between frames are measured, and with a weak gauge flattening every curve at once satisfies every equation (light that changed
+    /// during the recording then drove most curves flat)
+    static let GAUGE_WEIGHT = 1e6
     static let STRIDE = 4, EDGE: UInt8 = 12, GATE: Float = 0.05, MIN_BIN = 20, MIN_VISIBLE = 500, MIN_SHARE: Float = 0.15
     static let GAPS = [1, 2, 4, 8, 16], LOOPS = 4, LOOP_DT = 2.0, LOOP_OVERLAP: Float = 0.3, LOOP_PROBES = 300
     static let CHROMA_MIN = 200, CHROMA_SMOOTH = 0.3, RADIAL_MAX: Float = 0.15
+    /// color offsets: weak prior towards 0 (0.3 of an average pair) and a cap - real casts are a few percent
+    static let CHROMA_PRIOR = 0.3, CHROMA_MAX = 0.05
+    /// reliability check: more than FLAT_SHARE of the frames with a curve flat over more than FLAT_CODES codes in FLAT_FROM..<FLAT_TO
+    /// -> no calibration
+    static let FLAT_FROM = 16, FLAT_TO = 240, FLAT_CODES = 24, FLAT_SHARE = 0.1
     static let JPEG_QUALITY = 95
 
     /// session/photometric.json: per frame (session order) the tone curve as log2 luminance per code, the typical curve, the per-frame
@@ -45,6 +56,7 @@ enum Photometric {
         let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: files.sessionIndex)))
         let W = index.tex[0], H = index.tex[1], NF = index.images.count, names = index.images.map { String($0.name.dropLast(4)) }
         let K = index.K.map(Float.init), times = index.images.map(\.t)
+        let recording = index.images.map { Recordings.number($0.src) }   // neighbours in time and time smoothness only within one recording
         let cams: [(R: [Float], C: [Float])] = index.images.map { im in
             let m = im.c2w.map(Float.init); return ([m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]], [m[3], m[7], m[11]])
         }
@@ -65,7 +77,7 @@ enum Photometric {
         let geo = Geo(W: W, H: H, K: K, cams: cams, depth: depth)
         var perFrame = [FrameResult](repeating: FrameResult(), count: NF)
         DispatchQueue.concurrentPerform(iterations: NF) { i in
-            let r = pairsOf(i, geo, tex: tex, gray: gray, grad: grad, times: times, NF: NF)
+            let r = pairsOf(i, geo, tex: tex, gray: gray, grad: grad, times: times, recording: recording, NF: NF)
             lock.withLock { perFrame[i] = r }
         }
         let eqs = perFrame.flatMap(\.curve), chromaPairs = perFrame.flatMap(\.chroma)
@@ -94,13 +106,13 @@ enum Photometric {
         // data rows: residual multiplied by √n / mean √n (weight on the squared residual: its square), as validated (tonegt/calib_depth.py)
         let nData = A.rows, meanW = A.w.reduce(0, +) / Double(max(nData, 1))
         for r in 0..<nData { A.w[r] = (A.w[r] / meanW) * (A.w[r] / meanW) }
-        for k in 0..<max(NF - 1, 0) { for n in 0..<NN { A.add([k * NN + n, (k + 1) * NN + n], [LT, -LT], 0, 1) } }
+        for k in 0..<max(NF - 1, 0) where recording[k] == recording[k + 1] { for n in 0..<NN { A.add([k * NN + n, (k + 1) * NN + n], [LT, -LT], 0, 1) } }
         for k in 0..<NF { for n in 0..<NN { let wr = max(0, 1 - support[k * NN + n] / SUP_MIN); if wr > 0 { A.add([k * NN + n], [wr], 0, 1) } } }
         for k in 0..<NF {
             for n in 1..<(NN - 1) { A.add([k * NN + n - 1, k * NN + n, k * NN + n + 1], [LC, -2 * LC, LC], 0, 1) }
             for n in 0..<NN { A.add([k * NN + n], [LR], 0, 1) }
         }
-        for n in 0..<NN { A.add((0..<NF).map { $0 * NN + n }, [Double](repeating: GAUGE / Double(NF), count: NF), 0, 1) }
+        for n in 0..<NN { A.add((0..<NF).map { $0 * NN + n }, [Double](repeating: GAUGE / Double(NF), count: NF), 0, GAUGE_WEIGHT) }
         let w0 = A.w; var x = [Double](repeating: 0, count: NF * NN), residual = [Double]()
         for _ in 0..<4 {                                                       // Huber IRLS on the data rows
             x = A.solve(start: x)
@@ -112,6 +124,13 @@ enum Photometric {
             var g = (0..<256).map { c -> Double in let (i0, f) = basis(Double(c)); return g0[c] + x[k * NN + i0] * (1 - f) + x[k * NN + i0 + 1] * f }
             for c in 1..<256 { g[c] = max(g[c], g[c - 1]) }                    // monotone: a higher code never means less light
             curves[k] = g.map(Float.init)
+        }
+        // reliability: a curve that stays flat over many codes means the data could not pin it - then the frames are left as they are
+        // (gains in training)
+        let flatFrames = curves.filter { g in (FLAT_FROM..<FLAT_TO).filter { g[$0 + 1] - g[$0] < 1e-6 }.count > FLAT_CODES }.count
+        if Double(flatFrames) > FLAT_SHARE * Double(NF) {
+            print(String(format: "calibration unreliable: %d of %d frame curves flat over more than %d codes - frames not calibrated (training uses frame gains)", flatFrames, NF, FLAT_CODES))
+            return
         }
         let typical = (0..<256).map { c in median(curves.map { $0[c] }) }
         let absRes = residual.map(abs).sorted(), shift = curves.map { $0[160] - typical[160] }.sorted()
@@ -127,9 +146,10 @@ enum Photometric {
                 var C = Sparse(cols: NF)
                 for p in chromaPairs { C.add([p.i, p.j], [1, -1], Double(p.d[ch]), Double(p.w * p.w)) }      // weights on squared residuals
                 C.add(Array(0..<NF), [Double](repeating: GAUGE / Double(NF), count: NF), 0, meanCW * meanCW)
-                for k in 0..<max(NF - 1, 0) { C.add([k, k + 1], [1, -1], 0, (CHROMA_SMOOTH * meanCW) * (CHROMA_SMOOTH * meanCW)) }
+                for k in 0..<NF { C.add([k], [1], 0, (CHROMA_PRIOR * meanCW) * (CHROMA_PRIOR * meanCW)) }   // pulled to 0 where pairs are few
+                for k in 0..<max(NF - 1, 0) where recording[k] == recording[k + 1] { C.add([k, k + 1], [1, -1], 0, (CHROMA_SMOOTH * meanCW) * (CHROMA_SMOOTH * meanCW)) }
                 let off = C.solve(start: [Double](repeating: 0, count: NF))
-                for k in 0..<NF { chroma[k][ch] = Float(off[k]) }
+                for k in 0..<NF { chroma[k][ch] = Float(min(max(off[k], -CHROMA_MAX), CHROMA_MAX)) }
                 var sxy = 0.0, sxx = 0.0
                 for p in chromaPairs { sxy += Double(p.sxy[ch]) - Double(chroma[p.i][ch] - chroma[p.j][ch]) * Double(p.sx[ch]); sxx += Double(p.sxx[ch]) }
                 radial[ch] = Float(sxx > 0 ? sxy / sxx : 0)
@@ -195,7 +215,7 @@ enum Photometric {
     struct Geo { let W, H: Int; let K: [Float]; let cams: [(R: [Float], C: [Float])]; let depth: [[Float]?] }
 
     /// Equations and color pairs of frame i with its later neighbours and revisits.
-    static func pairsOf(_ i: Int, _ g: Geo, tex: [[UInt8]], gray: [[UInt8]], grad: [[UInt8]], times: [Double], NF: Int) -> FrameResult {
+    static func pairsOf(_ i: Int, _ g: Geo, tex: [[UInt8]], gray: [[UInt8]], grad: [[UInt8]], times: [Double], recording: [Int], NF: Int) -> FrameResult {
         var out = FrameResult()
         guard let zi = g.depth[i], !gray[i].isEmpty else { return out }
         let W = g.W, H = g.H, fx = g.K[0], fy = g.K[1], cx = g.K[2], cy = g.K[3], R = g.cams[i].R, C = g.cams[i].C
@@ -208,7 +228,7 @@ enum Photometric {
             X += [C[0] + R[0] * rx + R[1] * ry + R[2] * z, C[1] + R[3] * rx + R[4] * ry + R[5] * z, C[2] + R[6] * rx + R[7] * ry + R[8] * z]; px.append(p)
         } }
         let n = px.count; guard n > 0 else { return out }
-        var js = GAPS.map { i + $0 }.filter { $0 < NF }
+        var js = GAPS.map { i + $0 }.filter { $0 < NF && recording[$0] == recording[i] }
         var rng = SplitMix(UInt64(i) &* 0x9E3779B97F4A7C15 &+ 1)
         let probes = rng.distinct(n, min(LOOP_PROBES, n))
         var candidates = [Int]()

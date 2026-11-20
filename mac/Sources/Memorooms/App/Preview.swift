@@ -106,6 +106,13 @@ import SwiftUI
     }
     /// Space: ghost mode on - moving freely everywhere (no walking, no collisions) / off - walking when the ground is right below the
     /// feet, otherwise flying where you are.
+    /// B: automatic white balance and exposure (from the current view, like a camera's) on / off.
+    func toggleAutoAdjust() {
+        guard let live else { return }
+        live.autoAdjust.toggle(); render()
+        showFlyHint(live.autoAdjust ? "Automatic white balance and exposure on (B: off)" : "Automatic white balance and exposure off (B: on)")
+    }
+
     func toggleThroughWalls() {
         let fromWall = !throughWalls && (flyHint == Self.WALL_HINT || flyHint == Self.FLOOR_HINT)   // went through after the obstacle bubble: how to go back
         throughWalls.toggle()
@@ -292,6 +299,7 @@ import SwiftUI
             commandBuffer.present(drawable)
         }) ?? 0
         let ms = Date().timeIntervalSince(t0) * 1000
+        if renderer.adjustAdapting { needsRender = true }                        // white balance / exposure still moving to the view's
         if Date().timeIntervalSince(infoTime) > 0.25 || !needsRender {
             infoTime = Date()
             info = String(format: "%d gaussians (%d visible) · %d×%d · %.1f ms", model.n, visible, W, H, ms)
@@ -508,6 +516,7 @@ struct InputCatcher: NSViewRepresentable {
                 guard down, !event.isARepeat else { return event }
                 switch event.keyCode {
                 case 49: MainActor.assumeIsolated { preview.toggleThroughWalls() }                       // Space: through walls on / off
+                case 11: MainActor.assumeIsolated { preview.toggleAutoAdjust() }                         // B: automatic white balance and exposure on / off
                 default: return event
                 }
                 view.onInput?(); return nil

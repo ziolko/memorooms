@@ -223,8 +223,14 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                              gravity: gravity, exposure: base.exposure, iso: base.iso, whiteBalance: base.wb,
                              lidar: base.hasLidar ? "recorded" : Self.lidarNote, lidarToCamera: base.lidarToCamera,
                              lidarToCameraFrom: base.lidarToCameraFrom, intrinsics: intrinsicsStatus, depthFrames: depthFrames, frames: frames,
-                             toneMapping: toneMapping, flicker: base.flicker)
+                             toneMapping: toneMapping, flicker: base.flicker, device: Self.deviceModel)
     }
+
+    /// Hardware model identifier of this iPhone (utsname.machine, e.g. "iPhone17,1").
+    static let deviceModel: String = {
+        var u = utsname(); uname(&u)
+        return withUnsafeBytes(of: &u.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }()
 
     /// While recording: every `snapshotEvery` s, recording.json and motion.json up to now (atomic replace), so a recording
     /// interrupted by an app kill keeps its metadata up to about the same point as its video (movie fragments, see makeWriter).

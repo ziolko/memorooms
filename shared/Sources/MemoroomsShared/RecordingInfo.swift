@@ -39,6 +39,7 @@ public struct RecordingInfo: Codable, Sendable {
         }
     }
 
+    public var device: String?                  // the iPhone's hardware model identifier (e.g. "iPhone17,1"; Pro models have LiDAR)
     public var camera: String?                  // "ultrawide" (0.5×) or "wide" (1×, when there is no 0.5×)
     public var width: Int?, height: Int?        // frames in sensor orientation
     public var rotation: Int?                   // display rotation (°, as in the file) from gravity at start
@@ -55,18 +56,19 @@ public struct RecordingInfo: Codable, Sendable {
 
     public init(camera: String, width: Int, height: Int, rotation: Int, gravity: [Double], exposure: Double, iso: Float, whiteBalance: [Float],
                 lidar: String, lidarToCamera: [Float]?, lidarToCameraFrom: String? = nil, intrinsics: String? = nil, depthFrames: Int, frames: [Frame],
-                toneMapping: String? = nil, flicker: String? = nil) {
-        self.camera = camera; self.width = width; self.height = height; self.rotation = rotation; self.gravity = gravity
+                toneMapping: String? = nil, flicker: String? = nil, device: String? = nil) {
+        self.device = device; self.camera = camera; self.width = width; self.height = height; self.rotation = rotation; self.gravity = gravity
         self.exposure = exposure; self.iso = Double(iso); self.whiteBalance = whiteBalance.map(Double.init)
         self.lidar = lidar; self.lidarToCamera = lidarToCamera?.map(Double.init); self.lidarToCameraFrom = lidarToCameraFrom
         self.intrinsics = intrinsics; self.depthFrames = depthFrames; self.frames = frames; self.toneMapping = toneMapping; self.flicker = flicker
     }
 
     enum CodingKeys: String, CodingKey {
-        case camera, width, height, rotation, gravity, exposure, iso, whiteBalance, toneMapping, flicker, lidar, lidarToCamera, lidarToCameraFrom, intrinsics, depthFrames, frames
+        case device, camera, width, height, rotation, gravity, exposure, iso, whiteBalance, toneMapping, flicker, lidar, lidarToCamera, lidarToCameraFrom, intrinsics, depthFrames, frames
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(device, forKey: .device)
         try c.encodeIfPresent(camera, forKey: .camera)
         try c.encodeIfPresent(width, forKey: .width)
         try c.encodeIfPresent(height, forKey: .height)
