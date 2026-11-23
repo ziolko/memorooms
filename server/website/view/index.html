@@ -9,7 +9,10 @@
 <link rel="icon" href="../favicon.png">
 <!--
   Viewer of a Memorooms memory in the browser: a SOG file (the app's splat format) rendered with the PlayCanvas engine (MIT license),
-  walked or flown through like in the Mac app's memory view (PlaceViewer). The splat comes from ?src=<url>, a file picked or dropped on the page.
+  walked or flown through like in the Mac app's memory view (PlaceViewer). The splat comes from a shared link (#<id>: the sharing
+  service, served by the same Worker as this page: server/) or a file picked or dropped on the page. On this machine only (localhost),
+  for development: ?api=<url> takes shared links from another service, ?src=<url> opens any file - not on the public site, where a
+  link must not show content that is not ours to take down.
 
   - Look: the app's memory view, dark: a top bar over a gradient (back link, the memory's name in the middle, "Ghost mode" while going
     through walls, the speed menu), the controls in a glass panel in the middle until the first drag or key, hints in the same glass.
@@ -838,12 +841,16 @@ window.addEventListener('drop', (e) => {
   if (file) openFile(file);
 });
 
-const params = new URLSearchParams(location.search), src = params.get('src');
+const SHARE_API = '';                                  // the sharing service: this page's own origin
+const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+const params = new URLSearchParams(location.search), sources = local ? params : new URLSearchParams(), shared = location.hash.slice(1);
+const src = /^[A-Za-z0-9_-]{22}$/.test(shared) ? `${sources.get('api') || SHARE_API}/s/${shared}` : sources.get('src');
 if (debug) window.viewerState = state;
 if (src) {
   progress(0, 'Downloading…');
-  fetchWithProgress(src).then((buffer) => open(buffer, decodeURIComponent(src.split('/').pop().split('?')[0]))).catch(fail);
+  fetchWithProgress(src).then((buffer) => open(buffer, shared ? 'Memory' : decodeURIComponent(src.split('/').pop().split('?')[0]))).catch(fail);
 } else show('start');
+window.addEventListener('hashchange', () => location.reload());
 </script>
 </body>
 </html>

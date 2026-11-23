@@ -1,0 +1,41 @@
+# memorooms.app: the website (static files in website/) and the sharing service, short-lived public links to splats (SOG files).
+# Local development: `npm run dev` (R2 and D1 simulated on this machine; DEV_SECRET from .dev.vars).
+name = "memorooms-share"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+routes = [{ pattern = "memorooms.app", custom_domain = true }]
+workers_dev = false                           # only on memorooms.app
+preview_urls = false
+
+# Paths that are files in website/ are served from there without running the Worker; the rest (/upload, /s/<id>) runs it.
+[assets]
+directory = "website"
+
+[vars]
+SHARING_OPEN = "false"                       # "true": signed-in users may upload (once reporting and the privacy policy are in place)
+VIEWER_URL = "https://memorooms.app/view/"   # links: <VIEWER_URL>#<id>
+MAX_FILE_BYTES = "104857600"                 # 100 MB per splat (also the Workers free plan's request body limit)
+STORE_CAP_BYTES = "7000000000"               # all splats together; the oldest are deleted after an upload that goes past it.
+                                             # R2's free 10 GB is per account: the peak (+ MAX_FILE_BYTES) and the bucket
+                                             # memorooms (models, samples: ~2.2 GB) stay under it.
+UPLOADS_PER_HOUR = "5"                       # per device, rolling hour
+GLOBAL_UPLOADS_PER_HOUR = "100"              # all devices together, rolling hour (failed attempts too)
+GLOBAL_BYTES_PER_HOUR = "2000000000"         # all devices together: 2 GB an hour (by Content-Length, failed attempts too)
+ALLOWED_ORIGIN = "https://memorooms.app"     # the only site whose pages may read downloads (the viewer)
+LIFETIME_SECONDS = "604800"                  # a link works for at most 7 days
+APPLE_CLIENT_ID = "com.memorooms.ios"        # Sign in with Apple: the app (identity tokens are for it)
+APPLE_TEAM_ID = "6J97B56MD7"                 # the developer team (client secret)
+# Secrets (`wrangler secret put`): APPLE_KEY_ID, APPLE_PRIVATE_KEY - the team's Sign in with Apple key (README)
+
+[[r2_buckets]]
+binding = "SPLATS"
+bucket_name = "memorooms-splats"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "memorooms-share"
+database_id = "0ec60f76-17cf-47c6-a52d-1c4d46b3708e"   # set to the real id after `wrangler d1 create memorooms-share`
+migrations_dir = "migrations"
+
+[triggers]
+crons = ["17 * * * *"]                        # hourly: expired splats, old upload records

@@ -76,15 +76,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ n: Notification) { MainActor.assumeIsolated { app?.job.stop() } }
     @objc func showLicenses(_ sender: Any?) { MainActor.assumeIsolated { LicensesWindow.show() } }
     @objc func openDiscord(_ sender: Any?) { NSWorkspace.shared.open(Brand.discord) }
+    /// Sharing's Sign in with Apple (Sharing.swift); shared links keep working until they expire.
+    @objc func logOutOfSharing(_ sender: Any?) { MainActor.assumeIsolated { Task { await Sharing.shared.logOut() } } }
     @objc func goBack(_ sender: Any?) { MainActor.assumeIsolated { app?.goBack() } }
     @objc func goForward(_ sender: Any?) { MainActor.assumeIsolated { app?.goForward() } }
-    /// Go › Back only away from the home screen, Forward only on it with a memory to return to.
+    /// Go › Back only away from the home screen, Forward only on it with a memory to return to; Log Out of Sharing only while signed in.
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         MainActor.assumeIsolated {
             guard let app else { return false }
             switch item.action {
             case #selector(goBack(_:)): return app.screen != .home
             case #selector(goForward(_:)): return app.canGoForward
+            case #selector(logOutOfSharing(_:)): item.isHidden = !Sharing.shared.hasAccount; return !item.isHidden
             default: return true
             }
         }
@@ -95,7 +98,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor func runGUI() -> Never {
     let application = NSApplication.shared, delegate = AppDelegate()
     application.setActivationPolicy(.regular); application.delegate = delegate
-    let menu = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()          // app menu: Hide (⌘H), Quit (⌘Q)
+    let menu = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()          // app menu: Log Out of Sharing (while signed in), Hide (⌘H), Quit (⌘Q)
+    appMenu.addItem(withTitle: "Log Out of Sharing", action: #selector(AppDelegate.logOutOfSharing(_:)), keyEquivalent: "").target = delegate
     appMenu.addItem(withTitle: "Hide \(Brand.name)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
     appMenu.addItem(withTitle: "Quit \(Brand.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     appItem.submenu = appMenu; menu.addItem(appItem)

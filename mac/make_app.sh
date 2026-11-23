@@ -53,7 +53,12 @@ cat > "$APP/Contents/Info.plist" <<PL
 </dict></plist>
 PL
 if [[ -n $ID ]]; then
-  codesign --force --options runtime --timestamp --entitlements Memorooms.entitlements --sign "$ID" "$APP"
+  # + Sign in with Apple (sharing): only with a certificate - the App Store signature brings the provisioning profile that allows it;
+  # an ad hoc app with it would not start (development uses the sharing service's DEV_SECRET instead: Sharing.swift)
+  ENTITLEMENTS="$(mktemp -d)/Memorooms.entitlements"
+  cp Memorooms.entitlements "$ENTITLEMENTS"
+  /usr/libexec/PlistBuddy -c "Add :com.apple.developer.applesignin array" -c "Add :com.apple.developer.applesignin:0 string Default" "$ENTITLEMENTS"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$ID" "$APP"
   codesign --verify --strict "$APP"
 else
   codesign --force --entitlements Memorooms.entitlements -s - "$APP"
