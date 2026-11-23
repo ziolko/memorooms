@@ -2,7 +2,7 @@
 // small limits so they can be hit): node test/share.test.mjs
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { generateKeyPairSync, sign, verify, createPublicKey } from 'node:crypto';
+import { generateKeyPairSync, sign, verify, createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 
 const PORT = 8799, BASE = `http://127.0.0.1:${PORT}`, SECRET = 'test-secret';
 const LIMITS = { MAX_FILE_BYTES: 3_000_000, STORE_CAP_BYTES: 2_500_000, UPLOADS_PER_HOUR: 3, GLOBAL_UPLOADS_PER_HOUR: 1000, GLOBAL_BYTES_PER_HOUR: 9_000_000, LIFETIME_SECONDS: 30,
-  ALLOWED_ORIGIN: 'https://viewer.example', SHARING_OPEN: 'true' };
+  ALLOWED_ORIGIN: 'https://viewer.example', SHARING_OPEN: 'true', VIEWER_URL: 'https://memorooms.app/m/' };   // over .dev.vars
 const state = mkdtempSync(join(tmpdir(), 'memorooms-share-'));
 const wrangler = join(import.meta.dirname, '..', 'node_modules', '.bin', 'wrangler');
 
@@ -173,7 +173,7 @@ try {
     assert.equal((await signIn(identityToken(user), 'good-back-for:leaving.user')).status, 200);
   });
 
-  await test('log out: that sign-in stops working; the last one takes the account (Apple access revoked), links stay', async () => {
+  await test('log out: that sign-in stops working; the last one takes the account record (no revocation at Apple), links stay', async () => {
     const user = { sub: 'logout.user' }, out = (token) => fetch(`${BASE}/session`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
     const one = (await (await signIn(identityToken(user), 'good-o1-for:logout.user')).json()).token;
     const two = (await (await signIn(identityToken(user), 'good-o2-for:logout.user')).json()).token;
@@ -184,7 +184,10 @@ try {
     assert.equal((await upAs(sog(10), two)).status, 201, 'the other sign-in still works');
     assert.equal(revoked.length, before, 'account kept while signed in elsewhere');
     assert.equal((await out(two)).status, 204);
-    assert.deepEqual(revoked.slice(before), ['refresh-good-o2-for:logout.user'], 'last sign-in: Apple access revoked');
+    assert.equal(revoked.length, before, 'no revocation at Apple (it would e-mail the user)');
+    const left = execFileSync(wrangler, ['d1', 'execute', 'DB', '--local', '--persist-to', state, '--json', '--command',
+      `SELECT COUNT(*) AS n FROM users WHERE id = '${createHash('sha256').update(user.sub).digest('hex')}'`], { env: { ...process.env, CI: '1' } });
+    assert.equal(JSON.parse(left)[0].results[0].n, 0, 'last sign-in: the account record is gone');
     assert.equal((await out(two)).status, 401);
     assert.equal((await get(shared.id)).status, 200, 'links stay until they expire');
   });
@@ -229,12 +232,47 @@ try {
   await test('upload, link, download (same bytes, CORS, expiry header)', async () => {
     first = await upOk(file, 'a');
     assert.match(first.id, /^[A-Za-z0-9_-]{22}$/);
-    assert.equal(first.url, `https://memorooms.app/view/#${first.id}`);
+    assert.equal(first.url, `https://memorooms.app/m/${first.id}`);
     const r = await get(first.id);
     assert.equal(r.status, 200);
     assert.equal(r.headers.get('access-control-allow-origin'), LIMITS.ALLOWED_ORIGIN);
     assert.equal(Number(r.headers.get('x-memorooms-expires')), first.expires);
     assert.ok(Buffer.from(await r.arrayBuffer()).equals(file));
+  });
+
+  await test('link page /m/<id>: the viewer with the title (escaped) and thumbnail for link previews; gone -> 404', async () => {
+    const own = await upOk(sog(10, { extras: { memorooms: { title: 'Kitchen <b>"2"</b> & co' } } }), 'page');
+    let r = await fetch(`${BASE}/m/${own.id}`), html = await r.text();
+    assert.equal(r.status, 200);
+    assert.match(html, /<canvas/, 'the viewer page');
+    assert.ok(html.includes('content="Kitchen &lt;b&gt;&quot;2&quot;&lt;/b&gt; &amp; co"'), 'og:title escaped');
+    assert.ok(html.includes('<title>Kitchen &lt;b&gt;"2"&lt;/b&gt; &amp; co – Memorooms</title>'), 'title escaped');
+    assert.ok(!html.includes('<b>"2"</b>'), 'no raw HTML from the upload');
+    assert.ok(!html.includes('og:image'), 'no thumbnail yet');
+    const put = (body, token) => fetch(`${BASE}/s/${own.id}/thumb.jpg`, { method: 'PUT', body, headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    // a JPEG-shaped file: start, an APP0 segment, a frame header (SOF0) of w × h, filler, end
+    const fakeJpeg = (w, h) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16]), Buffer.alloc(14, 1),
+      Buffer.from([0xff, 0xc0, 0, 17, 8, h >> 8, h & 255, w >> 8, w & 255, 3]), Buffer.alloc(9, 1), Buffer.alloc(1000, 3), Buffer.from([0xff, 0xd9])]);
+    const jpeg = fakeJpeg(1200, 630);
+    assert.equal((await put(jpeg)).status, 403, 'not the owner');
+    assert.equal((await put(Buffer.from('<svg onload=alert(1)>'), own.ownerToken)).status, 400, 'not a JPEG');
+    assert.equal((await put(Buffer.alloc(600 << 10, 0xff), own.ownerToken)).status, 413);
+    assert.equal((await put(fakeJpeg(4000, 3000), own.ownerToken)).status, 400, 'larger than a link preview');
+    assert.equal((await put(Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(100, 5), Buffer.from([0xff, 0xd9])]), own.ownerToken)).status, 400, 'no frame header');
+    assert.equal((await put(jpeg, own.ownerToken)).status, 204);
+    assert.equal((await put(jpeg, own.ownerToken)).status, 409, 'once per splat');
+    r = await fetch(`${BASE}/s/${own.id}/thumb.jpg`);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('content-type'), 'image/jpeg');
+    assert.ok(Buffer.from(await r.arrayBuffer()).equals(jpeg));
+    html = await (await fetch(`${BASE}/m/${own.id}`)).text();
+    assert.ok(html.includes(`property="og:image" content="https://memorooms.app/s/${own.id}/thumb.jpg"`));
+    assert.equal((await fetch(`${BASE}/s/${own.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${own.ownerToken}` } })).status, 204);
+    assert.equal((await fetch(`${BASE}/s/${own.id}/thumb.jpg`)).status, 404, 'thumbnail goes with the splat');
+    r = await fetch(`${BASE}/m/${own.id}`);
+    assert.equal(r.status, 404);
+    assert.ok(!(await r.text()).includes('og:title'));
+    assert.equal((await fetch(`${BASE}/m/not-an-id`)).status, 404);
   });
 
   await test('only the layout the app writes is kept (no room for other data)', async () => {

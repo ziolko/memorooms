@@ -118,6 +118,13 @@ struct NewBadge: View {
     }
 }
 
+/// Link badge on a memory shared with a link that still works (its Share panel: the link, Stop Sharing).
+struct SharedBadge: View {
+    var body: some View {
+        Image(systemName: "link").font(.caption.weight(.semibold)).padding(6).background(.regularMaterial, in: Circle())
+    }
+}
+
 /// “Sample” badge on a sample tile and on memories made from it (not our recording).
 struct SampleBadge: View {
     var body: some View {
@@ -386,6 +393,11 @@ struct PlaceCard: View {
                 .overlay(alignment: .topLeading) {
                     if place.isSample { SampleBadge().padding(8).help(place.sample.map { Samples.source($0.id).notOurs } ?? place.credit ?? "") }
                     else if place.notStarted && !busy && !queued { NewBadge().padding(8).help("Not made yet: open it to start it or add it to another memory") }
+                }
+                .overlay(alignment: .bottomLeading) {                         // shared with a link that still works (Sharing.swift)
+                    if let link = Sharing.links(place.dir).last {
+                        SharedBadge().padding(8).help("Shared with a link until \(link.expiryDate.formatted(date: .abbreviated, time: .shortened))")
+                    }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(fresh ? Color.accentColor : Color.primary.opacity(hovered ? 0.25 : 0.08), lineWidth: fresh ? 2 : 1))

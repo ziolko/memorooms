@@ -5,7 +5,8 @@
 //   POST   /auth/apple  JSON {identityToken, authorizationCode} from Sign in with Apple (apple.js)
 //                       200 {token}: the app keeps it (Keychain) and sends it as Authorization: Bearer <token> | 401 | 403 blocked
 //   DELETE /session     Bearer <token>: logs this app out (the token stops working); the last sign-in of an account takes the account
-//                       record with it and revokes Apple's access - its links stay until they expire -> 204 | 401
+//                       record with it (not Apple's access: revoking it makes Apple e-mail the user) - links stay until they expire
+//                       -> 204 | 401
 //   DELETE /account     Bearer <token>: the account, its sign-ins and its splats are deleted, Apple's access revoked -> 204 | 401
 //   POST   /auth/apple/notifications  from Apple (server-to-server, set in developer.apple.com): when a user stops using Sign in
 //                       with Apple for the app or deletes the Apple Account, the account is deleted the same way -> 200 | 400
@@ -15,6 +16,12 @@
 //                       | 503 sharing not open (SHARING_OPEN is not "true"; local development headers are let through)
 //   GET    /s/<id>      the file (CORS: ALLOWED_ORIGIN only), X-Memorooms-Expires: unix seconds | 404 gone or expired   (also HEAD)
 //   DELETE /s/<id>      Authorization: Bearer <ownerToken> -> 204 | 403 | 404
+//   PUT    /s/<id>/thumb.jpg  Bearer <ownerToken>; body: a JPEG of at most MAX_THUMB_BYTES and MAX_THUMB_SIDE pixels a side, once
+//                       per splat (writes are not free)
+//                       -> 204 | 400 | 403 | 404 | 409 already there | 413
+//   GET    /s/<id>/thumb.jpg  the thumbnail (link previews) | 404
+//   GET    /m/<id>      the link: the viewer page (website/view) with the memory's title and thumbnail for link previews (Open
+//                       Graph) | the same page with 404 when the splat is gone (it shows that)
 //
 // Limits, all over a rolling hour and counting attempts (also failed ones, by their Content-Length): UPLOADS_PER_HOUR per account
 // (an Apple ID: costly to make again), and for all accounts together GLOBAL_UPLOADS_PER_HOUR and GLOBAL_BYTES_PER_HOUR (the bound
@@ -29,7 +36,7 @@ import { verifyIdentityToken, verifyNotification, keyConfigured, exchangeCode, r
 // MAX_GAUSSIANS: above what the app trains (6 M), with room for larger seed splats; the viewer has to run on phones too
 const MAX_GAUSSIANS = 8_000_000, MAX_META_BYTES = 64 << 10;
 const ID = /^[A-Za-z0-9_-]{22}$/;
-const SESSIONS_PER_USER = 10, MAX_SIGN_IN_BYTES = 16 << 10;
+const SESSIONS_PER_USER = 10, MAX_SIGN_IN_BYTES = 16 << 10, MAX_THUMB_BYTES = 512 << 10, MAX_THUMB_SIDE = 1200, MAX_TITLE = 120;
 // splats deleted per query (D1 binds at most 100 values); expiry deletes at most EXPIRE_ROUNDS × DROP_CHUNK per run (the next run
 // goes on), keeping a run within the queries one invocation may make
 const DROP_CHUNK = 100, EXPIRE_ROUNDS = 20;
@@ -50,6 +57,11 @@ export default {
         if (request.method === 'GET' || request.method === 'HEAD') return await download(match[1], request, env);
         if (request.method === 'DELETE') return await remove(match[1], request, env);
       }
+      const thumb = path.match(/^\/s\/([A-Za-z0-9_-]{22})\/thumb\.jpg$/);
+      if (thumb && (request.method === 'GET' || request.method === 'HEAD')) return await getThumb(thumb[1], request, env);
+      if (thumb && request.method === 'PUT') return await putThumb(thumb[1], request, env);
+      const page = path.match(/^\/m\/([A-Za-z0-9_-]{22})$/);
+      if (page && (request.method === 'GET' || request.method === 'HEAD')) return await linkPage(page[1], request, env);
       return error(404, 'not found');
     } catch (e) {
       console.error(e);
@@ -165,13 +177,12 @@ async function logOut(request, env) {
   const token = (request.headers.get('Authorization') ?? '').replace(/^Bearer\s+/i, '');
   const user = await sessionUser(request, env);
   if (!user) return error(401, 'not signed in');
-  // the session, and the account record when no other sign-in is left (one statement each, in one batch)
-  const [, gone] = await env.DB.batch([
+  // the session, and the account record when no other sign-in is left (one statement each, in one batch). Apple's access stays:
+  // revoking it would make Apple e-mail the user that the app stopped using Sign in with Apple - for a log-out
+  await env.DB.batch([
     env.DB.prepare('DELETE FROM sessions WHERE hash = ?').bind(await sha256(token)),
-    env.DB.prepare('DELETE FROM users WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM sessions WHERE user = ?1) RETURNING refresh_token').bind(user)
+    env.DB.prepare('DELETE FROM users WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM sessions WHERE user = ?1)').bind(user)
   ]);
-  const row = gone.results[0];
-  if (row?.refresh_token && keyConfigured(env)) await revoke(env, row.refresh_token);
   return new Response(null, { status: 204 });
 }
 
@@ -243,26 +254,37 @@ async function upload(request, env) {
       : error(503, 'sharing is busy, try again later', { 'Retry-After': wait });
   }
 
+  // how long each part takes (Workers' clock moves on during I/O): logged for `wrangler tail`
+  const phases = [], started = Date.now();
+  let lap = started;
+  const mark = (name) => { const t2 = Date.now(); phases.push(`${name} ${t2 - lap} ms`); lap = t2; };
+  mark('checks and limits');
   const id = randomId(16), key = `s/${id}.sog`;
   const object = await env.SPLATS.put(key, request.body, { httpMetadata: { contentType: 'application/octet-stream' } });
+  mark('stored');
   if (object) await env.DB.prepare('UPDATE uploads SET size = ? WHERE rowid = ?').bind(object.size, attempt.row).run();
-  const problem = object?.size !== length ? 'upload incomplete' : await checkSog(env.SPLATS, key, length);
+  const checked = object?.size !== length ? { problem: 'upload incomplete' } : await checkSog(env.SPLATS, key, length);
+  const problem = checked.problem;
+  mark('checked');
   if (problem) {
     await env.SPLATS.delete(key);
     return error(400, problem);
   }
   const ownerToken = randomId(32);
-  await env.DB.prepare('INSERT INTO splats (id, size, created, uploader, owner) VALUES (?, ?, ?, ?, ?)')
-    .bind(id, length, t, who, await sha256(ownerToken)).run();
+  await env.DB.prepare('INSERT INTO splats (id, size, created, uploader, owner, title) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(id, length, t, who, await sha256(ownerToken), checked.title).run();
   // the account may have been deleted while the file was arriving (deleteUser removes the record first, then the splats): its
   // splat must not stay
   if (who.startsWith('user:') && !await env.DB.prepare('SELECT 1 AS u FROM users WHERE id = ?').bind(who.slice(5)).first()) {
     await drop(env, [id]);
     return error(401, 'not signed in');
   }
+  mark('recorded');
   try { await evict(env, id); } catch (e) { console.error('evict', e); }   // the upload is done either way; the next one evicts
+  mark('evicted');
+  console.log(`upload ${(length / 1e6).toFixed(1)} MB in ${Date.now() - started} ms: ${phases.join(', ')}`);
   const expires = t + num(env, 'LIFETIME_SECONDS');
-  return json(201, { id, url: `${env.VIEWER_URL}#${id}`, ownerToken, expires });
+  return json(201, { id, url: `${env.VIEWER_URL}${id}`, ownerToken, expires });
 }
 
 /** First in, first out: while all files together are over STORE_CAP_BYTES, the oldest ones except `keep` are deleted. */
@@ -281,11 +303,11 @@ async function evict(env, keep) {
   }
 }
 
-/** Deletes splats (at most DROP_CHUNK): files first (a record without its file is harmless, a file without its record would only
+/** Deletes splats (at most DROP_CHUNK) and their thumbnails: files first (a record without its file is harmless, a file without its record would only
  *  go by the bucket's lifecycle rule). One R2 call and one query. */
 async function drop(env, ids) {
   if (!ids.length) return;
-  await env.SPLATS.delete(ids.map((id) => `s/${id}.sog`));
+  await env.SPLATS.delete(ids.flatMap((id) => [`s/${id}.sog`, `t/${id}.jpg`]));
   await env.DB.prepare(`DELETE FROM splats WHERE id IN (${ids.map(() => '?').join(', ')})`).bind(...ids).run();
 }
 
@@ -321,6 +343,83 @@ async function remove(id, request, env) {
   return new Response(null, { status: 204 });
 }
 
+/** The splat's record while it is shared (not expired), else null. */
+async function liveSplat(env, id) {
+  const row = await env.DB.prepare('SELECT created, owner, title, thumb FROM splats WHERE id = ?').bind(id).first();
+  return row && row.created + num(env, 'LIFETIME_SECONDS') > now() ? row : null;
+}
+
+async function putThumb(id, request, env) {
+  const row = await liveSplat(env, id);
+  if (!row) return error(404, 'not found');
+  const token = (request.headers.get('Authorization') ?? '').replace(/^Bearer\s+/i, '');
+  if (!token || !same(await sha256(token), row.owner)) return error(403, 'not the owner');
+  if (row.thumb) return error(409, 'the thumbnail is already there');
+  const length = Number(request.headers.get('Content-Length'));
+  if (!Number.isInteger(length) || length <= 0 || !request.body) return error(411, 'Content-Length required');
+  if (length > MAX_THUMB_BYTES) return error(413, `thumbnail larger than ${MAX_THUMB_BYTES} bytes`);
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  // a JPEG (start and end of image markers) of a link preview's size: its frame header's width and height
+  const size = bytes.length === length && bytes[length - 2] === 0xff && bytes[length - 1] === 0xd9 ? jpegSize(bytes) : null;
+  if (!size) return error(400, 'a JPEG image expected');
+  if (size.w > MAX_THUMB_SIDE || size.h > MAX_THUMB_SIDE) return error(400, `at most ${MAX_THUMB_SIDE} pixels a side`);
+  await env.SPLATS.put(`t/${id}.jpg`, bytes, { httpMetadata: { contentType: 'image/jpeg' } });
+  await env.DB.prepare('UPDATE splats SET thumb = 1 WHERE id = ?').bind(id).run();
+  return new Response(null, { status: 204 });
+}
+
+/** Width and height of a JPEG from its first frame header (SOFn), or null when it isn't one. */
+function jpegSize(b) {
+  if (b[0] !== 0xff || b[1] !== 0xd8) return null;
+  for (let o = 2; o + 9 < b.length;) {
+    if (b[o] !== 0xff) return null;
+    const marker = b[o + 1], length = (b[o + 2] << 8) | b[o + 3];
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      const h = (b[o + 5] << 8) | b[o + 6], w = (b[o + 7] << 8) | b[o + 8];
+      return w > 0 && h > 0 ? { w, h } : null;
+    }
+    if (marker === 0xda || length < 2) return null;                  // image data before any frame header
+    o += 2 + length;
+  }
+  return null;
+}
+
+async function getThumb(id, request, env) {
+  const row = await liveSplat(env, id);
+  const object = row?.thumb ? (request.method === 'HEAD' ? await env.SPLATS.head(`t/${id}.jpg`) : await env.SPLATS.get(`t/${id}.jpg`)) : null;
+  if (!object) return error(404, 'not found');
+  return new Response(request.method === 'HEAD' ? null : object.body, { headers: {
+    'Content-Type': 'image/jpeg', 'Content-Length': String(object.size), 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=300'
+  } });
+}
+
+/** The viewer page for a link, with the memory's title and thumbnail in its head (Open Graph: messengers' link previews). The page
+ *  finds the id in its own path. Gone or expired: the same page, status 404, without them (the page tells). */
+async function linkPage(id, request, env) {
+  const page = await env.ASSETS.fetch(new Request(new URL('/view/', request.url)));
+  const row = await liveSplat(env, id);
+  const title = row?.title || 'A memory';
+  const tags = [['og:title', title], ['og:site_name', 'Memorooms'], ['og:type', 'website'], ['og:url', `${env.VIEWER_URL}${id}`],
+    ['og:description', 'Walk through this place in your browser.']];
+  if (row?.thumb) tags.push(['og:image', new URL(`/s/${id}/thumb.jpg`, env.VIEWER_URL).href], ['twitter:card', 'summary_large_image']);
+  const rewritten = new HTMLRewriter()
+    .on('head', { element(head) {
+      if (!row) return;
+      // the values come from uploads: escaped (escapeHtml) before they go into the page's HTML
+      for (const [property, content] of tags) {
+        head.append(`<meta property="${property}" content="${escapeHtml(content)}">`, { html: true });
+      }
+    } })
+    .on('title', { element(element) { if (row?.title) element.setInnerContent(`${row.title} – Memorooms`); } })
+    .transform(page);
+  return new Response(rewritten.body, {
+    status: row ? 200 : 404,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
+  });
+}
+
+const escapeHtml = (text) => text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // SOG check, from ranges of the stored file (it is not read whole). Shared files are written by the Memorooms app, so the check takes
 // exactly its layout (Zip.swift, SOG.swift) and nothing else; nothing is decompressed.
@@ -343,8 +442,14 @@ async function range(bucket, key, offset, length) {
 
 const MAX_DIR_BYTES = 4096, MAX_SH_PALETTE = 262144, SH_COEFFICIENTS = [0, 3, 8, 15];
 
-/** null when the stored file is a SOG written by the app, else what is wrong. */
+/** {title} when the stored file is a SOG written by the app (its memory's title, for link previews), else {problem}. */
 async function checkSog(bucket, key, size) {
+  const problem = await checkLayout(bucket, key, size);
+  return typeof problem === 'string' ? { problem } : problem;
+}
+
+/** The title when the file is a SOG written by the app, else what is wrong (a string). */
+async function checkLayout(bucket, key, size) {
   try {
     const tailLength = Math.min(size, 22 + MAX_DIR_BYTES), tailStart = size - tailLength;
     const tail = await range(bucket, key, tailStart, tailLength), tv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
@@ -412,7 +517,8 @@ async function checkSog(bucket, key, size) {
       if (tag(0) !== 'RIFF' || v.getUint32(4, true) + 8 !== e.size || tag(8) !== 'WEBP' || tag(12) !== 'VP8L' || b[20] !== 0x2f ||
           20 + chunk + (chunk & 1) !== e.size || !fits(w, h) || e.size > w * h * 4.5 + 4096) return `not a SOG file (${name})`;
     }
-    return null;
+    const title = meta.extras?.memorooms?.title;
+    return { title: typeof title === 'string' ? title.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, MAX_TITLE) : '' };
   } catch {
     return 'not a SOG file';
   }

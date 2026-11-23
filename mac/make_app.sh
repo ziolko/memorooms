@@ -1,16 +1,23 @@
 #!/bin/zsh
-# “Memorooms.app” bundle (a window on double-click, no Terminal): release build, executable + Info.plist, signature.
+# “Memorooms.app” bundle (a window on double-click, no Terminal): release build (DEBUG=1: debug), executable + Info.plist, signature.
 # Always sandboxed (Memorooms.entitlements; the same app as in the Mac App Store, uploaded by release.sh).
 #   ./make_app.sh   development build, ad hoc signature (this Mac only; a keychain certificate would ask for the password every time)
 # SIGN_ID=<identity> signs with a certificate instead (hardened runtime, timestamp); release.sh uses it.
+# DEBUG=1: debug build - only the changed files are compiled again (seconds instead of a minute for the whole module), for work on
+# the window; the code is still optimized per file (Package.swift), the pipeline somewhat slower. Not with SIGN_ID (releases).
 set -e
 cd "$(dirname "$0")"
 ID=${SIGN_ID:-}
-swift build -c release
+CONFIG=release
+if [[ -n ${DEBUG:-} ]]; then
+  [[ -z $ID ]] || { echo "DEBUG=1 is for development builds, not with SIGN_ID"; exit 1; }
+  CONFIG=debug
+fi
+swift build -c $CONFIG
 APP="Memorooms.app"
 rm -rf "$PWD/$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/Memorooms "$APP/Contents/MacOS/Memorooms"
+cp .build/$CONFIG/Memorooms "$APP/Contents/MacOS/Memorooms"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # from ../ios/tools/make_icon.swift --mac (the same icon as on the iPhone)
 cp -R Resources/Samples "$APP/Contents/Resources/"                   # Zip-NeRF sample thumbnails (Samples.swift)
 cp Resources/container-migration.plist "$APP/Contents/Resources/"   # sandbox: data from Application Support into the container (once)

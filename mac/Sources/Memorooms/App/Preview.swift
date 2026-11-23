@@ -307,6 +307,50 @@ import SwiftUI
     }
 }
 
+extension PreviewModel {
+    static let PREVIEW_W = 1200, PREVIEW_H = 630                              // link previews' usual size (Open Graph)
+
+    /// The picture for a shared link's preview: what a visitor sees first - the start pose, standing (walking eye height), white balance
+    /// and exposure for that view - as a JPEG, PREVIEW_W × PREVIEW_H; drawn off screen, the window's view and its state untouched.
+    /// nil before the memory is open.
+    func linkPreview() async -> Data? {
+        guard let live, let start = poses.first else { return nil }
+        var C = [start[3], start[7], start[11]]
+        let forward = [start[2], start[6], start[10]]
+        if let walker { C[1] = walker.feet(under: C) + eyeHeight }
+        let yaw = atan2(forward[0], forward[2]), pitch = asin(max(-1, min(1, forward[1])))
+        let f = [cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw)]
+        let r0 = [-f[2], 0, f[0]], rl = max((r0[0] * r0[0] + r0[2] * r0[2]).squareRoot(), 1e-9), right = r0.map { $0 / rl }
+        let down = [f[1] * right[2] - f[2] * right[1], f[2] * right[0] - f[0] * right[2], f[0] * right[1] - f[1] * right[0]]
+        let rows = right + down + f, W = Self.PREVIEW_W, H = Self.PREVIEW_H
+        let R = rows.map { Float($0) }
+        let t = (0..<3).map { i in Float(-(rows[3 * i] * C[0] + rows[3 * i + 1] * C[1] + rows[3 * i + 2] * C[2])) }
+        let fx = Float(recordingFocal * Double(W) / recordingWidth), K: [Float] = [fx, fx, Float(W) / 2, Float(H) / 2]
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: W, height: H, mipmapped: false)
+        descriptor.usage = [.shaderWrite, .shaderRead]; descriptor.storageMode = .shared
+        guard let tex = GPU.shared.dev.makeTexture(descriptor: descriptor) else { return nil }
+        // the completion handler goes on the command buffer before render commits it (Metal refuses one added later)
+        let drawn = await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
+            let started = (try? live.render(R: R, t: t, K: K, into: tex, still: true) { buffer in
+                buffer.addCompletedHandler { finished in done.resume(returning: finished.status == .completed) }
+            }) != nil
+            if !started { done.resume(returning: false) }
+        }
+        guard drawn else { return nil }
+        var pixels = [UInt8](repeating: 0, count: W * H * 4)
+        tex.getBytes(&pixels, bytesPerRow: W * 4, from: MTLRegionMake2D(0, 0, W, H), mipmapLevel: 0)
+        return pixels.withUnsafeMutableBytes { raw -> Data? in
+            guard let ctx = CGContext(data: raw.baseAddress, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),   // BGRA
+                  let image = ctx.makeImage() else { return nil }
+            let out = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
+            return CGImageDestinationFinalize(destination) ? out as Data : nil
+        }
+    }
+}
+
 /// Dumps the window texture to PNG after the command buffer completes (diagnostics: MEMOROOMS_SNAPSHOT=<file>).
 func snapshotTexture(_ tex: MTLTexture, _ commandBuffer: MTLCommandBuffer, _ path: String) {
     let W = tex.width, H = tex.height, buffer = GPU.shared.zeros(W * H * 4), blit = commandBuffer.makeBlitCommandEncoder()!
@@ -369,7 +413,7 @@ struct MetalView: NSViewRepresentable {
     func updateNSView(_ v: V, context: Context) {}
 }
 
-/// Walk through a finished place: full screen, top bar (back, name, show file), a controls hint that disappears after a moment.
+/// Walk through a finished place: full screen, top bar (back, name, share, show file), a controls hint that disappears after a moment.
 struct PlaceViewer: View {
     let place: Place
     let onBack: () -> Void
@@ -409,6 +453,7 @@ struct PlaceViewer: View {
                     }
                 } label: { Label(Self.speedText(preview.speed), systemImage: "hare") }
                     .menuStyle(.borderlessButton).fixedSize().help("Moving speed")
+                ShareButton(place: place, linkPreview: preview.linkPreview)   // a link to it for a web browser (ShareView.swift)
                 Button { place.showInFinder() } label: { Label("Show in Finder", systemImage: "folder") }
             }
             .overlay {                                                        // the name in the middle of the window, not of the free space: it stays put

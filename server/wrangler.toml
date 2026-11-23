@@ -7,13 +7,16 @@ routes = [{ pattern = "memorooms.app", custom_domain = true }]
 workers_dev = false                           # only on memorooms.app
 preview_urls = false
 
-# Paths that are files in website/ are served from there without running the Worker; the rest (/upload, /s/<id>) runs it.
+# Paths that are files in website/ are served from there without running the Worker; the rest (/upload, /s/<id>, /m/<id>) runs
+# it. ASSETS: the Worker reads the viewer page from there for /m/<id>.
 [assets]
 directory = "website"
+binding = "ASSETS"
 
 [vars]
-SHARING_OPEN = "false"                       # "true": signed-in users may upload (once reporting and the privacy policy are in place)
-VIEWER_URL = "https://memorooms.app/view/"   # links: <VIEWER_URL>#<id>
+SHARING_OPEN = "true"                        # signed-in users may upload ("false": closed). Only the app's Share button can sign in,
+                                             # so its App Store release waits for reporting and the privacy policy
+VIEWER_URL = "https://memorooms.app/m/"      # links: <VIEWER_URL><id> (the viewer page with the memory's title and thumbnail)
 MAX_FILE_BYTES = "104857600"                 # 100 MB per splat (also the Workers free plan's request body limit)
 STORE_CAP_BYTES = "7000000000"               # all splats together; the oldest are deleted after an upload that goes past it.
                                              # R2's free 10 GB is per account: the peak (+ MAX_FILE_BYTES) and the bucket

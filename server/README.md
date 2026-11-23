@@ -3,7 +3,7 @@
 One Cloudflare Worker serves both:
 - the website: static files in website/ (the home page, privacy/, the splat viewer view/); headers in website/_headers, files not
   served in website/.assetsignore;
-- short-lived public links to splats: the Mac app uploads a memory's SOG file, gets `https://memorooms.app/view/#<id>`, and anyone
+- short-lived public links to splats: the Mac app uploads a memory's SOG file, gets `https://memorooms.app/m/<id>`, and anyone
   with the link walks through it in the browser (website/view). src/worker.js, with the files in R2 and the records in D1
   (migrations/). Endpoints and limits: the header comment of src/worker.js; values: wrangler.toml `[vars]`.
 
@@ -16,7 +16,7 @@ One Cloudflare Worker serves both:
     npm test                           # end-to-end against a fresh local instance with small limits
 
 Uploading by hand: `curl -X POST --data-binary @memory.sog -H "X-Memorooms-Dev: <DEV_SECRET>" -H "X-Memorooms-Device: <any id>"
-http://127.0.0.1:8787/upload`; the viewer opens it with `http://127.0.0.1:8787/view/#<id>`.
+http://127.0.0.1:8787/upload`; the viewer opens it with `http://127.0.0.1:8787/m/<id>`.
 
 Uploads need an account: Sign in with Apple in the app (src/apple.js). The device headers are the development stand-in (local
 service, or an app built without the App Store signature - Sharing.swift) and work only while `DEV_SECRET` is set.
@@ -27,6 +27,7 @@ service, or an app built without the App Store signature - Sharing.swift) and wo
     npx wrangler r2 bucket create memorooms-splats
     npx wrangler d1 create memorooms-share          # the printed database_id goes into wrangler.toml
     npx wrangler r2 bucket lifecycle add memorooms-splats expire-shared-splats s/ --expire-days 8
+    npx wrangler r2 bucket lifecycle add memorooms-splats expire-shared-thumbnails t/ --expire-days 8
     npx wrangler d1 migrations apply DB --remote
     npx wrangler secret put APPLE_KEY_ID           # Sign in with Apple key (below)
     npx wrangler secret put APPLE_PRIVATE_KEY      # its .p8 file's contents
@@ -35,7 +36,7 @@ service, or an app built without the App Store signature - Sharing.swift) and wo
 Then the Worker's custom domain memorooms.app (the domain's DNS on Cloudflare; the viewer finds the service on its own origin).
 No DEV_SECRET in production.
 
-The lifecycle rule deletes any shared file a day after it expired, also one the Worker stored but never recorded (stopped in
+The lifecycle rules delete any shared file (s/) and thumbnail (t/) a day after it expired, also one the Worker stored but never recorded (stopped in
 between) - the Worker's own clean-up only sees recorded files.
 
 In the Cloudflare dashboard (memorooms.app → Security → WAF → Rate limiting rules; the free plan has one rule): requests whose

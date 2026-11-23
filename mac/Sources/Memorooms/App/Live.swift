@@ -31,9 +31,10 @@ final class LiveRender {
     }
 
     /// View (R row-major world -> camera, t, K = fx, fy, cx, cy) to a W×H texture; finish: additional encoding into the command buffer with to_tex (e.g. present).
-    /// Returns the number of visible gaussians.
+    /// still: a single picture (a link preview) - white balance and exposure for this view at once, the live view's (followed in
+    /// time) left as they are. Returns the number of visible gaussians.
     @discardableResult
-    func render(R: [Float], t: [Float], K: [Float], into tex: MTLTexture, finish: (MTLCommandBuffer) -> Void) throws -> Int {
+    func render(R: [Float], t: [Float], K: [Float], into tex: MTLTexture, still: Bool = false, finish: (MTLCommandBuffer) -> Void) throws -> Int {
         let W = tex.width, H = tex.height, n = m.n
         let campos = (0..<3).map { j in -(R[j] * t[0] + R[3 + j] * t[1] + R[6 + j] * t[2]) }
         let cp: [Float] = R + t + K + [Float(W), Float(H)] + campos
@@ -60,20 +61,21 @@ final class LiveRender {
             let imax = buf("imax", nt * 256 * 8), cam: [Float] = K + [Render.RANGE.0, Render.RANGE.1]
             g.batch { cb in g.run("fwd4", nt * 256, [m2, con, op, ft, pl, gidx, starts, counts, out, outz, T, ncon, Int32(tw), Int32(F), Float(1e-4), cam, imax], cmd: cb) }
         } else { memset(out.contents(), 0, nt * 256 * F * 4) }
-        adjust(out, tw: tw, W: W, H: H, F: F)
+        var gains = adjust(out, tw: tw, W: W, H: H, F: F, still: still)
         // tiles -> window texture (custom encoding: GPU.run cannot bind textures)
         let cb = g.q.makeCommandBuffer()!, e = cb.makeComputeCommandEncoder()!, p = g.pipeline("to_tex")
         e.setComputePipelineState(p); e.setBuffer(out, offset: 0, index: 0)
         var tw32 = Int32(tw), f32 = Int32(F); e.setBytes(&tw32, length: 4, index: 1); e.setBytes(&f32, length: 4, index: 2); e.setTexture(tex, index: 0)
-        var gains = SIMD4<Float>(wb[0] * exposure, wb[1] * exposure, wb[2] * exposure, 0); e.setBytes(&gains, length: 16, index: 3)
+        e.setBytes(&gains, length: 16, index: 3)
         e.dispatchThreads(MTLSize(width: W, height: H, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         e.endEncoding()
         finish(cb); cb.commit()
         return ns
     }
 
-    /// White balance gains and exposure for this view (on the rendered colors, sRGB-decoded) and the smoothed ones used for display.
-    private func adjust(_ out: MTLBuffer, tw: Int, W: Int, H: Int, F: Int) {
+    /// White balance gains and exposure for this view (on the rendered colors, sRGB-decoded) and the smoothed ones used for display;
+    /// the gains to draw with (still: this view's own, the smoothed ones untouched).
+    private func adjust(_ out: MTLBuffer, tw: Int, W: Int, H: Int, F: Int, still: Bool) -> SIMD4<Float> {
         var target: [Float] = [1, 1, 1], targetExposure: Float = 1
         if autoAdjust {
             let p = out.ptr(Float.self); var sum: [Double] = [0, 0, 0], n = 0, logSum = 0.0, wSum = 0.0
@@ -99,10 +101,12 @@ final class LiveRender {
                 targetExposure = pow(2, min(max(stops, -Self.EXPOSURE_MAX), Self.EXPOSURE_MAX))
             } else { targetExposure = exposure }
         }
+        if still { return SIMD4<Float>(target[0] * targetExposure, target[1] * targetExposure, target[2] * targetExposure, 0) }
         let now = Date(), dt = adjustTime.map { min(now.timeIntervalSince($0), 1.0 / 30) } ?? .infinity; adjustTime = now
         let a = Float(1 - exp(-dt / Self.WB_TAU)), ae = Float(1 - exp(-dt / Self.EXPOSURE_TAU))
         wb = (0..<3).map { wb[$0] * pow(target[$0] / wb[$0], a) }                 // in log space
         exposure *= pow(targetExposure / exposure, ae)
         adjustAdapting = (0..<3).contains { abs(log(wb[$0] / target[$0])) > 0.003 } || abs(log(exposure / targetExposure)) > 0.003
+        return SIMD4<Float>(wb[0] * exposure, wb[1] * exposure, wb[2] * exposure, 0)
     }
 }

@@ -25,6 +25,8 @@ func usage() -> Never {
       depth-cons <D>        step 9: consistent depth -> <D>/session/depth/da3c
       session <D>           step 5: training session -> <D>/session/{index.json, tex, frames, masks, points.json}
       convert <in> <out>    splat file (.ply or .sog) -> .sog or .ply, with the memory's metadata
+      share <file.sog> [thumb.jpg]  upload a copy without private metadata to the sharing service like the Share button, print the link
+                            (no sign-in sheet here: -ShareServer <url> -ShareDevSecret <DEV_SECRET of that service>)
     """)
     exit(2)
 }
@@ -134,6 +136,19 @@ do {
         let model = try Gaussians.load(args[2]), meta = Library.metaValues(args[2])
         if args[3].lowercased().hasSuffix(".sog") { try SOG.write(model, path: args[3], meta: meta) }
         else { try model.save(ply: args[3], comments: meta.sorted { $0.key < $1.key }.map { "memorooms.\($0.key) \($0.value)" }) }
+    case "share" where args.count >= 3:                                         // diagnostics: share a .sog like the Share button; no window, so
+        // no sign-in sheet - the development defaults ShareServer and ShareDevSecret, e.g. as arguments: -ShareServer <url> -ShareDevSecret <s>
+        let splat = args[2], dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("share-cli")
+        let picture = args.count > 3 && !args[3].hasPrefix("-") ? Sharing.previewJPEG(URL(fileURLWithPath: args[3])) : nil   // optional: the link preview's image
+        let link = try await Sharing.shared.share(splat: splat, title: URL(fileURLWithPath: splat).deletingPathExtension().lastPathComponent,
+                                                  preview: picture, dir: dir, over: nil) { _ in }
+        print(link.url, "- expires", link.expiryDate, "- owner token", link.ownerToken)
+    case "debug-link-preview" where args.count == 4:                            // a splat's link preview picture (PreviewModel.linkPreview) -> JPEG
+        let preview = PreviewModel(), splat = URL(fileURLWithPath: args[2])
+        preview.load(Place(dir: URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("link-preview"), title: "", created: Date(), file: splat))
+        while preview.live == nil && !preview.failed { try await Task.sleep(for: .milliseconds(100)) }
+        guard let jpeg = await preview.linkPreview() else { throw Fail("no link preview for \(args[2])") }
+        try jpeg.write(to: URL(fileURLWithPath: args[3]))
     case "debug-ply" where args.count == 4: try Gaussians(ply: args[2]).save(ply: args[3])   // read and write .ply (reader check: file unchanged)
     case "debug-webp-decode" where args.count == 4:                             // in.webp -> raw RGBA8; prints width, height, decoding time
         let data = try Data(contentsOf: URL(fileURLWithPath: args[2])), start = Date()

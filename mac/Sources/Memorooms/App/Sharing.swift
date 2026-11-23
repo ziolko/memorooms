@@ -1,10 +1,11 @@
 // Sharing a memory as a public link (the sharing service: ../server, memorooms.app): the account (Sign in with Apple), uploading a
-// memory's SOG file, deleting a shared link, logging out.
+// copy of the memory's SOG file (SOG.shareCopy: no private metadata), the memory's links (shared.json in its working folder, so the
+// memory view shows them and can stop them), logging out.
 //   Account: Sign in with Apple once (the system sheet; no name or e-mail asked), the service checks Apple's identity token and
 //   returns its own token, kept in the Keychain and sent with every upload. Apple's user id is kept too: when the user stops using
 //   Sign in with Apple for this app (System Settings) the token is dropped (credentialState / credentialRevokedNotification).
-//   Logging out ends the sign-in here and on the service; the last sign-in of an account takes the account with it there (and the
-//   app's Apple access) - shared links keep working until they expire.
+//   Logging out ends the sign-in here and on the service; the last sign-in of an account takes the account record with it there
+//   (Apple's access stays - revoking it makes Apple e-mail the user) - shared links keep working until they expire.
 //   Development (an app signed without a provisioning profile can't use Sign in with Apple): the defaults ShareServer (another
 //   service, e.g. http://127.0.0.1:8787 from `npm run dev`) and ShareDevSecret + ShareDevDevice (the service's DEV_SECRET) replace
 //   the account - e.g. `defaults write com.memorooms.ios ShareDevSecret <secret>` (sandboxed: the container's defaults).
@@ -33,7 +34,7 @@ struct SharedLink: Codable, Equatable {
             case .signInCancelled: "Sign in with Apple was cancelled."
             case .signInFailed(let why): "Sign in with Apple didn't work: \(why)"
             case .notSignedIn: "Sign in with Apple to share."
-            case .tooMany(let s): "You can share a few memories an hour. Try again in \(Sharing.minutes(s))."
+            case .tooMany(let s): "To keep sharing free, you can share only a few memories an hour. Try again in \(Sharing.minutes(s))."
             case .busy(let s): "Sharing is busy right now. Try again in \(Sharing.minutes(s))."
             case .closed: "Sharing isn't open yet."
             case .blocked: "This account can't share memories."
@@ -75,7 +76,11 @@ struct SharedLink: Codable, Equatable {
         if Keychain.read() != nil || devSecret != nil { signedIn = true; return }
         let request = ASAuthorizationAppleIDProvider().createRequest()
         request.requestedScopes = []                                                // no name, no e-mail
-        let credential = try await AppleSignIn(window: window).run(request)
+        try await signIn(with: try await AppleSignIn(window: window).run(request))
+    }
+
+    /// The service's sign-in for a Sign in with Apple credential (from signIn(over:) or the Sign in with Apple button).
+    func signIn(with credential: ASAuthorizationAppleIDCredential) async throws {
         guard let identity = credential.identityToken.flatMap({ String(data: $0, encoding: .utf8) }),
               let code = credential.authorizationCode.flatMap({ String(data: $0, encoding: .utf8) }) else {
             throw Failure.signInFailed("Apple returned no token.")
@@ -107,8 +112,70 @@ struct SharedLink: Codable, Equatable {
 
     // MARK: links
 
+    /// Whether a memory's splat can be shared: a .sog made by Memorooms (the service takes only the app's layout).
+    static func canShare(_ place: Place) -> Bool { place.supported && place.file?.pathExtension.lowercased() == "sog" }
+
+    /// Shares a memory: signed in (the Sign in with Apple sheet over `window` the first time), a copy without private metadata
+    /// uploaded (`progress`: 0...1 of the upload), the picture for link previews (`preview`: a JPEG, if any; a preview without an image
+    /// when that fails), the link kept with the memory (`dir`: its working folder).
+    func share(splat: String, title: String, preview: Data?, dir: URL, over window: NSWindow?, progress: @escaping @MainActor (Double) -> Void) async throws -> SharedLink {
+        try await signIn(over: window)
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("share-\(UUID().uuidString).sog")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try await Task.detached { try SOG.shareCopy(splat, title: title, to: copy) }.value
+        let link = try await upload(copy, progress: progress)
+        Self.saveLinks(Self.links(dir) + [link], dir: dir)
+        if let jpeg = preview {
+            var request = URLRequest(url: server.appendingPathComponent("s/\(link.id)/thumb.jpg"))
+            request.httpMethod = "PUT"
+            request.setValue("Bearer \(link.ownerToken)", forHTTPHeaderField: "Authorization")
+            request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+            _ = try? await URLSession.shared.upload(for: request, from: jpeg)
+        }
+        return link
+    }
+
+    /// An image file as a new JPEG for link previews (the `share` command's picture): at most 1200 px, without the original's
+    /// metadata (EXIF: camera, time, place); nil when it can't be read.
+    nonisolated static func previewJPEG(_ thumb: URL) -> Data? {
+        guard let source = CGImageSourceCreateWithURL(thumb as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceThumbnailMaxPixelSize: 1200, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary) else { return nil }
+        let out = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
+        return CGImageDestinationFinalize(destination) && out.length < 500_000 ? out as Data : nil
+    }
+
+    /// Stops a memory's link: deleted on the service (for everyone) and from the memory.
+    func stopSharing(_ link: SharedLink, dir: URL) async throws {
+        try await delete(link)
+        Self.saveLinks(Self.links(dir).filter { $0.id != link.id }, dir: dir)
+    }
+
+    /// The memory's links that haven't expired yet (shared.json in its working folder).
+    static func links(_ dir: URL) -> [SharedLink] {
+        let now = Int(Date().timeIntervalSince1970)
+        return ((try? Data(contentsOf: dir.appendingPathComponent("shared.json"))).flatMap { try? JSONDecoder().decode([SharedLink].self, from: $0) } ?? [])
+            .filter { $0.expires > now }
+    }
+    static func saveLinks(_ links: [SharedLink], dir: URL) {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(links).write(to: dir.appendingPathComponent("shared.json"), options: .atomic)
+    }
+    /// Forgets a link that is gone on the service (stopped elsewhere, or made room for newer ones).
+    static func forget(_ link: SharedLink, dir: URL) { saveLinks(links(dir).filter { $0.id != link.id }, dir: dir) }
+
+    /// Whether the service still has the link: true / false, nil when it can't be asked (offline).
+    func isLive(_ link: SharedLink) async -> Bool? {
+        var request = URLRequest(url: server.appendingPathComponent("s/\(link.id)"))
+        request.httpMethod = "HEAD"
+        guard let (_, response) = try? await URLSession.shared.data(for: request), let status = (response as? HTTPURLResponse)?.statusCode else { return nil }
+        return status == 200 ? true : status == 404 ? false : nil
+    }
+
     /// Uploads a SOG file written for sharing (the app's layout - the service takes nothing else); the link to it.
-    func upload(_ file: URL) async throws -> SharedLink {
+    func upload(_ file: URL, progress: @escaping @MainActor (Double) -> Void = { _ in }) async throws -> SharedLink {
         var request = URLRequest(url: server.appendingPathComponent("upload"))
         request.httpMethod = "POST"
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
@@ -120,7 +187,7 @@ struct SharedLink: Codable, Equatable {
         } else {
             throw Failure.notSignedIn
         }
-        let (data, response) = try await URLSession.shared.upload(for: request, fromFile: file)
+        let (data, response) = try await URLSession.shared.upload(for: request, fromFile: file, delegate: UploadProgress(progress))
         let http = response as? HTTPURLResponse, status = http?.statusCode ?? 0
         let retry = Int(http?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 3600
         switch status {
@@ -145,6 +212,17 @@ struct SharedLink: Codable, Equatable {
 
     private static func message(_ data: Data, _ status: Int) -> String {
         (try? JSONDecoder().decode([String: String].self, from: data))?["error"] ?? HTTPURLResponse.localizedString(forStatusCode: status)
+    }
+}
+
+/// Progress of an upload (bytes sent / all), reported on the main actor.
+private final class UploadProgress: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let report: @MainActor (Double) -> Void
+    init(_ report: @escaping @MainActor (Double) -> Void) { self.report = report }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+        guard totalBytesExpectedToSend > 0 else { return }
+        let fraction = Double(totalBytesSent) / Double(totalBytesExpectedToSend), report = self.report
+        Task { @MainActor in report(fraction) }
     }
 }
 

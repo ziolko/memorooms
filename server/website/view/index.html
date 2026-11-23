@@ -6,13 +6,13 @@
 <meta name="color-scheme" content="dark">
 <title>Memorooms</title>
 <meta name="robots" content="noindex">
-<link rel="icon" href="../favicon.png">
+<link rel="icon" href="/favicon.png">
 <!--
   Viewer of a Memorooms memory in the browser: a SOG file (the app's splat format) rendered with the PlayCanvas engine (MIT license),
-  walked or flown through like in the Mac app's memory view (PlaceViewer). The splat comes from a shared link (#<id>: the sharing
-  service, served by the same Worker as this page: server/) or a file picked or dropped on the page. On this machine only (localhost),
-  for development: ?api=<url> takes shared links from another service, ?src=<url> opens any file - not on the public site, where a
-  link must not show content that is not ours to take down.
+  walked or flown through like in the Mac app's memory view (PlaceViewer). The splat comes from a shared link, /m/<id> (the sharing
+  service, served by the same Worker as this page: server/); /view/ itself goes to the home page. On this machine only (localhost),
+  for development: /view/ opens a file picked or dropped on it, ?api=<url> takes shared links from another service, ?src=<url> opens
+  any file - not on the public site, where a link must not show content that is not ours to take down.
 
   - Look: the app's memory view, dark: a top bar over a gradient (back link, the memory's name in the middle, "Ghost mode" while going
     through walls, the speed menu), the controls in a glass panel in the middle until the first drag or key, hints in the same glass.
@@ -89,6 +89,9 @@
   .pill { display: inline-block; margin-top: 8px; padding: 6px 14px; border-radius: 999px; background: var(--accent); color: #fff; font-weight: 600; }
   #start.dragging { outline: 2px dashed var(--accent); outline-offset: -16px; }
   #info { position: fixed; left: 12px; bottom: max(10px, env(safe-area-inset-bottom)); color: var(--secondary); font-size: 11px; pointer-events: none; }
+  /* the splat's source and license (samples: credit required by the license); plain text - it comes from the file */
+  #credit { position: fixed; right: 12px; bottom: max(10px, env(safe-area-inset-bottom)); max-width: min(560px, calc(100% - 24px)); text-align: right;
+            color: var(--secondary); font-size: 11px; pointer-events: none; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7); }
 
   #joy { position: fixed; width: 120px; height: 120px; margin: -60px 0 0 -60px; border-radius: 50%; pointer-events: none; }
   #joy div { position: absolute; left: 50%; top: 50%; width: 48px; height: 48px; margin: -24px 0 0 -24px; border-radius: 50%; background: rgba(255, 255, 255, 0.85); }
@@ -132,6 +135,7 @@
 </div>
 <div id="hint" class="center glass fade out"><div class="item"><svg class="icon"><use id="hintIcon" href="#i-space"/></svg><span id="hintText"></span></div></div>
 <div id="info"></div>
+<div id="credit"></div>
 <div id="joy" class="glass hidden"><div></div></div>
 
 <div id="loading" class="message hidden"><div class="spinner"></div><div>Opening your memory…</div><div id="status" class="detail"></div></div>
@@ -143,7 +147,7 @@
 </div>
 
 <script type="module">
-import * as pc from './vendor/playcanvas-2.24.2.min.mjs';
+import * as pc from '/view/vendor/playcanvas-2.24.2.min.mjs';   // absolute: the page is also served at /m/<id>
 
 const $ = (id) => document.getElementById(id);
 const show = (id, on = true) => $(id).classList.toggle('hidden', !on);
@@ -729,6 +733,7 @@ async function open(buffer, name) {
   settleFrames = 120;                                                      // first frames: textures upload and the first sort
   const title = ours.title || name.replace(/\.sog$/i, '');
   $('name').textContent = title; document.title = `${title} – Memorooms`;
+  $('credit').textContent = typeof ours.credit === 'string' ? ours.credit.slice(0, 300) : '';
   show('loading', false); show('top');
   $('canvas').focus();
   showControls(true);
@@ -843,14 +848,16 @@ window.addEventListener('drop', (e) => {
 
 const SHARE_API = '';                                  // the sharing service: this page's own origin
 const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
-const params = new URLSearchParams(location.search), sources = local ? params : new URLSearchParams(), shared = location.hash.slice(1);
-const src = /^[A-Za-z0-9_-]{22}$/.test(shared) ? `${sources.get('api') || SHARE_API}/s/${shared}` : sources.get('src');
+// the link's id: /m/<id>
+const params = new URLSearchParams(location.search), sources = local ? params : new URLSearchParams();
+const shared = location.pathname.match(/^\/m\/([A-Za-z0-9_-]{22})$/)?.[1];
+const src = shared ? `${sources.get('api') || SHARE_API}/s/${shared}` : sources.get('src');
 if (debug) window.viewerState = state;
-if (src) {
+if (!shared && !local) location.replace('/');                              // /view/ on the public site: nothing to show
+else if (src) {
   progress(0, 'Downloading…');
   fetchWithProgress(src).then((buffer) => open(buffer, shared ? 'Memory' : decodeURIComponent(src.split('/').pop().split('?')[0]))).catch(fail);
-} else show('start');
-window.addEventListener('hashchange', () => location.reload());
+} else if (local) show('start');
 </script>
 </body>
 </html>

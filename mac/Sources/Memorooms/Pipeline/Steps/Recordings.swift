@@ -123,7 +123,7 @@ enum Recordings {
     /// Frames.stretched16x9, has a slightly other focal length than a 4:3 one), only when both lenses were recorded. Its bands - the
     /// reference's plus pixels with no source - in bandsPNG. Returns the frames.
     static func adopt(_ decoded: Frames.Video, from dir: String, number: Int, placeDir: String, reference video: Frames.Video) async throws -> [Frames.FrameRec] {
-        let fm = FileManager.default, files = PlaceFiles(placeDir), src = decoded.source, prefix = prefix(number), offset = offset(number)
+        let files = PlaceFiles(placeDir), src = decoded.source, prefix = prefix(number), offset = offset(number)
         guard decoded.width == video.width, decoded.height == video.height, decoded.up_cam == video.up_cam else {
             throw Fail("the recording \(src) has another frame format (\(decoded.width)×\(decoded.height)) than the first one (\(video.width)×\(video.height))")
         }
@@ -158,7 +158,7 @@ enum Recordings {
                     autoreleasepool {
                         let name = prefix + frames[i].file.dropFirst(2)          // f_00123.jpg -> <letter>_00123.jpg
                         do {
-                            if !resample { try fm.moveItem(atPath: from8.frame(frames[i].file), toPath: files.frame(name)); return }
+                            if !resample { try FileManager.default.moveItem(atPath: from8.frame(frames[i].file), toPath: files.frame(name)); return }
                             let im8 = try Image8.read(from8.frame(frames[i].file)); var out = Image8(w: im8.w, h: im8.h, c: 3)
                             for y in 0..<im8.h { for x in 0..<im8.w {
                                 let (sx, sy) = source(Double(x) + 0.5, Double(y) + 0.5); let u = sx - 0.5, v = sy - 0.5

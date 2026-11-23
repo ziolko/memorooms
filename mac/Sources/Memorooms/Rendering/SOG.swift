@@ -394,6 +394,26 @@ enum SOG {
         return out
     }
 
+    /// Metadata keys a shared copy keeps (shareCopy): what the web viewer uses - start pose, field of view, eye height - and the sample
+    /// credit (license attribution); title is set from the memory's name.
+    static let SHARED_KEYS = ["start", "fov", "eye", "credit"]
+
+    /// A copy of a .sog file to share as a public link (Sharing.swift): the textures as they are, meta.json with only SHARED_KEYS of the
+    /// memory's metadata and `title` - none of its ids, dates or recording names - written like `write` (the sharing service takes only
+    /// that layout). Splats in an older SOG version (other programs) can't be shared.
+    static func shareCopy(_ path: String, title: String, to out: URL) throws {
+        let zip = try Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped), entries = try Zip.entries(zip)
+        guard var json = try JSONSerialization.jsonObject(with: Zip.file(zip, "meta.json")) as? [String: Any] else { throw Fail("SOG: bad meta.json in \(path)") }
+        guard json["version"] as? Int == VERSION else { throw Fail("This splat was made by another program and can't be shared.") }
+        let ours = meta(path)
+        var shared = ["title": title]
+        for key in SHARED_KEYS { if let value = ours[key] { shared[key] = value } }
+        json["extras"] = ["memorooms": shared]; json["asset"] = ["generator": "Memorooms"]; json.removeValue(forKey: "comments")
+        let order = entries.sorted { $0.value.offset < $1.value.offset }.map(\.key).filter { $0 != "meta.json" }
+        let files = try order.map { ($0, try Zip.read(zip, entries[$0]!, name: $0)) } + [("meta.json", try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]))]
+        try Zip.write(files).write(to: out)
+    }
+
     /// Changes metadata keys of a .sog file (meta.json rewritten, textures copied as they are); the file is replaced via a copy next to it.
     static func setMeta(_ path: String, _ values: [String: String]) throws {
         let zip = try Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped), entries = try Zip.entries(zip)
