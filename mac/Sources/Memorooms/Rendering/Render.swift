@@ -18,6 +18,15 @@ final class Gaussians {
         means = gpu.buf(m); ls3 = gpu.buf(s3); quats = gpu.buf(q); opac = gpu.buf(op); dc = gpu.buf(c); rest = gpu.buf([Float(0)])
     }
 
+    /// Model from arrays with SH: rest (n, restK, 3) - coefficient-major, channel last.
+    init(n: Int, restK: Int, means m: [Float], ls3 s3: [Float], quats q: [Float], opac op: [Float], dc c: [Float], rest r: [Float]) {
+        self.n = n; deg = [3: 1, 8: 2, 15: 3][restK] ?? 0; self.restK = deg > 0 ? restK : 0; let gpu = GPU.shared
+        means = gpu.buf(m); ls3 = gpu.buf(s3); quats = gpu.buf(q); opac = gpu.buf(op); dc = gpu.buf(c); rest = gpu.buf(self.restK > 0 ? r : [Float(0)])
+    }
+
+    /// A splat file: .sog (SOG.swift) or a 3DGS .ply.
+    static func load(_ path: String) throws -> Gaussians { path.lowercased().hasSuffix(".sog") ? try SOG.read(path) : try Gaussians(ply: path) }
+
     /// Buffers for cap gaussians (once; densification then works in place, without allocations).
     func reserve(_ cap: Int) {
         let gpu = GPU.shared
@@ -87,7 +96,7 @@ final class Gaussians {
             }
         }
         let nc = props.count, dataStart = headerEnd.upperBound
-        guard n > 0, d.count - dataStart >= 4 * nc * n else { throw Fail("bad model file \(path)") }
+        guard n > 0, nc > 0, n <= (d.count - dataStart) / (4 * nc) else { throw Fail("bad model file \(path)") }   // no overflow: n from the file
         func col(_ name: String) throws -> Int { guard let i = props.firstIndex(of: name) else { throw Fail("missing field \(name) in \(path)") }; return i }
         let nRest = props.filter { $0.hasPrefix("f_rest_") }.count / 3
         let deg = [0: 0, 3: 1, 8: 2, 15: 3][nRest] ?? 0, restK = deg > 0 ? nRest : 0

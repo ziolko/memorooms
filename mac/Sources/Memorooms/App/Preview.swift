@@ -1,5 +1,5 @@
 // Splat preview in the window: rendered with the training path (LiveRender) directly into the MTKView texture when the camera changes (at most 60 times/s).
-// Starts from the pose of the recording's first frame (metadata in the PLY header, Library.swift; places from older versions: session/index.json); world y up, camera
+// Starts from the pose of the recording's first frame (metadata in the splat file, Library.swift; places from older versions: session/index.json); world y up, camera
 // as in OpenCV (x right, y down, z forward). Splats from other programs (without metadata) are not opened (AppModel.open).
 // Controls: drag - look around, W S / scroll wheel - forward and back horizontally (view direction without pitch), A D - sideways, Q E - down
 // and up in the world (always vertical; smooth while held; Shift is faster), Space - walk /
@@ -50,10 +50,10 @@ import SwiftUI
         let dir = place.dir.path
         loadQueue.async {
             var oldCameras = [[Double]]()                                      // old places without metadata: cameras for eye height
-            let gaussians = try? Gaussians(ply: splatPath)
+            let gaussians = try? Gaussians.load(splatPath)
             var renderer: LiveRender? = nil
             if let gaussians { renderer = try? LiveRender(gaussians) }
-            // starting pose, focal length, recording cameras: from the PLY header; old places - from the folder's session/index.json
+            // starting pose, focal length, recording cameras: from the splat's metadata; old places - from the folder's session/index.json
             var meta = Library.readHeaderMeta(splatPath)
             if meta.start == nil, let indexData = try? Data(contentsOf: URL(fileURLWithPath: PlaceFiles(dir).sessionIndex)),
                let index = try? JSONDecoder().decode(Session.Index.self, from: indexData), let firstImage = index.images.first {

@@ -13,7 +13,7 @@ enum Brand {
     static var imported: URL { places.deletingLastPathComponent().appendingPathComponent("Imported") }
 }
 
-/// Memory: its folder in the library (package: ~/Movies/Memorooms/<name>/ - recordings, <name>.ply; Library.swift) and working folder dir
+/// Memory: its folder in the library (package: ~/Movies/Memorooms/<name>/ - recordings, <name>.sog; Library.swift) and working folder dir
 /// (run, thumbnail, preview settings: Places/<id>; a splat from outside the app: Imported/<file>). file: the splat, once made.
 struct Place: Identifiable, Equatable {
     let dir: URL
@@ -38,7 +38,7 @@ struct Place: Identifiable, Equatable {
         return dir.deletingLastPathComponent().standardizedFileURL == Brand.places.standardizedFileURL   // its own working folder (not a copy's state)
             && Set(built) != Set(recordings)
     }
-    /// Splat: the library file; places from older versions not yet moved - splat/<name>.ply in the folder (Result).
+    /// Splat: the library file; not yet moved - the result in splat/ (Result).
     var splat: String { file?.path ?? Result.find(dir.path) ?? Result.path(dir.path) }
     /// Paths inside the working folder.
     var files: PlaceFiles { PlaceFiles(dir.path) }

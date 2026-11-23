@@ -8,7 +8,9 @@
 //     neighbours: the light may differ between them) and up to LOOPS frames far apart in time that see the same surface (they close the loops);
 //   - tone curves: g_k(code) = log2 luminance = g0(code) + h_k(code), h_k piecewise linear over NODES; equations g_i(code in i) =
 //     g_j(code in j) per 4-code bin (median, both directions); smoothness over time within a recording (LT) and codes (LC), nodes with little data pulled
-//     to the shared curve (SUP_MIN), mean of h over frames = 0 at every node (a nearly hard constraint, GAUGE_WEIGHT); Huber IRLS,
+//     to the shared curve (SUP_MIN), h_k = o_k + d_k with o_k the known level of the frame's recording (-log2 of its locked exposure
+//     time × ISO from recording.json, mean 0 over the frames; 0 when unknown) so that the priors pull towards that level and the
+//     recordings' different exposure needs no matching points, mean of h over frames = 0 at every node (a nearly hard constraint, GAUGE_WEIGHT); Huber IRLS,
 //     Jacobi-preconditioned CGLS;
 //   - color: per-frame offsets of log(R/G), log(B/G) from the pairs' median differences on bright surfaces (least squares, mean 0,
 //     weak smoothness over time, a prior towards 0, capped at ±CHROMA_MAX); color vignetting log(R/G), log(B/G) = k·r² from the same samples (r² normalized to the corner);
@@ -18,6 +20,7 @@
 // Writes <place>/session/photometric.json (curves, typical curve, color terms) and session/frames_cal/<frame>.jpg (training frames,
 // PhotoStream prefers them); with them training uses no frame gains and no gain maps.
 import Foundation
+import MemoroomsShared
 
 enum Photometric {
     static let NODES: [Int] = Array(stride(from: 0, to: 256, by: 16)) + [255]
@@ -40,6 +43,23 @@ enum Photometric {
     /// color offsets [log(R/G), log(B/G)] and the color vignetting k (r² normalized by cx² + cy² at the tex size).
     struct Saved: Codable {
         let names: [String]; let curves: [[Float]]; let typical: [Float]; let chroma: [[Float]]; let radial: [Float]; let texW: Int; let cx, cy, r2norm: Float
+    }
+
+    /// Known log2 level per frame: -log2(exposure time × ISO) of its recording's locked settings, minus the mean over the frames
+    /// (zeros when any recording lacks them: the curves then find the levels from the matched pixels alone).
+    static func exposureLevels(placeDir: String, recording: [Int]) -> [Double] {
+        let perRecording = Recordings.of(placeDir).map { video -> Double? in
+            let folder = (video as NSString).deletingLastPathComponent
+            guard let data = FileManager.default.contents(atPath: "\(folder)/\(RecordingInfo.fileName)"),
+                  let info = try? JSONDecoder().decode(RecordingInfo.self, from: data),
+                  let time = info.exposure, let iso = info.iso, time > 0, iso > 0 else { return nil }
+            return -log2(time * iso)
+        }
+        guard !perRecording.isEmpty, perRecording.allSatisfy({ $0 != nil }), recording.allSatisfy({ $0 < perRecording.count }) else {
+            return [Double](repeating: 0, count: recording.count)
+        }
+        let level = recording.map { perRecording[$0]! }, mean = level.reduce(0, +) / Double(max(level.count, 1))
+        return level.map { $0 - mean }
     }
 
     static func load(_ files: PlaceFiles) -> Saved? {
@@ -95,11 +115,13 @@ enum Photometric {
             return (i0, (cc - Double(NODES[i0])) / Double(NODES[i0 + 1] - NODES[i0]))
         }
         func g0At(_ c: Double) -> Double { let cc = min(max(c, 0), 255), i = min(Int(cc), 254), f = cc - Double(i); return g0[i] * (1 - f) + g0[i + 1] * f }
+        let level = exposureLevels(placeDir: placeDir, recording: recording)
+        if let lo = level.min(), let hi = level.max(), hi - lo > 0.01 { print(String(format: "recordings' exposure levels differ by %.2f stop (used as the curves' starting levels)", hi - lo)) }
         var A = Sparse(cols: NF * NN)
         var support = [Double](repeating: 0, count: NF * NN)
         for e in eqs {
             let (a0, fa) = basis(Double(e.ci)), (b0, fb) = basis(Double(e.cj))
-            A.add([e.i * NN + a0, e.i * NN + a0 + 1, e.j * NN + b0, e.j * NN + b0 + 1], [1 - fa, fa, -(1 - fb), -fb], g0At(Double(e.cj)) - g0At(Double(e.ci)), Double(e.w))
+            A.add([e.i * NN + a0, e.i * NN + a0 + 1, e.j * NN + b0, e.j * NN + b0 + 1], [1 - fa, fa, -(1 - fb), -fb], g0At(Double(e.cj)) - g0At(Double(e.ci)) - (level[e.i] - level[e.j]), Double(e.w))
             support[e.i * NN + a0] += Double(e.w) * (1 - fa); support[e.i * NN + a0 + 1] += Double(e.w) * fa
             support[e.j * NN + b0] += Double(e.w) * (1 - fb); support[e.j * NN + b0 + 1] += Double(e.w) * fb
         }
@@ -119,6 +141,7 @@ enum Photometric {
             residual = A.residuals(x, rows: nData)
             for r in 0..<nData { A.w[r] = w0[r] * min(1, HUBER / max(abs(residual[r]), 1e-9)) }
         }
+        for k in 0..<NF { for n in 0..<NN { x[k * NN + n] += level[k] } }   // h = o + d
         var curves = [[Float]](repeating: [], count: NF)
         for k in 0..<NF {
             var g = (0..<256).map { c -> Double in let (i0, f) = basis(Double(c)); return g0[c] + x[k * NN + i0] * (1 - f) + x[k * NN + i0 + 1] * f }

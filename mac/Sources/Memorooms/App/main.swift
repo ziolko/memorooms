@@ -20,10 +20,11 @@ func usage() -> Never {
       scale <D>             step 4: metric scale -> <D>/colmap/metric_scale.json
       depth <D>             step 7: DA3 depth + COLMAP points -> <D>/session/depth/da3p
       init <D>              step 10: initial splat + densification seeding -> <D>/splat/init.ply (training deletes it before saving the result)
-      train <D> [steps]     step 11: training from <D>/splat/init.ply -> <D>/splat/<place name>.ply (steps: 12 per frame, 4000..50000) or splat_<steps>.ply
+      train <D> [steps]     step 11: training from <D>/splat/init.ply -> <D>/splat/<place name>.sog (steps: 12 per frame, 4000..50000) or splat_<steps>.ply
       split <D>             step 8: pose assessment and split -> <D>/session/good_frames.json, split.json
       depth-cons <D>        step 9: consistent depth -> <D>/session/depth/da3c
       session <D>           step 5: training session -> <D>/session/{index.json, tex, frames, masks, points.json}
+      convert <in> <out>    splat file (.ply or .sog) -> .sog or .ply, with the memory's metadata
     """)
     exit(2)
 }
@@ -62,7 +63,7 @@ do {
     case Pipeline.Step.depth.command where args.count == 3: try Depth.run(placeDir: args[2])
     case Pipeline.Step.initSplat.command where args.count == 3: try Init.run(placeDir: args[2])
     case Pipeline.Step.train.command where args.count >= 3:                                         // train <D> [steps [output dir]]
-        // without a step count: derived from the frame count (Trainer.steps), result <place name>.ply
+        // without a step count: derived from the frame count (Trainer.steps), result <place name>.sog
         let placeDir = args[2]
         let hasStepCount = args.count > 3
         let trainer = try Trainer(placeDir: placeDir)
@@ -89,7 +90,7 @@ do {
     case "debug-jpeg" where args.count == 4: try Image8.read(args[2]).writeJPEG(args[3])   // read and write JPEG (ImageIO)
     case "debug-shrink" where args.count == 4: try Image8.read(args[2]).shrink(3).write(args[3])
     case "debug-render" where args.count == 7:                                  // model.ply index.json frame width output.f32 (rgb, A, D)
-        let model = try Gaussians(ply: args[2])
+        let model = try Gaussians.load(args[2])
         let index = try JSONDecoder().decode(Session.Index.self, from: Data(contentsOf: URL(fileURLWithPath: args[3])))
         let frame = index.images.first { $0.name.hasPrefix(args[4]) }!
         let W = Int(args[5])!, H = W * index.tex[1] / index.tex[0]
@@ -108,7 +109,7 @@ do {
         print(String(format: "render %d×%d: %.3f s; GPU kernels per render: ", W, H, secondsPerRender) + kernelTimes.joined(separator: ", "))
         try (out.rgb + out.A + out.D).withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: args[6])) }
     case "walk-stats" where args.count >= 3:                                   // model.ply [index.json]: occupancy grid and step from the first frame's pose (walk mode check)
-        let model = try Gaussians(ply: args[2]), gridStart = Date()
+        let model = try Gaussians.load(args[2]), gridStart = Date()
         let walker = Walker(means: model.meansHost(), opac: model.opacHost(), ls: model.lsHost())
         var start: [Double] = [0, 0, 0], yaw = 0.0                              // starting position and heading
         if args.count > 3,
@@ -129,7 +130,21 @@ do {
             }
             print(String(format: "  direction %3.0f°: free %.2f m, feet at the end %.2f m", angle * 180 / .pi, distance, feet))
         }
+    case "convert" where args.count == 4:                                       // splat file -> .sog or .ply, metadata kept (memorooms.* values)
+        let model = try Gaussians.load(args[2]), meta = Library.metaValues(args[2])
+        if args[3].lowercased().hasSuffix(".sog") { try SOG.write(model, path: args[3], meta: meta) }
+        else { try model.save(ply: args[3], comments: meta.sorted { $0.key < $1.key }.map { "memorooms.\($0.key) \($0.value)" }) }
     case "debug-ply" where args.count == 4: try Gaussians(ply: args[2]).save(ply: args[3])   // read and write .ply (reader check: file unchanged)
+    case "debug-webp-decode" where args.count == 4:                             // in.webp -> raw RGBA8; prints width, height, decoding time
+        let data = try Data(contentsOf: URL(fileURLWithPath: args[2])), start = Date()
+        let img = try WebP.decode(data)
+        print(img.width, img.height, String(format: "%.1f ms", Date().timeIntervalSince(start) * 1000))
+        try Data(img.rgba).write(to: URL(fileURLWithPath: args[3]))
+    case "debug-webp-encode" where args.count == 6:                             // raw RGBA8 w h -> lossless .webp; prints size, encoding time
+        let rgba = [UInt8](try Data(contentsOf: URL(fileURLWithPath: args[2]))), start = Date()
+        let data = try WebP.encodeLossless(rgba: rgba, width: Int(args[3])!, height: Int(args[4])!)
+        print(data.count, String(format: "%.1f ms", Date().timeIntervalSince(start) * 1000))
+        try data.write(to: URL(fileURLWithPath: args[5]))
     case "debug-photo" where args.count == 3:                                   // timing: decoding a 1920×1440 frame + downscaling to 1280×960
         var start = Date()
         var image = try Image8.read(args[2])

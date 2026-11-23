@@ -4,7 +4,7 @@
 // raster bwd4 -> opacity (sigmoid), features (color to the projection, position directly to the means), projection pbwd. Adam (eps 1e-15), position lr
 // decaying exponentially, quaternion normalization, thickness in [1e-4, longest axis]. Densification on the GPU (DensifyGPU.swift):
 // clone small / split large ones with mean gradient > GRAD_THR, prune transparent and oversized ones; SplitMix64 noise.
-// Saves <place>/splat/<place name>.ply (steps from the frame count) or splat_<step>.ply (steps given). Lens vignetting G(r) = 1 + a r² + b r⁴ (2 parameters shared by the recording, Adam on the
+// Saves <place>/splat/<place name>.sog (steps from the frame count) or splat_<step>.ply (steps given, lossless). Lens vignetting G(r) = 1 + a r² + b r⁴ (2 parameters shared by the recording, Adam on the
 // CPU) and the per-frame GX×GY gain map (gradient-free fit) multiply the render before the loss - the model keeps colors without vignetting
 // and without per-frame exposure. Flatness (PLANE_*) evens out smooth surfaces where the DA3 prior undulates.
 import Foundation
@@ -276,7 +276,7 @@ final class Trainer {
         return ti
     }
 
-    /// Training; result <out>/<name>.ply (name nil: splat_<steps>).
+    /// Training; result <out>/<name>.sog (name nil: <out>/splat_<steps>.ply).
     func run(steps: Int, out: String, name: String? = nil, comments: [String] = []) throws {
         let t0 = Date()
         if model.deg < Trainer.SH_DEG {                                         // SH degree 3 (new coefficients 0)
@@ -339,8 +339,10 @@ final class Trainer {
         }
         try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
         let file = name ?? "splat_\(String(format: "%05d", steps))"
-        if name != nil { try? FileManager.default.removeItem(atPath: seedPath) }   // pipeline run (result <place name>.ply): seed splat no longer needed - saves disk space
-        try model.save(ply: "\(out)/\(file).ply", comments: comments.isEmpty ? [] : comments + Library.eyeComment(Library.eye(model, placeDir: files.dir)))
+        if name != nil { try? FileManager.default.removeItem(atPath: seedPath) }   // pipeline run (result <place name>.sog): seed splat no longer needed - saves disk space
+        let meta = comments.isEmpty ? [] : comments + Library.eyeComment(Library.eye(model, placeDir: files.dir))
+        if name != nil { try SOG.write(model, path: "\(out)/\(file).sog", meta: Library.values(meta)) }   // the memory's splat, published as it is
+        else { try model.save(ply: "\(out)/\(file).ply", comments: meta) }    // experiments (splat_<steps>.ply): lossless
         print(String(format: "densification: %d times, avg %.3f s; vignetting a %.4f b %.4f (frame corner %.3f)", densN, densT / Double(max(densN, 1)), vig[0], vig[1], 1 + vig[0] + vig[1]))
         gpu.ktReport(steps: steps)
         if let ps = photoStream { print(String(format: "photo stream: preparing %.1f ms/frame, training waited %.1f ms/step", ps.prepTimes.reduce(0, +) / Double(steps) * 1000, ps.waited / Double(steps) * 1000)) }

@@ -99,7 +99,7 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
     }
 
     /// The list: memory packages (a working folder belongs to one package, Library.package(for:); copies of a package and packages from
-    /// another Mac - their own state in Imported/, like a file from someone else) and plain .ply files (other programs).
+    /// another Mac - their own state in Imported/, like a file from someone else) and plain .ply / .sog files (other programs).
     func reload() {
         let fileManager = FileManager.default
         func created(_ u: URL) -> Date { (try? fileManager.attributesOfItem(atPath: u.path)[.creationDate] as? Date) ?? Date() }
@@ -140,7 +140,7 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
                                  generated: meta.created, supported: meta.start != nil, credit: meta.credit))
             }
         }
-        for file in Library.plys() {                                         // from other programs (or a splat copied out of a package)
+        for file in Library.looseSplats() {                                         // from other programs (or a splat copied out of a package)
             let meta = Library.readHeaderMeta(file.path), stateDir = Brand.imported.appendingPathComponent(file.lastPathComponent)
             out.append(Place(dir: stateDir, title: file.deletingPathExtension().lastPathComponent, created: meta.recorded ?? meta.created ?? created(file), file: file,
                              generated: meta.created, supported: meta.start != nil, credit: meta.credit))

@@ -1,13 +1,15 @@
 // Library: ~/Movies/Memorooms (not in Documents: protected folder, macOS asks for permission).
 // - Memories: <name>/ - a folder (folder name = memory name) with its recordings - a folder each: a video with the iPhone app's files
-//   next to it (recording.json, motion.json, depth.bin), or a folder of photos (media) - and the splat <name>.ply once it is made. No
+//   next to it (recording.json, motion.json, depth.bin), or a folder of photos (media) - and the splat <name>.sog once it is made. No
 //   other file: what the splat was made from is in its header (recordings), its working folder's place.json points at the folder
 //   (package; a memory not made yet). A recording used by several memories is copied into each (a clone on the same volume: no extra
 //   space). Recordings added (in the app or in Finder): the splat's recordings differ from the folder's - the memory can be made again
-//   from all of them; the old splat stays until the new one replaces it.
-// - Splats from other programs: plain .ply files (shown, not opened).
+//   from all of them; the old splat stays until the new one replaces it. The splat is a .sog file (SOG.swift); training writes a .ply
+//   in the working folder, publish converts it.
+// - Splats from other programs: plain .ply or .sog files (shown, not opened).
 // Working data of a memory (pipeline run, thumbnail, preview settings) stays in ~/Library/Application Support/Memorooms/Places/<id>.
-// Preview metadata in the PLY header ("comment memorooms.<key> <value>" lines, other programs ignore them):
+// Preview metadata: in a .sog file meta.json extras {"memorooms": {<key>: <value>}}; in a .ply header (training results, older files)
+// "comment memorooms.<key> <value>" lines (other programs ignore both):
 //   id    - working folder (recording, thumbnail, preview settings)
 //   start - starting pose: c2w of the recording's first frame (12 numbers, 3×4 rows; world y up, camera as in OpenCV)
 //   fov   - focal length / recording image width (preview field of view)
@@ -137,24 +139,24 @@ enum Library {
     static func packages(_ claims: [String: String]) -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey])) ?? []).filter { u in
             !u.lastPathComponent.hasPrefix(".") && (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-                && (claims[u.standardizedFileURL.path] != nil || !plys(in: u).isEmpty || !recordings(in: u).isEmpty)
+                && (claims[u.standardizedFileURL.path] != nil || !splats(in: u).isEmpty || !recordings(in: u).isEmpty)
         }
     }
     /// A memory's folder opened from outside: one with a splat made by Memorooms.
-    static func isMemory(_ folder: URL) -> Bool { plys(in: folder).contains { readHeaderMeta($0.path).ours } }
-    /// The memory's splat: <name>.ply named like its folder. A folder renamed outside the app (Finder): its one .ply under the old name
+    static func isMemory(_ folder: URL) -> Bool { splats(in: folder).contains { readHeaderMeta($0.path).ours } }
+    /// The memory's splat: <name>.sog named like its folder. A folder renamed outside the app (Finder): its one .sog under the old name
     /// (the app's rename and publish name it like the folder again).
     static func splat(_ package: URL) -> URL {
         let own = splatURL(package)
         if FileManager.default.fileExists(atPath: own.path) { return own }
-        return plys(in: package).first ?? own
+        return splats(in: package).first ?? own
     }
-    /// Where the memory's splat belongs: <name>/<name>.ply.
-    static func splatURL(_ package: URL) -> URL { package.appendingPathComponent(title(package) + ".ply") }
-    /// .ply files directly in a memory's folder (not in its recordings).
-    static func plys(in package: URL) -> [URL] {
+    /// Where the memory's splat belongs: <name>/<name>.sog.
+    static func splatURL(_ package: URL) -> URL { package.appendingPathComponent(title(package) + ".sog") }
+    /// .sog files directly in a memory's folder (not in its recordings).
+    static func splats(in package: URL) -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(at: package, includingPropertiesForKeys: nil)) ?? [])
-            .filter { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension.lowercased() == "ply" }
+            .filter { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension.lowercased() == "sog" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
     static func title(_ package: URL) -> String { package.lastPathComponent }
@@ -173,24 +175,13 @@ enum Library {
 
     private static let endHeader = Data("end_header\n".utf8)
 
-    /// Metadata from the PLY header (reads only the header).
+    /// Metadata of a splat file (Meta) - reads only the PLY header, or the SOG archive's directory and meta.json.
     static func readHeaderMeta(_ path: String) -> Meta {
         var meta = Meta()
-        guard let file = FileHandle(forReadingAtPath: path) else { return meta }
-        defer { try? file.close() }
-        var head = Data()
-        while head.count < 16 << 20, let chunk = try? file.read(upToCount: 64 << 10), !chunk.isEmpty {
-            head.append(chunk)
-            if head.range(of: endHeader) != nil { break }
-        }
-        guard let headerEnd = head.range(of: endHeader) else { return meta }
-        let headerText = String(decoding: head[..<headerEnd.lowerBound], as: UTF8.self)
-        for line in headerText.split(separator: "\n") where line.hasPrefix("comment memorooms.") {
-            let keyAndValue = line.dropFirst("comment memorooms.".count).split(separator: " ", maxSplits: 1)
-            guard keyAndValue.count == 2 else { continue }
-            let value = String(keyAndValue[1]), numbers = value.split(separator: " ").compactMap { Double($0) }
-            switch keyAndValue[0] {
-            case "id": meta.id = value
+        for (key, value) in metaValues(path) {
+            let numbers = value.split(separator: " ").compactMap { Double($0) }
+            switch key {
+            case "id" where !value.contains("/") && !value.hasPrefix(".") && !value.isEmpty: meta.id = value   // a folder name in Places/, never a path
             case "start" where numbers.count == 12: meta.start = numbers
             case "fov" where numbers.count == 1: meta.fov = numbers[0]
             case "eye" where numbers.count == 1: meta.eye = numbers[0]
@@ -202,6 +193,30 @@ enum Library {
             }
         }
         return meta
+    }
+
+    /// The memorooms.<key> values of a splat file: .sog meta.json extras, otherwise the .ply header comments.
+    static func metaValues(_ path: String) -> [String: String] {
+        if path.lowercased().hasSuffix(".sog") { return SOG.meta(path) }
+        guard let file = FileHandle(forReadingAtPath: path) else { return [:] }
+        defer { try? file.close() }
+        var head = Data()
+        while head.count < 16 << 20, let chunk = try? file.read(upToCount: 64 << 10), !chunk.isEmpty {
+            head.append(chunk)
+            if head.range(of: endHeader) != nil { break }
+        }
+        guard let headerEnd = head.range(of: endHeader) else { return [:] }
+        return values(String(decoding: head[..<headerEnd.lowerBound], as: UTF8.self).split(separator: "\n").filter { $0.hasPrefix("comment ") }.map { String($0.dropFirst("comment ".count)) })
+    }
+
+    /// "memorooms.<key> <value>" lines as key -> value.
+    static func values(_ lines: [String]) -> [String: String] {
+        var out = [String: String]()
+        for line in lines where line.hasPrefix("memorooms.") {
+            let keyAndValue = line.dropFirst("memorooms.".count).split(separator: " ", maxSplits: 1)
+            if keyAndValue.count == 2 { out[String(keyAndValue[0])] = String(keyAndValue[1]) }
+        }
+        return out
     }
 
     /// Header comments for the memory from its working folder (from session/index.json); created - date the splat was generated.
@@ -287,15 +302,16 @@ enum Library {
         package(for: placeDir).map(splat).flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
     }
 
-    /// Plain .ply files in the library: splats from other programs.
-    static func plys() -> [URL] {
+    /// Plain .ply and .sog files in the library: splats from other programs (or copied out of a memory's folder).
+    static func looseSplats() -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.pathExtension.lowercased() == "ply" && !$0.lastPathComponent.hasPrefix(".") }
+            .filter { ["ply", "sog"].contains($0.pathExtension.lowercased()) && !$0.lastPathComponent.hasPrefix(".") }
     }
 
-    /// Training result from <place>/splat into the memory's package as <name>.ply, replacing an earlier one (a memory made again with another
-    /// recording). No package (a command line run): a new one named like the place (Result.name), made of the place's recordings. Header
-    /// with metadata already present (training) - move; result without metadata - copy with appended comments (streamed), then delete it.
+    /// Training result (<place>/splat: a .sog, or a .ply from an experiment or an older version - converted, then deleted) into the
+    /// memory's package as <name>.sog, replacing an earlier one (a memory made again with another recording). No package (a command line
+    /// run): a new one named like the place (Result.name), made of the place's recordings. Metadata: the result's own when training wrote
+    /// it, otherwise made from the working folder.
     @discardableResult static func publish(placeDir: String) throws -> URL? {
         guard let src = Result.find(placeDir) else { return nil }
         let fileManager = FileManager.default
@@ -305,23 +321,29 @@ enum Library {
             return package
         }()
         claim(URL(fileURLWithPath: placeDir, isDirectory: true), package)
-        let dst = splatURL(package), part = package.appendingPathComponent(".splat.ply.part")
-        if readHeaderMeta(src).id == URL(fileURLWithPath: placeDir).lastPathComponent {
-            try? fileManager.removeItem(at: part); try fileManager.moveItem(atPath: src, toPath: part.path)
+        let dst = splatURL(package), part = package.appendingPathComponent(".splat.sog.part"), isSOG = src.lowercased().hasSuffix(".sog")
+        let ownMeta = metaValues(src)["id"] == URL(fileURLWithPath: placeDir).lastPathComponent
+        func madeMeta(_ model: Gaussians?) -> [String: String] {               // result without metadata: made now (date: the file's)
+            let made = (try? fileManager.attributesOfItem(atPath: src)[.modificationDate] as? Date) ?? Date()
+            return values(comments(placeDir: placeDir, created: made) + eyeComment(model.flatMap { eye($0, placeDir: placeDir) }))
+        }
+        try? fileManager.removeItem(at: part)
+        if isSOG {
+            try fileManager.moveItem(atPath: src, toPath: part.path)
+            if !ownMeta { try SOG.setMeta(part.path, madeMeta(try? SOG.read(part.path))) }
         } else {
-            let made = (try? fileManager.attributesOfItem(atPath: src)[.modificationDate] as? Date) ?? Date()   // result without metadata: file modification date
-            let eyeHeight = (try? Gaussians(ply: src)).flatMap { eye($0, placeDir: placeDir) } // result without metadata: eye height from the loaded splat
-            try? fileManager.removeItem(at: part)
-            try addComments(src: src, dst: part.path, comments(placeDir: placeDir, created: made) + eyeComment(eyeHeight))
+            let model = try Gaussians(ply: src)
+            try SOG.write(model, path: part.path, meta: ownMeta ? metaValues(src) : madeMeta(model))
             try fileManager.removeItem(atPath: src)
         }
         if fileManager.fileExists(atPath: dst.path) { _ = try fileManager.replaceItemAt(dst, withItemAt: part) } else { try fileManager.moveItem(at: part, to: dst) }
-        for old in plys(in: package) where old.lastPathComponent != dst.lastPathComponent { try? fileManager.removeItem(at: old) }  // the previous splat under an older name
+        for old in splats(in: package) where old.lastPathComponent != dst.lastPathComponent { try? fileManager.removeItem(at: old) }  // the previous splat under an older name
         return dst
     }
 
     /// Changes memorooms.<key> comments in the file (old lines for these keys removed, new ones added); the file is rewritten via a copy next to it.
     static func setComments(_ path: String, _ values: [String: String]) throws {
+        if path.lowercased().hasSuffix(".sog") { try SOG.setMeta(path, values); return }
         guard let reader = FileHandle(forReadingAtPath: path) else { throw Fail("missing \(path)") }
         var head = Data()
         while let chunk = try reader.read(upToCount: 64 << 10), !chunk.isEmpty {

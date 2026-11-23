@@ -23,7 +23,8 @@ enum KernelTest {
          ("match", try Paths.kernel("match"), ["top2", "top2c"]),
          ("ransac", try Paths.kernel("ransac"), [Ransac.Kind.f.kernel, Ransac.Kind.h.kernel, Ransac.Kind.e.kernel]),
          ("ba", try Paths.kernel("ba"), ["lin", "mdl"]),
-         ("gp", try Paths.kernel("gp"), ["glin", "gds"])]
+         ("gp", try Paths.kernel("gp"), ["glin", "gds"]),
+         ("sog", try Paths.kernel("sog"), ["sog_nearest"])]
     }
 
     /// Kernels defined but deliberately not dispatched (library -> names).

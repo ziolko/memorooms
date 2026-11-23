@@ -387,8 +387,8 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     /// Camera settings for a new recording: the widest 4:3 format up to 1920 px at 30 fps, continuous autofocus on the frame center,
-    /// automatic exposure and white balance (lockCamera locks them once the picture settles; without this reset a later recording would
-    /// start from the previous recording's locked values), no video HDR, sRGB, no low-light boost, distortion correction.
+    /// automatic exposure and white balance (lockCamera locks the exposure once the picture settles and sets the fixed white balance;
+    /// without this reset a later recording would start from the previous recording's locked values), no video HDR, sRGB, no low-light boost, distortion correction.
     private func prepareCamera(_ cam: AVCaptureDevice) throws {
         let useLidar = Self.lidarWithUltraWide
         // 4:3 format with width <= 1920 (the largest), 30 fps; in a multi-camera session only formats that support it
@@ -511,7 +511,21 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     /// Whether recordings use the global tone curve; off leaves the camera's default local tone mapping (recording.json says which).
     static let globalToneMapping = true
 
-    /// Fixed focus and white balance, short exposure time (or the one the light check settled on), ISO set so brightness stays the
+    /// White balance of every recording, whatever the camera sees at the start: daylight, so a window comes out about neutral and
+    /// lamps warm. One fixed value keeps colors the same across recordings and times of day; an automatic balance taken from the
+    /// first view would let a warm lamp in that view turn every window strongly blue (and push the blue channel toward clipping).
+    /// The viewer adapts white balance to the current view.
+    static let whiteBalanceKelvin: Float = 5000
+
+    /// Device gains for whiteBalanceKelvin, scaled so the smallest is 1 and limited to maxWhiteBalanceGain (the allowed range).
+    private static func fixedWhiteBalance(_ device: AVCaptureDevice) -> AVCaptureDevice.WhiteBalanceGains {
+        let g = device.deviceWhiteBalanceGains(for: .init(temperature: whiteBalanceKelvin, tint: 0))
+        let low = min(g.redGain, g.greenGain, g.blueGain), maxGain = device.maxWhiteBalanceGain
+        func scaled(_ gain: Float) -> Float { min(max(gain / low, 1), maxGain) }
+        return .init(redGain: scaled(g.redGain), greenGain: scaled(g.greenGain), blueGain: scaled(g.blueGain))
+    }
+
+    /// Fixed focus and white balance (whiteBalanceKelvin), short exposure time (or the one the light check settled on), ISO set so brightness stays the
     /// same; when the camera confirms the new settings (completionHandler) the light check goes on, and recording starts after it.
     private func lockCamera() {
         guard phase == .preparing, let device = camera else { return }
@@ -534,9 +548,9 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             if lightStage == 0 { setFrameRate(device, Self.lightCheckRate) }
             let target = CMTimeClampToRange(exposure, range: allowedRange)
             let neededISO = isoNeeded(for: target), iso = min(max(neededISO, format.minISO), format.maxISO)
-            if device.isWhiteBalanceModeSupported(.locked) { device.whiteBalanceMode = .locked }
+            let wb = Self.fixedWhiteBalance(device)
+            if device.isWhiteBalanceModeSupported(.locked) { device.setWhiteBalanceModeLocked(with: wb, completionHandler: nil) }
             if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
-            let wb = device.deviceWhiteBalanceGains
             settings = (target.seconds, iso, [wb.redGain, wb.greenGain, wb.blueGain])
             locked = (target, iso, wb, device.lensPosition)
             lockDark = neededISO > format.maxISO
@@ -690,13 +704,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         DispatchQueue.main.async { [self] in
             guard let device = camera,
                   (try? device.lockForConfiguration()) != nil else { return }
-            if device.isWhiteBalanceModeSupported(.locked) {
-                // gains must be in 1...maxWhiteBalanceGain
-                let maxGain = device.maxWhiteBalanceGain
-                func clamped(_ gain: Float) -> Float { min(max(gain, 1), maxGain) }
-                device.setWhiteBalanceModeLocked(with: .init(redGain: clamped(target.wb.redGain), greenGain: clamped(target.wb.greenGain),
-                                                             blueGain: clamped(target.wb.blueGain)))
-            }
+            if device.isWhiteBalanceModeSupported(.locked) { device.setWhiteBalanceModeLocked(with: target.wb, completionHandler: nil) }
             if device.isLockingFocusWithCustomLensPositionSupported { device.setFocusModeLocked(lensPosition: target.lens) }
             Self.useGlobalToneMapping(device)                              // before the exposure mode (see useGlobalToneMapping)
             device.setExposureModeCustom(duration: target.duration, iso: target.iso, completionHandler: nil)

@@ -43,7 +43,7 @@ enum Pipeline {
             append(logPath, Data(line.utf8)); append(outPath, Data(line.utf8))
         }
         // step process arguments: sample - the sample video (only places with "sample" in place.json; Samples.swift); models - download
-        // models (only when missing; no marker - models are shared between places); init: splat/init.ply, train: splat/<name>.ply (init.ply deleted)
+        // models (only when missing; no marker - models are shared between places); init: splat/init.ply, train: splat/<name>.sog (init.ply deleted)
         func arguments(_ step: Step) -> [String] {
             switch step {
             case .models: [step.command]
@@ -204,7 +204,7 @@ enum Cleanup {
         (.train, ["video", "session/frames", "session/frames_cal", "session/tex", "session/masks", "session/depth", "session/init"]),
     ]
 
-    /// Deletes unneeded data; returns the number of bytes freed. Also: moves the training result (and old splat.ply, splat_10000.ply) to the library.
+    /// Deletes unneeded data; returns the number of bytes freed. Also: moves the training result to the library (Library.publish).
     @discardableResult static func run(_ placeDir: String) -> Int64 {
         let fm = FileManager.default, files = PlaceFiles(placeDir)
         if fm.fileExists(atPath: files.marker(.train)), Result.find(placeDir) != nil {   // finished result -> library ~/Movies/Memorooms (Library.publish)
@@ -237,7 +237,7 @@ enum Cleanup {
     }
 }
 
-/// Result file: <place>/splat/<place name>.ply - name as in the window (title from place.json, otherwise the folder name), "/" and ":" -> "-".
+/// Result file: <place>/splat/<place name>.sog - name as in the window (title from place.json, otherwise the folder name), "/" and ":" -> "-".
 enum Result {
     static func name(_ placeDir: String) -> String {
         let title = PlaceInfo.load(placeDir)?.title.trimmingCharacters(in: .whitespaces) ?? ""
@@ -245,14 +245,15 @@ enum Result {
         let fileName = displayName.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         return fileName == "init" ? "init place" : fileName                    // init.ply = initial splat
     }
-    static func path(_ placeDir: String) -> String { "\(PlaceFiles(placeDir).splatDir)/\(name(placeDir)).ply" }
-    /// Existing result: <name>.ply, otherwise the only other .ply in splat/ besides init.ply (old names: splat.ply, splat_10000.ply; a result
-    /// saved under the name from before a rename during the run) - Cleanup.run renames it to <name>.ply.
+    static func path(_ placeDir: String) -> String { "\(PlaceFiles(placeDir).splatDir)/\(name(placeDir)).sog" }
+    /// Existing result: <name>.sog, otherwise another .sog in splat/ (saved under the name from before a rename during the run), otherwise
+    /// a .ply besides init.ply (a command line run with a step count: splat_<steps>.ply; results of older versions) - Library.publish
+    /// takes either.
     static func find(_ placeDir: String) -> String? {
         if FileManager.default.fileExists(atPath: path(placeDir)) { return path(placeDir) }
         let splatDir = PlaceFiles(placeDir).splatDir
-        let splatFiles = (try? FileManager.default.contentsOfDirectory(atPath: splatDir)) ?? []
-        let otherPlys = splatFiles.filter { $0.hasSuffix(".ply") && $0 != "init.ply" }.sorted()
-        return otherPlys.first.map { "\(splatDir)/\($0)" }
+        let splatFiles = ((try? FileManager.default.contentsOfDirectory(atPath: splatDir)) ?? []).sorted()
+        let other = splatFiles.first { $0.hasSuffix(".sog") } ?? splatFiles.first { $0.hasSuffix(".ply") && $0 != "init.ply" }
+        return other.map { "\(splatDir)/\($0)" }
     }
 }
