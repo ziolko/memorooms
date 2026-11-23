@@ -14,3 +14,4 @@ ios/legacy-*.tar.gz
 mac/dist/
 # Python bytecode (model converters)
 __pycache__/
+/.claude/

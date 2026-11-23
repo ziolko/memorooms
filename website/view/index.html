@@ -1,0 +1,849 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Memorooms</title>
+<meta name="robots" content="noindex">
+<link rel="icon" href="../favicon.png">
+<!--
+  Viewer of a Memorooms memory in the browser: a SOG file (the app's splat format) rendered with the PlayCanvas engine (MIT license),
+  walked or flown through like in the Mac app's memory view (PlaceViewer). The splat comes from ?src=<url>, a file picked or dropped on the page.
+
+  - Look: the app's memory view, dark: a top bar over a gradient (back link, the memory's name in the middle, "Ghost mode" while going
+    through walls, the speed menu), the controls in a glass panel in the middle until the first drag or key, hints in the same glass.
+    Icons are drawn here after the app's SF Symbols (those may only be used in apps on Apple platforms); the ghost is the app's own.
+  - Start: the pose of the recording's first frame and its field of view (the memorooms metadata in meta.json `extras`); splats without
+    it start in the middle of their gaussians, flying.
+  - Movement: the app's walking model (Walker below, a port of Walk.swift): occupancy grid from the gaussians, eyes at the recorded
+    eye height above the ground, steps up to 0.25 m, only an obstacle at head height blocks; flying and going through walls (Space).
+    Touch: the left part of the screen is a joystick, the rest looks around; tapping the "go through it" hint goes through.
+  - Light: automatic white balance and exposure like the app's (LiveRender.adjust): a small grid of the half-resolution scene color is
+    read back from the GPU each frame, gray world on the mid-tones for the white balance, center-weighted log mean for the exposure;
+    the gains go to the camera frame's grading tint (per channel, in linear light, before the output encoding). B: on / off.
+  - Device: WebGPU where the browser has it - the splat's depth order is then sorted on the GPU every frame, like the app does -
+    otherwise WebGL 2 (sorted on the CPU in a worker, arriving a few frames late). ?gpu=webgl forces WebGL 2 (comparisons).
+-->
+<style>
+  :root { --text: #ffffff; --secondary: rgba(255, 255, 255, 0.6); --accent: #0a84ff; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: var(--text);
+    font: 13px/1.3 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+  a { color: inherit; text-decoration: none; }
+  svg.icon { width: 1.15em; height: 1.15em; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+  .hidden { display: none !important; }
+  /* the app's glass (.glassEffect, dark): translucent, blurred and brightened backdrop, a light rim */
+  .glass { background: rgba(60, 60, 64, 0.28); -webkit-backdrop-filter: blur(28px) saturate(1.8) brightness(1.05); backdrop-filter: blur(28px) saturate(1.8) brightness(1.05);
+    border: 0.5px solid rgba(255, 255, 255, 0.22); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 10px 40px rgba(0, 0, 0, 0.22); }
+  .fade { transition: opacity 0.2s ease-out, transform 0.2s ease-out; }
+  .fade.out { opacity: 0; transform: translate(-50%, -50%) scale(0.96) !important; pointer-events: none; }
+
+  /* top bar: back, the name in the middle of the window, ghost mode, speed */
+  #top { position: fixed; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 12px;
+    padding: max(14px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 10px max(16px, env(safe-area-inset-left));
+    background: linear-gradient(rgba(0, 0, 0, 0.55), rgba(0, 0, 0, 0)); pointer-events: none; }
+  #top > * { pointer-events: auto; }
+  #top .spacer { flex: 1; pointer-events: none; }
+  .bar-button { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; opacity: 1; }
+  .bar-button:hover { opacity: 0.8; }
+  .bar-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+  #name { position: absolute; left: 50%; transform: translateX(-50%); max-width: min(360px, 40vw); font-weight: 700; text-align: center;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+  #speedMenu { position: fixed; min-width: 92px; padding: 5px; border-radius: 10px; }
+  #speedMenu button { display: flex; align-items: center; gap: 6px; width: 100%; padding: 3px 10px 3px 6px; border-radius: 5px; text-align: left; }
+  #speedMenu button:hover, #speedMenu button:focus-visible { background: var(--accent); outline: none; }
+  #speedMenu .check { width: 14px; visibility: hidden; }
+  #speedMenu [aria-checked="true"] .check { visibility: visible; }
+
+  /* controls in the middle until the first drag or key; hints (blocked by a wall, B) in the same place and glass */
+  .center { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); border-radius: 36px; pointer-events: none; }
+  #controls { display: grid; grid-template-columns: auto auto; gap: 30px 44px; padding: 44px 52px; }
+  .item { display: flex; align-items: center; gap: 16px; font-size: 24px; font-weight: 500; white-space: nowrap; }
+  .item svg.icon { width: 48px; height: 34px; stroke-width: 1.6; }
+  #hint { padding: 36px 52px; width: max-content; max-width: calc(100vw - 32px); }
+  #hint.tappable { pointer-events: auto; cursor: pointer; }
+  @media (max-width: 760px), (max-height: 520px) {
+    #controls { grid-template-columns: auto; gap: 18px; padding: 28px 30px; border-radius: 28px; }
+    .center { border-radius: 28px; }
+    #hint { padding: 22px 26px; }
+    #hint .item { white-space: normal; }
+    .item { font-size: 17px; gap: 12px; }
+    .item svg.icon { width: 34px; height: 26px; }
+    #name { max-width: 34vw; }
+    #ghost .label { display: none; }
+  }
+
+  /* opening, failing, choosing a file: in the middle of the black window, like the app's progress view */
+  .message { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+    padding: 24px 16px; text-align: center; color: rgba(255, 255, 255, 0.8); }
+  .spinner { width: 20px; height: 20px; border-radius: 50%; border: 2.5px solid rgba(255, 255, 255, 0.25); border-top-color: #fff; animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .detail { color: var(--secondary); font-size: 12px; min-height: 1.3em; }
+  .pill { display: inline-block; margin-top: 8px; padding: 6px 14px; border-radius: 999px; background: var(--accent); color: #fff; font-weight: 600; }
+  #start.dragging { outline: 2px dashed var(--accent); outline-offset: -16px; }
+  #info { position: fixed; left: 12px; bottom: max(10px, env(safe-area-inset-bottom)); color: var(--secondary); font-size: 11px; pointer-events: none; }
+
+  #joy { position: fixed; width: 120px; height: 120px; margin: -60px 0 0 -60px; border-radius: 50%; pointer-events: none; }
+  #joy div { position: absolute; left: 50%; top: 50%; width: 48px; height: 48px; margin: -24px 0 0 -24px; border-radius: 50%; background: rgba(255, 255, 255, 0.85); }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position: absolute">
+  <defs>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+    <symbol id="i-hare" viewBox="0 0 24 24"><path d="M3.5 17.5c0-4 3.6-7 8-7 1.3 0 2.5.2 3.5.7l1.2-4.6c.3-1.3 1.9-1.6 2.5-.4.4.8.2 2-.3 3.2l-.8 2.1c1.9 1 3.4 2.8 3.4 4.6 0 1-.8 1.7-1.8 1.7H17l1 1.7M5.5 18.5H3.5M12.5 19.2l-1.2-1.7"/><path d="M14.6 6.4c-.2-1.3.9-2.4 1.9-2.1"/><circle cx="18.4" cy="14.3" r="0.4"/></symbol>
+    <symbol id="i-hand" viewBox="0 0 34 24"><path d="M2 8c3-5 7 3 10-1s-1-6 2-6 4 5 7 3"/><path d="M14 22v-3l-3.6-4.4c-.7-.9.4-2.2 1.4-1.5L14 14.6V7.6a1.3 1.3 0 0 1 2.6 0V13m0-1.6v-1a1.3 1.3 0 0 1 2.6 0V13m0-1.4a1.3 1.3 0 0 1 2.6 0V13m0-.6a1.3 1.3 0 0 1 2.6 0v4.4c0 2.4-1.3 4-2.4 5.2"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 30 20"><rect x="1.5" y="2" width="27" height="16" rx="3"/><path d="M6 7h.01M10 7h.01M14 7h.01M18 7h.01M22 7h.01M24 7h.01M6 10.5h.01M10 10.5h.01M14 10.5h.01M18 10.5h.01M22 10.5h.01M9 14h12" stroke-width="1.9"/></symbol>
+    <symbol id="i-space" viewBox="0 0 30 20"><path d="M3 7v6.5h24V7"/></symbol>
+    <symbol id="i-updown" viewBox="0 0 24 24"><path d="M12 3v18M7 7.5l5-4.5 5 4.5M7 16.5l5 4.5 5-4.5"/></symbol>
+    <symbol id="i-shift" viewBox="0 0 24 24"><path d="M12 3.5L3.5 12.5H8v8h8v-8h4.5z"/></symbol>
+    <symbol id="i-joystick" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9" r="3.2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" stroke-width="2.2"/></symbol>
+    <!-- the app's GhostShape (13 × 15 points): outline, then eyes and mouth -->
+    <symbol id="i-ghost" viewBox="-0.5 -0.5 14 16.5"><path vector-effect="non-scaling-stroke" stroke-width="1" d="M0.26 13.8C1.04 8.25 0.65 0 6.5 0C12.35 0 11.96 8.25 12.74 13.8Q11.7 15.3 10.14 12.9Q8.58 15.9 6.5 14.1Q4.68 15 3.12 12.9Q1.3 15.6 0.26 13.8Z"/><g fill="currentColor" stroke="none"><ellipse cx="4.75" cy="6" rx="0.85" ry="1.2"/><ellipse cx="8.26" cy="6" rx="0.85" ry="1.2"/><ellipse cx="6.5" cy="9.75" rx="0.65" ry="0.75"/></g></symbol>
+  </defs>
+</svg>
+<canvas id="canvas" tabindex="0"></canvas>
+
+<div id="top" class="hidden">
+  <a class="bar-button" href="https://memorooms.app/"><svg class="icon"><use href="#i-back"/></svg>Memorooms</a>
+  <div id="name"></div>
+  <div class="spacer"></div>
+  <button id="ghost" class="bar-button hidden" title="Going through walls, ceilings and floors. Space or click: they stop you again"><svg class="icon"><use href="#i-ghost"/></svg><span class="label">Ghost mode</span></button>
+  <button id="speed" class="bar-button" aria-haspopup="menu" aria-expanded="false" title="Moving speed"><svg class="icon"><use href="#i-hare"/></svg><span id="speedText">1×</span></button>
+</div>
+<div id="speedMenu" class="glass hidden" role="menu"></div>
+
+<div id="controls" class="center glass fade hidden">
+  <div class="item key"><svg class="icon"><use href="#i-hand"/></svg>Drag to look around</div>
+  <div class="item key"><svg class="icon"><use href="#i-keyboard"/></svg>W A S D or arrows to walk</div>
+  <div class="item key"><svg class="icon"><use href="#i-space"/></svg>Space to go through walls</div>
+  <div class="item key"><svg class="icon"><use href="#i-updown"/></svg>E / Q to go up or down</div>
+  <div class="item key"><svg class="icon"><use href="#i-shift"/></svg>Hold Shift to go faster</div>
+  <div class="item touch"><svg class="icon"><use href="#i-hand"/></svg>Drag to look around</div>
+  <div class="item touch"><svg class="icon"><use href="#i-joystick"/></svg>Hold the left side to walk</div>
+</div>
+<div id="hint" class="center glass fade out"><div class="item"><svg class="icon"><use id="hintIcon" href="#i-space"/></svg><span id="hintText"></span></div></div>
+<div id="info"></div>
+<div id="joy" class="glass hidden"><div></div></div>
+
+<div id="loading" class="message hidden"><div class="spinner"></div><div>Opening your memory…</div><div id="status" class="detail"></div></div>
+<div id="error" class="message hidden"><div>This memory couldn't be opened.</div><div id="errorText" class="detail"></div><a class="pill" href="https://memorooms.app/">Memorooms</a></div>
+<div id="start" class="message hidden">
+  <div>Open a memory saved by Memorooms (a .sog file), or drop it here.</div>
+  <button id="pick" class="pill">Open a file…</button>
+  <input id="file" type="file" accept=".sog" hidden>
+</div>
+
+<script type="module">
+import * as pc from './vendor/playcanvas-2.24.2.min.mjs';
+
+const $ = (id) => document.getElementById(id);
+const show = (id, on = true) => $(id).classList.toggle('hidden', !on);
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// SOG archive: ZIP of WebP textures and meta.json. Stored and deflate entries; every offset checked against the archive (files come
+// from other people).
+
+const MAX_ENTRY = 1 << 30;
+
+async function readZip(buffer) {
+  const view = new DataView(buffer), size = buffer.byteLength;
+  const u16 = (o) => view.getUint16(o, true), u32 = (o) => view.getUint32(o, true);
+  if (size < 22) throw new Error('not a SOG file (too short)');
+  let end = size - 22;
+  const lowest = Math.max(0, size - 22 - 0xFFFF);
+  while (end >= lowest && u32(end) !== 0x06054b50) end--;
+  if (end < lowest) throw new Error('not a SOG file (no ZIP directory)');
+  const count = u16(end + 10), dirSize = u32(end + 12), dirOffset = u32(end + 16);
+  if (dirOffset + dirSize > end) throw new Error('damaged SOG file (ZIP directory)');
+  const files = new Map();
+  let o = dirOffset;
+  for (let i = 0; i < count; i++) {
+    if (o + 46 > end || u32(o) !== 0x02014b50) throw new Error('damaged SOG file (ZIP entry)');
+    const method = u16(o + 10), compressed = u32(o + 20), raw = u32(o + 24), nameLength = u16(o + 28), local = u32(o + 42);
+    if (o + 46 + nameLength > end || local + 30 > size || u32(local) !== 0x04034b50) throw new Error('damaged SOG file (ZIP entry)');
+    const name = new TextDecoder().decode(new Uint8Array(buffer, o + 46, nameLength));
+    const data = local + 30 + u16(local + 26) + u16(local + 28);
+    if (data + compressed > size) throw new Error('damaged SOG file (entry past the end)');
+    files.set(name, { method, offset: data, compressed, raw });
+    o += 46 + nameLength + u16(o + 30) + u16(o + 32);
+  }
+  const read = async (name) => {
+    const e = files.get(name);
+    if (!e) throw new Error(`damaged SOG file (no ${name})`);
+    const bytes = new Uint8Array(buffer, e.offset, e.compressed);
+    if (e.method === 0) return bytes;
+    if (e.method !== 8 || e.raw > MAX_ENTRY) throw new Error(`unsupported SOG file (${name})`);
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  };
+  return { files, read };
+}
+
+/** RGBA pixels of a lossless WebP (no color management, no premultiplication). */
+async function decodeWebp(bytes) {
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/webp' }), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+  const { width, height } = bitmap;
+  const canvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(width, height) : Object.assign(document.createElement('canvas'), { width, height });
+  const context = canvas.getContext('2d', { willReadFrequently: true, colorSpace: 'srgb' });
+  context.drawImage(bitmap, 0, 0);
+  bitmap.close?.();
+  return { width, height, data: context.getImageData(0, 0, width, height).data };
+}
+
+/** What walking needs from a SOG: positions, opacity, largest log scale of every gaussian. */
+async function walkData(zip, meta) {
+  const n = meta.count | 0;
+  const textures = [meta.means.files[0], meta.means.files[1], meta.scales.files[0], meta.sh0.files[0]];
+  const [lo, hi, sc, c0] = await Promise.all(textures.map(async (name) => decodeWebp(await zip.read(name))));
+  if ([lo, hi, sc, c0].some((t) => t.width * t.height < n)) throw new Error('damaged SOG file (textures too small)');
+  const means = new Float32Array(3 * n), alpha = new Float32Array(n), maxLogScale = new Float32Array(n);
+  const { mins, maxs } = meta.means, book = meta.scales.codebook, v3 = meta.version === 3;
+  for (let i = 0; i < n; i++) {
+    const o = 4 * i;
+    for (let a = 0; a < 3; a++) {
+      const v = mins[a] + (maxs[a] - mins[a]) * (((hi.data[o + a] << 8) | lo.data[o + a]) / 65535);
+      means[3 * i + a] = Math.sign(v) * (Math.exp(Math.abs(v)) - 1);
+    }
+    maxLogScale[i] = Math.max(book[sc.data[o]] ?? 0, book[sc.data[o + 1]] ?? 0, book[sc.data[o + 2]] ?? 0);
+    const A = c0.data[o + 3];
+    alpha[i] = v3 ? Math.min(1, (A / 204) ** 2) : A / 255;
+  }
+  return { n, means, alpha, maxLogScale };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Walking model: occupancy grid from the gaussians (a cell is occupied when the summed opacity of the gaussians centered in it is at
+// least OCC; single “floaters” don't count), body dimensions in units of the recording's height (unit = world units per meter).
+
+class Walker {
+  static VOX = 0.05; static OCC = 1.0; static MAXS = 0.5; static MAX_CELLS = 20e6;
+  static EYE = 1.6; static HEIGHT = 1.75; static HEAD = 1.3; static KNEE = 0.35; static STEP = 0.25; static FALL = 3.0;
+  static R = 0.3; static FOOT = 0.15; static BLOCK = 6;
+
+  constructor({ n, means, alpha, maxLogScale }) {
+    this.unit = 1;
+    const keep = [], maxLog = Math.log(Walker.MAXS);
+    for (let i = 0; i < n; i++) if (alpha[i] >= 0.3 && maxLogScale[i] <= maxLog) keep.push(i);
+    // grid extent: 1st-99th percentile of positions + 1 m margin; the cell grows when the grid would be too large
+    const lo = [0, 0, 0], hi = [0, 0, 0], step = Math.max(1, Math.floor(keep.length / 200000));
+    for (let axis = 0; axis < 3; axis++) {
+      const coords = [];
+      for (let k = 0; k < keep.length; k += step) coords.push(means[3 * keep[k] + axis]);
+      coords.sort((a, b) => a - b);
+      const p = Math.floor(coords.length / 100);
+      lo[axis] = coords.length ? coords[p] - 1 : -1;
+      hi[axis] = coords.length ? coords[coords.length - 1 - p] + 1 : 1;
+    }
+    let vox = Walker.VOX;
+    while ((hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]) / (vox * vox * vox) > Walker.MAX_CELLS) vox *= 1.25;
+    this.vox = vox; this.origin = lo;
+    this.nx = Math.max(1, Math.floor((hi[0] - lo[0]) / vox) + 1);
+    this.ny = Math.max(1, Math.floor((hi[1] - lo[1]) / vox) + 1);
+    this.nz = Math.max(1, Math.floor((hi[2] - lo[2]) / vox) + 1);
+    const { nx, ny, nz } = this, sum = new Uint16Array(nx * ny * nz);     // summed opacity in 1/256
+    for (const i of keep) {
+      const x = Math.floor((means[3 * i] - lo[0]) / vox), y = Math.floor((means[3 * i + 1] - lo[1]) / vox), z = Math.floor((means[3 * i + 2] - lo[2]) / vox);
+      if (x >= 0 && x < nx && y >= 0 && y < ny && z >= 0 && z < nz) {
+        const c = (y * nz + z) * nx + x;
+        sum[c] = Math.min(65535, sum[c] + Math.round(alpha[i] * 256));
+      }
+    }
+    const occ = new Uint8Array(sum.length), layers = new Int32Array(ny), threshold = Walker.OCC * 256;
+    let cells = 0;
+    for (let y = 0; y < ny; y++) {
+      for (let c = y * nz * nx, e = (y + 1) * nz * nx; c < e; c++) if (sum[c] >= threshold) { occ[c] = 1; layers[y]++; }
+      cells += layers[y];
+    }
+    this.occ = occ;
+    // global floor: 5th percentile of the y of the occupied cells
+    let floorLayer = 0;
+    for (let y = 0, seen = 0, target = Math.floor(cells / 20); y < ny; y++) { seen += layers[y]; if (seen > target) { floorLayer = y; break; } }
+    this.floor = cells ? lo[1] + (floorLayer + 0.5) * vox : lo[1];
+  }
+
+  get eye() { return Walker.EYE * this.unit; }
+  get height() { return Walker.HEIGHT * this.unit; }
+  get knee() { return Walker.KNEE * this.unit; }
+  get head() { return Walker.HEAD * this.unit; }
+  get step() { return Walker.STEP * this.unit; }
+  get fall() { return Walker.FALL * this.unit; }
+  get r() { return Walker.R * this.unit; }
+  get foot() { return Walker.FOOT * this.unit; }
+
+  at(x, y, z) { return x >= 0 && x < this.nx && y >= 0 && y < this.ny && z >= 0 && z < this.nz && this.occ[(y * this.nz + z) * this.nx + x] === 1; }
+  cell(v, axis) { return Math.floor((v - this.origin[axis]) / this.vox); }
+  disk(radius) {
+    const cells = Math.ceil(radius / this.vox), out = [];
+    for (let dz = -cells; dz <= cells; dz++) for (let dx = -cells; dx <= cells; dx++) if (dx * dx + dz * dz <= cells * cells) out.push(dx, dz);
+    return out;
+  }
+
+  /** Highest occupied cell under a foot at (x, z) with y in [yLo, yHi] (top edge of the cell), or null. */
+  support(x, z, yLo, yHi) {
+    const cx = this.cell(x, 0), cz = this.cell(z, 2), foot = this.disk(this.foot);
+    const yTop = Math.min(this.cell(yHi, 1), this.ny - 1), yBot = Math.max(0, this.cell(yLo, 1));
+    for (let y = yTop; y >= yBot; y--) {
+      for (let k = 0; k < foot.length; k += 2) if (this.at(cx + foot[k], y, cz + foot[k + 1])) return this.origin[1] + (y + 1) * this.vox;
+    }
+    return null;
+  }
+
+  /** Ground under (x, z) for feet at `feet`: within a step up and a fall down, a full surface under the foot, free space up to the knees. */
+  ground(x, z, feet) {
+    const cx = this.cell(x, 0), cz = this.cell(z, 2), foot = this.disk(this.foot), kneeCells = Math.max(1, Math.round(this.knee / this.vox));
+    const yTop = Math.min(this.cell(feet + this.step, 1), this.ny - 1), yBot = Math.max(0, this.cell(feet - this.fall, 1));
+    for (let y = yTop; y >= yBot; y--) {
+      let supported = 0;
+      for (let k = 0; k < foot.length; k += 2) if (this.at(cx + foot[k], y, cz + foot[k + 1]) || this.at(cx + foot[k], y - 1, cz + foot[k + 1])) supported++;
+      if (2 * supported < foot.length / 2) continue;
+      let above = 0;
+      for (let d = 1; d <= kneeCells; d++) if (this.at(cx, y + d, cz)) above++;
+      if (above <= 1) return this.origin[1] + (y + 1) * this.vox;
+    }
+    return null;
+  }
+
+  /** Occupied cells in the head cylinder (radius R, from feet + HEAD to feet + HEIGHT); counting stops at BLOCK. */
+  body(x, z, feet) {
+    const cx = this.cell(x, 0), cz = this.cell(z, 2), disk = this.disk(this.r);
+    const y0 = Math.max(0, this.cell(feet + this.head, 1)), y1 = Math.min(this.ny - 1, this.cell(feet + this.height, 1));
+    let count = 0;
+    for (let y = y0; y <= y1; y++) {
+      for (let k = 0; k < disk.length; k += 2) if (this.at(cx + disk[k], y, cz + disk[k + 1]) && ++count >= Walker.BLOCK) return count;
+    }
+    return count;
+  }
+
+  /** New feet after a step to (x, z) (the ground, or unchanged over a hole), null when the head runs into an obstacle. */
+  tryStep(x, z, feet) {
+    const f = this.ground(x, z, feet) ?? feet;
+    return this.body(x, z, f) < Walker.BLOCK ? f : null;
+  }
+
+  /** Feet under a camera at C: the highest ground below it or the global floor. */
+  feetUnder(C) { return this.support(C[0], C[2], C[1] - this.fall, C[1] - 0.5 * this.knee) ?? this.floor; }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Automatic white balance and exposure (constants as in the app's LiveRender).
+
+const WB_TAU = 0.7, WB_MIN = 0.5, WB_MAX = 2;
+const EXPOSURE_TAU = 1.2, EXPOSURE_KEY = 0.18, EXPOSURE_STRENGTH = 0.6, EXPOSURE_MAX = 1, CENTER_SIGMA = 0.35;
+const METER_W = 128, METER_H = 72;
+
+const METER_WGSL = /* wgsl */ `
+  var meterSource: texture_2d<f32>;
+  var meterSourceSampler: sampler;
+  uniform meterSourceSize: vec2f;
+  fn encodeSrgb(c: vec3f) -> vec3f {
+    let x = clamp(c, vec3f(0.0), vec3f(1.0));
+    return select(1.055 * pow(x, vec3f(1.0 / 2.4)) - 0.055, x * 12.92, x < vec3f(0.0031308));
+  }
+  @fragment
+  fn fragmentMain(input: FragmentInput) -> FragmentOutput {
+    var output: FragmentOutput;
+    let texel = floor((pcPosition.xy - 0.5) / vec2f(${METER_W}.0, ${METER_H}.0) * uniform.meterSourceSize) + 0.5;
+    output.color = vec4f(encodeSrgb(textureSampleLevel(meterSource, meterSourceSampler, texel / uniform.meterSourceSize, 0.0).rgb), 1.0);
+    return output;
+  }`;
+
+const METER_GLSL = /* glsl */ `
+  uniform sampler2D meterSource;
+  uniform vec2 meterSourceSize;
+  vec3 encodeSrgb(vec3 x) { x = clamp(x, 0.0, 1.0); return mix(x * 12.92, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, x)); }
+  void main() {
+    // one source texel per meter texel (point samples: a clipped highlight stays clipped instead of being averaged away)
+    vec2 texel = floor((gl_FragCoord.xy - 0.5) / vec2(${METER_W}.0, ${METER_H}.0) * meterSourceSize) + 0.5;
+    gl_FragColor = vec4(encodeSrgb(texture2DLod(meterSource, texel / meterSourceSize, 0.0).rgb), 1.0);
+  }`;
+
+/** Pass drawing the meter grid (sRGB-encoded scene colors, before the grading) and reading it back to the CPU, one read at a time. */
+class MeterPass extends pc.RenderPassShaderQuad {
+  constructor(device, source, onSamples) {
+    super(device);
+    this.name = 'MemoroomsMeter';
+    this.source = source; this.onSamples = onSamples; this.reading = false; this.data = new Uint8Array(METER_W * METER_H * 4);
+    this.sourceId = device.scope.resolve('meterSource'); this.sizeId = device.scope.resolve('meterSourceSize'); this.size = new Float32Array(2);
+    this.shader = pc.ShaderUtils.createShader(device, {
+      uniqueName: 'MemoroomsMeter', attributes: { aPosition: pc.SEMANTIC_POSITION }, vertexChunk: 'quadVS', fragmentGLSL: METER_GLSL, fragmentWGSL: METER_WGSL
+    });
+    this.target = new pc.RenderTarget({
+      name: 'MemoroomsMeter', depth: false,
+      colorBuffer: new pc.Texture(device, { name: 'MemoroomsMeter', width: METER_W, height: METER_H, format: pc.PIXELFORMAT_RGBA8, mipmaps: false,
+        minFilter: pc.FILTER_NEAREST, magFilter: pc.FILTER_NEAREST, addressU: pc.ADDRESS_CLAMP_TO_EDGE, addressV: pc.ADDRESS_CLAMP_TO_EDGE })
+    });
+    this.init(this.target);
+    this.onAfter = () => this.read();
+  }
+  execute() {
+    this.size[0] = this.source.width; this.size[1] = this.source.height;
+    this.sourceId.setValue(this.source); this.sizeId.setValue(this.size);
+    super.execute();
+  }
+  read() {
+    if (this.reading) return;
+    const promise = this.target.colorBuffer.read(0, 0, METER_W, METER_H, { renderTarget: this.target, data: this.data, frequent: true });
+    if (!promise) return;
+    this.reading = true;
+    promise.then((data) => { this.reading = false; if (!this.destroyed) this.onSamples(data); }, () => { this.reading = false; });
+  }
+  destroy() {
+    this.destroyed = true;
+    this.target.destroyTextureBuffers(); this.target.destroy();
+    super.destroy();
+  }
+}
+
+/** Camera frame effect owning the meter pass (after the scene is resolved; it draws nothing into the image itself). */
+class MeterEffect extends pc.CameraFrameEffect {
+  constructor(device, onSamples) {
+    super(device, 'memoroomsMeter', { requires: [pc.FRAMERESOURCE_SCENECOLORHALF] });
+    this.onSamples = onSamples; this.pass = null;
+  }
+  createPasses(resources, passes) {
+    this.pass = new MeterPass(this.device, resources[pc.FRAMERESOURCE_SCENECOLORHALF], this.onSamples);
+    passes.postResolve.push(this.pass);
+  }
+  destroyPasses() { this.pass?.destroy(); this.pass = null; }
+}
+
+/** Target gains of the meter samples: white balance (gray world on unclipped, mid-tone, not strongly colored pixels; luminance kept)
+ *  and exposure (center-weighted log mean of the unclipped pixels moved EXPOSURE_STRENGTH of the way to EXPOSURE_KEY). null = keep. */
+function adjustTargets(data) {
+  const lin = (x) => x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+  const W = window.innerWidth, H = window.innerHeight, sig2 = 2 * (CENTER_SIGMA * Math.max(W, H)) ** 2;
+  let r = 0, g = 0, b = 0, n = 0, logSum = 0, wSum = 0;
+  for (let y = 0; y < METER_H; y++) {
+    for (let x = 0; x < METER_W; x++) {
+      const o = 4 * (y * METER_W + x), R = data[o] / 255, G = data[o + 1] / 255, B = data[o + 2] / 255;
+      if (Math.max(R, G, B) >= 0.95) continue;                             // clipped: neither its color nor its brightness is known
+      const lr = lin(R), lg = lin(G), lb = lin(B), lum = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+      const dx = ((x + 0.5) / METER_W - 0.5) * W, dy = ((y + 0.5) / METER_H - 0.5) * H, w = Math.exp(-(dx * dx + dy * dy) / sig2);
+      logSum += w * Math.log2(Math.max(lum, 1e-4)); wSum += w;
+      if (lum <= 0.02 || lum >= 0.8 || Math.max(lr, lg, lb) >= 3 * Math.max(Math.min(lr, lg, lb), 1e-4)) continue;
+      r += lr; g += lg; b += lb; n++;
+    }
+  }
+  let wb = null, exposure = null;
+  if (n > 0.0015 * METER_W * METER_H && r > 0 && b > 0) {
+    const gR = g / r, gB = g / b, k = 1 / (0.2126 * gR + 0.7152 + 0.0722 * gB);
+    wb = [gR * k, k, gB * k].map((v) => Math.min(Math.max(v, WB_MIN), WB_MAX));
+  }
+  if (wSum > 0) {
+    const stops = EXPOSURE_STRENGTH * (Math.log2(EXPOSURE_KEY) - logSum / wSum);
+    exposure = 2 ** Math.min(Math.max(stops, -EXPOSURE_MAX), EXPOSURE_MAX);
+  }
+  return { wb, exposure };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Viewer
+
+const BASE_SPEED = 2.0, RAMP = 0.1, CROUCH_MIN = 0.3, BLOCKED_HINT = 0.6, JOY_RADIUS = 60;
+const touchUI = matchMedia('(pointer: coarse)').matches;
+const WALL_HINT = touchUI ? 'Something\'s in the way. Tap here to go through it' : 'Something\'s in the way. Press Space to go through it';
+const FLOOR_HINT = 'You\'re on the ground. Press Space to go through the floor';
+const SPEEDS = [0.25, 0.5, 0.75, 1, 1.5, 2];
+
+const state = {
+  C: [0, 0, 0], yaw: 0, pitch: 0, walking: true, throughWalls: false, walker: null, eyeHeight: Walker.EYE,
+  feet: 0, feetTarget: 0, crouch: 0, velocity: [0, 0, 0], keys: new Set(), fast: false, joy: null,
+  autoAdjust: true, wb: [1, 1, 1], exposure: 1, targetWb: [1, 1, 1], targetExposure: 1,
+  blockedSince: null, lastBlocked: 0, hintTimer: 0, focal: 0.6, speed: 1, controls: false
+};
+const walkingEye = () => state.eyeHeight - state.crouch;
+
+/** Bubble in the middle for 3 s (not while the controls are shown); on touch the wall hint is a button going through. */
+function hint(text) {
+  if (state.controls) return;
+  $('hintText').textContent = text; $('hint').classList.remove('out');
+  $('hint').classList.toggle('tappable', touchUI && text === WALL_HINT);
+  clearTimeout(state.hintTimer); state.hintTimer = setTimeout(hideHint, 3000);
+}
+function hideHint() { clearTimeout(state.hintTimer); $('hint').classList.add('out'); $('hint').classList.remove('tappable'); }
+const hintShown = (text) => !$('hint').classList.contains('out') && $('hintText').textContent === text;
+
+/** The controls panel: shown when a memory opens, faded out (0.6 s) by the first drag or key. */
+function showControls(on) {
+  state.controls = on;
+  const c = $('controls');
+  c.style.transition = on ? '' : 'opacity 0.6s ease-out, transform 0.6s ease-out';
+  c.classList.remove('hidden'); c.classList.toggle('out', !on);
+  if (on) hideHint();
+}
+
+function axes() {
+  const { yaw, pitch } = state, forward = [Math.cos(pitch) * Math.sin(yaw), Math.sin(pitch), Math.cos(pitch) * Math.cos(yaw)];
+  const length = Math.max(Math.hypot(forward[2], forward[0]), 1e-9);
+  return { forward, right: [-forward[2] / length, 0, forward[0] / length] };
+}
+
+function look(dx, dy) { state.yaw -= dx * 0.005; state.pitch = Math.max(-1.5, Math.min(1.5, state.pitch - dy * 0.005)); }
+
+/** Blocked = progress in the intended direction below half; after BLOCKED_HINT s of such attempts a bubble says how to go through. */
+function noteProgress(made, dx, dz) {
+  const progress = made ? (made[0] * dx + made[1] * dz) / (dx * dx + dz * dz) : 0, now = performance.now() / 1000;
+  if (progress >= 0.5) { state.blockedSince = null; return; }
+  if (state.blockedSince === null || now - state.lastBlocked > 0.3) state.blockedSince = now;
+  state.lastBlocked = now;
+  if (now - state.blockedSince >= BLOCKED_HINT) hint(WALL_HINT);
+}
+
+/** Horizontal (fwd, side) along the view without pitch, vertical up in the world; ghost mode: free 3D movement. */
+function move(fwd, side = 0, up = 0, along = null) {
+  const s = state, w = s.walker, { right } = axes();
+  let dx = Math.sin(s.yaw) * fwd + right[0] * side, dz = Math.cos(s.yaw) * fwd + right[2] * side;
+  if (along) { dx = along[0]; dz = along[2]; up += along[1]; }
+  if (!w) { s.C[0] += dx; s.C[2] += dz; s.C[1] += up; return; }
+  if (s.walking && up < 0) {                                               // Q on the ground: crouch, down to CROUCH_MIN of the eye height
+    const lowest = s.eyeHeight * (1 - CROUCH_MIN);
+    if (s.crouch >= lowest && !touchUI) hint(FLOOR_HINT);
+    s.crouch = Math.min(lowest, s.crouch - up);
+  }
+  if (s.walking && up > 0) {                                               // E: stand up first, then off the ground
+    if (s.crouch > 0) s.crouch = Math.max(0, s.crouch - up); else { s.walking = false; s.feet = s.C[1] - s.eyeHeight; }
+  }
+  if (s.walking) walk(w, dx, dz); else fly(w, dx, dz, up);
+}
+
+function walk(w, dx, dz) {
+  const s = state;
+  if (w.body(s.C[0], s.C[2], s.feetTarget) >= Walker.BLOCK) { s.C[0] += dx; s.C[2] += dz; return; }   // inside an obstacle: out freely
+  if (dx === 0 && dz === 0) return;
+  let best = null;
+  for (const [ex, ez] of [[dx, dz], [dx, 0], [0, dz]]) {                   // straight, or sliding along one axis
+    if (best || (ex === 0 && ez === 0)) continue;
+    const f = w.tryStep(s.C[0] + ex, s.C[2] + ez, s.feetTarget);
+    if (f !== null) best = [ex, ez, f];
+  }
+  noteProgress(best, dx, dz);
+  if (best) { s.C[0] += best[0]; s.C[2] += best[1]; s.feetTarget = best[2]; }
+}
+
+function fly(w, dx, dz, up) {
+  const s = state;
+  let f = s.C[1] - s.eyeHeight;
+  if (s.throughWalls || w.body(s.C[0], s.C[2], f) >= Walker.BLOCK) { s.C[0] += dx; s.C[2] += dz; s.C[1] += up; return; }
+  if (dx !== 0 || dz !== 0) {
+    let best = null;
+    for (const [ex, ez] of [[dx, dz], [dx, 0], [0, dz]]) {
+      if (best || (ex === 0 && ez === 0)) continue;
+      if (w.body(s.C[0] + ex, s.C[2] + ez, f) < Walker.BLOCK) best = [ex, ez];
+    }
+    noteProgress(best, dx, dz);
+    if (best) { s.C[0] += best[0]; s.C[2] += best[1]; }
+  }
+  if (up > 0 && w.body(s.C[0], s.C[2], f + up) < Walker.BLOCK) f += up;    // up to the ceiling
+  if (up < 0) {                                                            // down until the feet touch something: walking again
+    const g = w.support(s.C[0], s.C[2], f + up, f) ?? (f + up <= w.floor ? w.floor : null);
+    if (g !== null) { f = g; s.walking = true; s.feet = g; s.feetTarget = g; } else f += up;
+  }
+  s.C[1] = f + s.eyeHeight;
+}
+
+function setThroughWalls(on) {
+  const s = state, fromWall = on && (hintShown(WALL_HINT) || hintShown(FLOOR_HINT));
+  s.throughWalls = on;
+  if (on) { s.walking = false; s.crouch = 0; } else if (s.walker) {        // walking again when there's ground within a step
+    const f = s.C[1] - s.eyeHeight, g = s.walker.support(s.C[0], s.C[2], f - s.walker.step, f + s.walker.step);
+    if (g !== null) { s.walking = true; s.feet = f; s.feetTarget = g; }
+  }
+  show('ghost', on);
+  if (fromWall) hint(touchUI ? 'Tap the ghost to stop going through walls' : 'Press Space again to stop going through walls');
+  else hideHint();
+}
+
+function setAutoAdjust(on) {
+  state.autoAdjust = on;
+  hint(on ? 'Automatic white balance and exposure on (B: off)' : 'Automatic white balance and exposure off (B: on)');
+}
+
+/** One frame of movement: keys / joystick -> target velocity, velocity follows it (~RAMP s), feet follow the ground (~0.15 s). */
+function stepMove(dt) {
+  const s = state, axis = (p, n) => (s.keys.has(p) ? 1 : 0) - (s.keys.has(n) ? 1 : 0);
+  const speed = BASE_SPEED * s.speed * (s.fast ? 3 : 1);
+  let target = [axis('w', 's') * speed, axis('d', 'a') * speed, axis('e', 'q') * speed], along = null;
+  if (s.joy) target = [-s.joy.y * speed, s.joy.x * speed, 0];
+  const blend = 1 - Math.exp(-dt / RAMP);
+  for (let i = 0; i < 3; i++) s.velocity[i] += (target[i] - s.velocity[i]) * blend;
+  if (s.velocity.every((v) => Math.abs(v) < 0.01) && !(s.walking && Math.abs(s.feetTarget - s.feet) > 0.001)) { s.velocity = [0, 0, 0]; return; }
+  if (s.joy && s.throughWalls) {                                           // touch, ghost mode: fly along the view, pitch included
+    const { forward, right } = axes(), f = s.velocity[0] * dt, r = s.velocity[1] * dt;
+    along = [forward[0] * f + right[0] * r, forward[1] * f, forward[2] * f + right[2] * r];
+    move(0, 0, 0, along);
+  } else move(s.velocity[0] * dt, s.velocity[1] * dt, s.velocity[2] * dt);
+  if (s.walking) { s.feet += (s.feetTarget - s.feet) * (1 - Math.exp(-dt / 0.15)); s.C[1] = s.feet + walkingEye(); }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Loading
+
+async function fetchWithProgress(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(response.status === 404 ? 'This memory is no longer here.' : `Couldn't download the memory (${response.status}).`);
+  const total = Number(response.headers.get('content-length')) || 0;
+  if (!response.body) return response.arrayBuffer();
+  const reader = response.body.getReader(), chunks = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value); received += value.byteLength;
+    progress(total ? received / total * 0.8 : 0.4, `Downloading… ${(received / 1e6).toFixed(1)} MB`);
+  }
+  return new Blob(chunks).arrayBuffer();
+}
+
+function progress(fraction, text) { show('loading'); $('status').textContent = text; }
+
+function fail(error) {
+  console.error(error);
+  show('loading', false); show('start', false); show('top', false);
+  const text = String(error?.message ?? error);
+  $('errorText').textContent = text.endsWith('.') ? text : `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
+  show('error');
+}
+
+let app = null, cameraEntity = null, cameraFrame = null, splatEntity = null;
+
+async function setupApp() {
+  const canvas = $('canvas');
+  const deviceTypes = params.get('gpu') === 'webgl' ? [pc.DEVICETYPE_WEBGL2] : [pc.DEVICETYPE_WEBGPU, pc.DEVICETYPE_WEBGL2];
+  let device;
+  try { device = await pc.createGraphicsDevice(canvas, { deviceTypes, antialias: false, alpha: false }); } catch { device = null; }
+  if (!device || !(device.isWebGPU || device.isWebGL2)) throw new Error('This browser can\'t show 3D memories (WebGPU or WebGL 2 is needed).');
+  app = new pc.Application(canvas, { graphicsDevice: device, mouse: null, touch: null, keyboard: null });
+  app.graphicsDevice.maxPixelRatio = Math.min(window.devicePixelRatio, Number(params.get('pr')) || MAX_PIXEL_RATIO);
+  app.setCanvasFillMode(pc.FILLMODE_FILL_WINDOW);
+  app.setCanvasResolution(pc.RESOLUTION_AUTO);
+  app.autoRender = false;                                                  // drawn on demand (frame)
+  window.addEventListener('resize', () => { app.resizeCanvas(); updateFov(); settle(); });
+  document.addEventListener('visibilitychange', settle);
+  cameraEntity = new pc.Entity('camera');
+  cameraEntity.addComponent('camera', { clearColor: new pc.Color(0, 0, 0), nearClip: 0.02, farClip: 500 });
+  app.root.addChild(cameraEntity);
+  cameraFrame = new pc.CameraFrame(app, cameraEntity.camera);
+  cameraFrame.rendering.toneMapping = pc.TONEMAP_LINEAR;
+  cameraFrame.grading.enabled = true;
+  cameraFrame.addEffect(new MeterEffect(app.graphicsDevice, (data) => {
+    if (!state.autoAdjust) return;
+    const { wb, exposure } = adjustTargets(data);
+    if (wb) state.targetWb = wb;
+    if (exposure) state.targetExposure = exposure;
+  }));
+  cameraFrame.update();
+  app.on('update', frame);
+  app.start();
+  if (debug) window.viewerApp = app;
+}
+
+/** Field of view from the recording's focal length (fx / width): across the longer side of the window. */
+function updateFov() {
+  if (!cameraEntity) return;
+  const W = window.innerWidth, H = window.innerHeight;
+  cameraEntity.camera.horizontalFov = W >= H;
+  cameraEntity.camera.fov = 2 * Math.atan(0.5 / state.focal) * 180 / Math.PI;
+}
+
+const debug = new URLSearchParams(location.search).has('debug');          // ?debug: frame rate and the state on window.viewerState
+let infoTime = 0, frames = 0;
+// Drawing on demand, like the app: a frame only when the view changed or the white balance / exposure are still moving, then SETTLE
+// more (the splat's depth order is sorted in a worker and arrives a few frames after a move). Idle: no GPU work at all.
+// At most MAX_FPS frames a second, like the app (a 120 Hz display would otherwise get a frame every 8 ms, about what one frame of
+// a large splat costs the GPU: a busy GPU and uneven frames). Resolution: up to MAX_PIXEL_RATIO (the cost hardly depends on it).
+const SETTLE = 20, MAX_FPS = 60, MAX_PIXEL_RATIO = 2;
+let settleFrames = 0, lastView = '', lastRender = 0;
+function settle() { settleFrames = SETTLE; }
+function frame(dt) {
+  const s = state;
+  stepMove(Math.min(dt, 0.1));
+  // white balance and exposure follow their targets (in log space; off: back to 1)
+  const target = s.autoAdjust ? s.targetWb : [1, 1, 1], targetExposure = s.autoAdjust ? s.targetExposure : 1, d = Math.min(dt, 1 / 30);
+  const a = 1 - Math.exp(-d / WB_TAU), ae = 1 - Math.exp(-d / EXPOSURE_TAU);
+  s.wb = s.wb.map((v, i) => v * (target[i] / v) ** a);
+  s.exposure *= (targetExposure / s.exposure) ** ae;
+  cameraFrame.grading.tint.set(s.wb[0] * s.exposure, s.wb[1] * s.exposure, s.wb[2] * s.exposure, 1);
+  cameraFrame.grading.update();
+  const { forward } = axes();
+  cameraEntity.setPosition(s.C[0], s.C[1], s.C[2]);
+  cameraEntity.lookAt(s.C[0] + forward[0], s.C[1] + forward[1], s.C[2] + forward[2], 0, 1, 0);
+  const view = `${s.C[0]},${s.C[1]},${s.C[2]},${s.yaw},${s.pitch}`;
+  if (view !== lastView) { lastView = view; settle(); }
+  const adapting = [0, 1, 2].some((i) => Math.abs(Math.log(s.wb[i] / target[i])) > 0.003) || Math.abs(Math.log(s.exposure / targetExposure)) > 0.003;
+  if (!adapting && settleFrames <= 0) return;
+  const now = performance.now();
+  if (now - lastRender < 1000 / MAX_FPS - 2) return;                       // 2 ms slack: frames of a 60 Hz display are not skipped
+  lastRender = now; settleFrames--;
+  app.renderNextFrame = true;
+  if (!debug) return;
+  frames++;
+  if (now - infoTime > 1000) { $('info').textContent = `${Math.round(frames * 1000 / (now - infoTime))} fps · ${app.graphicsDevice.isWebGPU ? 'WebGPU' : 'WebGL 2'} · sort ${app.scene.gsplat?.currentRenderer === pc.GSPLAT_RENDERER_RASTER_GPU_SORT ? 'GPU' : 'CPU'}`; infoTime = now; frames = 0; }
+}
+
+async function open(buffer, name) {
+  show('start', false); show('error', false);
+  progress(0.85, '');
+  const zip = await readZip(buffer);
+  const meta = JSON.parse(new TextDecoder().decode(await zip.read('meta.json')));
+  if (!meta.means || !meta.scales || !meta.sh0 || !(meta.count > 0) || meta.count > (1 << 24)) throw new Error('not a supported SOG file');
+  const ours = meta.extras?.memorooms ?? {};
+  const [data] = await Promise.all([walkData(zip, meta), new Promise((resolve) => setTimeout(resolve, 0))]);
+  progress(0.92, '');
+  if (!app) await setupApp();
+  // walking grid; body scale from the recorded eye height
+  const walker = new Walker(data);
+  const eye = Number(ours.eye);
+  if (eye > 0) walker.unit = Math.min(2.5, Math.max(0.25, eye / Walker.EYE));
+  state.walker = walker; state.eyeHeight = walker.eye;
+  state.focal = Number(ours.fov) > 0 ? Number(ours.fov) : 0.6;
+  updateFov();
+  // start: the recording's first camera (c2w 3×4, row-major; camera z = forward), else the middle of the gaussians, flying
+  const start = String(ours.start ?? '').trim().split(/\s+/).map(Number);
+  if (start.length === 12 && start.every(Number.isFinite)) {
+    state.C = [start[3], start[7], start[11]];
+    state.yaw = Math.atan2(start[2], start[10]); state.pitch = Math.asin(Math.max(-1, Math.min(1, start[6])));
+    state.walking = true; state.feetTarget = state.feet = walker.feetUnder(state.C); state.C[1] = state.feet + walkingEye();
+  } else {
+    state.C = [0, 1, 2].map((a) => walker.origin[a] + 0.5 * walker.vox * [walker.nx, walker.ny, walker.nz][a]);
+    state.walking = false;
+  }
+  // the splat: PlayCanvas reads the same bytes (no second download)
+  splatEntity?.destroy();
+  const asset = new pc.Asset(name, 'gsplat', { url: 'memory.sog', filename: 'memory.sog', contents: buffer });
+  await new Promise((resolve, reject) => {
+    asset.once('load', resolve); asset.once('error', (e) => reject(new Error(String(e))));
+    app.assets.add(asset); app.assets.load(asset);
+  });
+  splatEntity = new pc.Entity('memory');
+  splatEntity.addComponent('gsplat', { asset });
+  app.root.addChild(splatEntity);
+  settleFrames = 120;                                                      // first frames: textures upload and the first sort
+  const title = ours.title || name.replace(/\.sog$/i, '');
+  $('name').textContent = title; document.title = `${title} – Memorooms`;
+  show('loading', false); show('top');
+  $('canvas').focus();
+  showControls(true);
+}
+
+// speed menu (as the app's: 1× = BASE_SPEED world units per second, ×3 with Shift), remembered in this browser
+const speedText = (v) => `${v}×`;
+function setSpeed(v) {
+  state.speed = v; $('speedText').textContent = speedText(v);
+  for (const b of $('speedMenu').children) b.setAttribute('aria-checked', String(Number(b.dataset.speed) === v));
+  try { localStorage.setItem('speed', String(v)); } catch { /* storage unavailable */ }
+}
+for (const v of SPEEDS) {
+  const b = document.createElement('button');
+  b.setAttribute('role', 'menuitemradio'); b.dataset.speed = String(v);
+  b.innerHTML = `<svg class="icon check"><use href="#i-check"/></svg>${speedText(v)}`;
+  b.addEventListener('click', () => { setSpeed(v); toggleSpeedMenu(false); });
+  $('speedMenu').append(b);
+}
+function toggleSpeedMenu(on = $('speedMenu').classList.contains('hidden')) {
+  if (on) {
+    const r = $('speed').getBoundingClientRect(), menu = $('speedMenu');
+    show('speedMenu');
+    menu.style.top = `${r.bottom + 6}px`; menu.style.left = `${Math.min(r.left, window.innerWidth - menu.offsetWidth - 8)}px`;
+  } else show('speedMenu', false);
+  $('speed').setAttribute('aria-expanded', String(on));
+}
+try { const saved = Number(localStorage.getItem('speed')); setSpeed(SPEEDS.includes(saved) ? saved : 1); } catch { setSpeed(1); }
+$('speed').addEventListener('click', (e) => { e.stopPropagation(); toggleSpeedMenu(); });
+window.addEventListener('pointerdown', (e) => { if (!$('speedMenu').contains(e.target) && e.target.closest('#speed') === null) toggleSpeedMenu(false); });
+$('ghost').addEventListener('click', () => setThroughWalls(false));
+$('hint').addEventListener('click', () => { if ($('hint').classList.contains('tappable')) setThroughWalls(true); });
+for (const el of document.querySelectorAll(touchUI ? '#controls .key' : '#controls .touch')) el.remove();
+if (touchUI) $('hintIcon').setAttribute('href', '#i-ghost');                 // no Space key on touch: the hints are about ghost mode
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Input
+
+const canvas = $('canvas');
+const pointers = new Map();                                                // pointerId -> {x, y, role: 'look' | 'joy', x0, y0}
+canvas.addEventListener('pointerdown', (e) => {
+  canvas.setPointerCapture(e.pointerId); canvas.focus();
+  const joy = e.pointerType === 'touch' && e.clientX < window.innerWidth * 0.4 && !state.joy;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, role: joy ? 'joy' : 'look' });
+  if (joy) {
+    state.joy = { x: 0, y: 0, id: e.pointerId };
+    Object.assign($('joy').style, { left: `${e.clientX}px`, top: `${e.clientY}px` }); show('joy');
+    $('joy').firstElementChild.style.transform = '';
+  }
+  if (state.controls) showControls(false);
+});
+canvas.addEventListener('pointermove', (e) => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  if (p.role === 'look') look(e.clientX - p.x, e.clientY - p.y);
+  else {
+    let dx = e.clientX - p.x0, dy = e.clientY - p.y0;
+    const length = Math.hypot(dx, dy);
+    if (length > JOY_RADIUS) { dx *= JOY_RADIUS / length; dy *= JOY_RADIUS / length; }
+    state.joy.x = dx / JOY_RADIUS; state.joy.y = dy / JOY_RADIUS;
+    $('joy').firstElementChild.style.transform = `translate(${dx}px, ${dy}px)`;
+  }
+  p.x = e.clientX; p.y = e.clientY;
+});
+const release = (e) => {
+  const p = pointers.get(e.pointerId);
+  pointers.delete(e.pointerId);
+  if (p?.role === 'joy') { state.joy = null; show('joy', false); }
+};
+canvas.addEventListener('pointerup', release);
+canvas.addEventListener('pointercancel', release);
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (state.controls) showControls(false);
+  const pixels = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+  if (state.walker) move(Math.max(-0.15, Math.min(0.15, -pixels * 0.01)));
+}, { passive: false });
+
+const KEYS = { arrowup: 'w', arrowdown: 's', arrowleft: 'a', arrowright: 'd', w: 'w', a: 'a', s: 's', d: 'd', q: 'q', e: 'e' };
+window.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey || !state.walker) return;
+  state.fast = e.shiftKey;
+  if (state.controls && e.key !== 'Shift') showControls(false);
+  if (e.key === 'Escape') toggleSpeedMenu(false);
+  const key = e.key.toLowerCase();
+  if (KEYS[key]) { state.keys.add(KEYS[key]); e.preventDefault(); }
+  else if (key === ' ' && !e.repeat) { setThroughWalls(!state.throughWalls); e.preventDefault(); }
+  else if (key === 'b' && !e.repeat) setAutoAdjust(!state.autoAdjust);
+});
+window.addEventListener('keyup', (e) => {
+  state.fast = e.shiftKey;
+  const key = KEYS[e.key.toLowerCase()];
+  if (key) state.keys.delete(key);
+  if (e.key === 'Meta') state.keys.clear();                                 // keyup of other keys is lost while Cmd is held
+});
+window.addEventListener('blur', () => { state.keys.clear(); state.joy = null; show('joy', false); });
+
+
+// start screen: a file picked or dropped
+async function openFile(file) {
+  try { progress(0.5, ''); await open(await file.arrayBuffer(), file.name); } catch (error) { fail(error); }
+}
+$('pick').addEventListener('click', () => $('file').click());
+$('file').addEventListener('change', () => { if ($('file').files[0]) openFile($('file').files[0]); });
+window.addEventListener('dragover', (e) => { e.preventDefault(); $('start').classList.add('dragging'); });
+window.addEventListener('dragleave', () => $('start').classList.remove('dragging'));
+window.addEventListener('drop', (e) => {
+  e.preventDefault(); $('start').classList.remove('dragging');
+  const file = e.dataTransfer?.files?.[0];
+  if (file) openFile(file);
+});
+
+const params = new URLSearchParams(location.search), src = params.get('src');
+if (debug) window.viewerState = state;
+if (src) {
+  progress(0, 'Downloading…');
+  fetchWithProgress(src).then((buffer) => open(buffer, decodeURIComponent(src.split('/').pop().split('?')[0]))).catch(fail);
+} else show('start');
+</script>
+</body>
+</html>
