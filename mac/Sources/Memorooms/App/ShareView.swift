@@ -142,6 +142,9 @@ struct SharePanel: View {
                 Text("Sharing is free. Links work for up to 7 days.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            // what may be shared (App Store: people agree to the rules for what they share before sharing)
+            Text("By sharing, you agree to the [sharing rules](https://memorooms.app/rules/).")
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if needsSignIn {
                 Text("To share memories, sign in with your Apple Account.").font(.callout).fixedSize(horizontal: false, vertical: true)
                 AppleSignInButton(dark: colorScheme == .dark, action: signIn).frame(height: 32)

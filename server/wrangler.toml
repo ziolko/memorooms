@@ -28,7 +28,9 @@ ALLOWED_ORIGIN = "https://memorooms.app"     # the only site whose pages may rea
 LIFETIME_SECONDS = "604800"                  # a link works for at most 7 days
 APPLE_CLIENT_ID = "com.memorooms.ios"        # Sign in with Apple: the app (identity tokens are for it)
 APPLE_TEAM_ID = "6J97B56MD7"                 # the developer team (client secret)
-# Secrets (`wrangler secret put`): APPLE_KEY_ID, APPLE_PRIVATE_KEY - the team's Sign in with Apple key (README)
+REPORT_EMAIL = "report@memorooms.app"        # reports are e-mailed from this address (Email Routing on memorooms.app) to REPORT_TO
+# Secrets (`wrangler secret put`): APPLE_KEY_ID, APPLE_PRIVATE_KEY - the team's Sign in with Apple key (README); REPORT_TO - the
+# mailbox for reports, one of Email Routing's verified destination addresses
 
 [[r2_buckets]]
 binding = "SPLATS"
@@ -39,6 +41,9 @@ binding = "DB"
 database_name = "memorooms-share"
 database_id = "0ec60f76-17cf-47c6-a52d-1c4d46b3708e"   # set to the real id after `wrangler d1 create memorooms-share`
 migrations_dir = "migrations"
+
+[[send_email]]
+name = "MAIL"
 
 [triggers]
 crons = ["17 * * * *"]                        # hourly: expired splats, old upload records

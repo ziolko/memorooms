@@ -35,7 +35,7 @@ struct SharedLink: Codable, Equatable {
             case .signInFailed(let why): "Sign in with Apple didn't work: \(why)"
             case .notSignedIn: "Sign in with Apple to share."
             case .tooMany(let s): "To keep sharing free, you can share only a few memories an hour. Try again in \(Sharing.minutes(s))."
-            case .busy(let s): "Sharing is busy right now. Try again in \(Sharing.minutes(s))."
+            case .busy(let s): "Many people are sharing right now, so new links are paused for a while. Try again in \(Sharing.minutes(s))."
             case .closed: "Sharing isn't open yet."
             case .blocked: "This account can't share memories."
             case .server(let status, let message): "The sharing service answered \(status): \(message)"

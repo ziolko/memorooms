@@ -20,6 +20,9 @@
 //                       per splat (writes are not free)
 //                       -> 204 | 400 | 403 | 404 | 409 already there | 413
 //   GET    /s/<id>/thumb.jpg  the thumbnail (link previews) | 404
+//   POST   /report      JSON {id, reason, details?, contact?} from the viewer's Report form -> 204 | 400 | 404 | 429 (per reporter, an
+//                       hour) | 503 (all reporters, an hour); kept in D1 (reports) for the operator (README) and e-mailed to
+//                       REPORT_TO from REPORT_EMAIL (binding MAIL)
 //   GET    /m/<id>      the link: the viewer page (website/view) with the memory's title and thumbnail for link previews (Open
 //                       Graph) | the same page with 404 when the splat is gone (it shows that)
 //
@@ -31,18 +34,20 @@
 // recorded (killed in between) is deleted by the bucket's lifecycle rule (README).
 // Uploads are checked before they are kept: exactly the layout the app writes (checkSog) - the store holds splats, not other files.
 
+import { EmailMessage } from 'cloudflare:email';
 import { verifyIdentityToken, verifyNotification, keyConfigured, exchangeCode, revoke } from './apple.js';
 
 // MAX_GAUSSIANS: above what the app trains (6 M), with room for larger seed splats; the viewer has to run on phones too
 const MAX_GAUSSIANS = 8_000_000, MAX_META_BYTES = 64 << 10;
 const ID = /^[A-Za-z0-9_-]{22}$/;
+const REPORT_REASONS = ['illegal', 'privacy', 'harmful', 'other'], REPORTS_PER_HOUR = 10, ALL_REPORTS_PER_HOUR = 500;
 const SESSIONS_PER_USER = 10, MAX_SIGN_IN_BYTES = 16 << 10, MAX_THUMB_BYTES = 512 << 10, MAX_THUMB_SIDE = 1200, MAX_TITLE = 120;
 // splats deleted per query (D1 binds at most 100 values); expiry deletes at most EXPIRE_ROUNDS × DROP_CHUNK per run (the next run
 // goes on), keeping a run within the queries one invocation may make
 const DROP_CHUNK = 100, EXPIRE_ROUNDS = 20;
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       const url = new URL(request.url), path = url.pathname;
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(env) });
@@ -51,6 +56,7 @@ export default {
       if (path === '/session' && request.method === 'DELETE') return await logOut(request, env);
       if (path === '/account' && request.method === 'DELETE') return await deleteAccount(request, env);
       if (path === '/auth/apple/notifications' && request.method === 'POST') return await appleNotification(request, env);
+      if (path === '/report' && request.method === 'POST') return await report(request, env, ctx);
       const match = path.match(/^\/s\/([^/]+)$/);
       if (match) {
         if (!ID.test(match[1])) return error(404, 'not found');
@@ -341,6 +347,69 @@ async function remove(id, request, env) {
   if (!token || !same(await sha256(token), row.owner)) return error(403, 'not the owner');
   await drop(env, [id]);
   return new Response(null, { status: 204 });
+}
+
+/** A report of a shared memory (the viewer's Report form): kept for the operator. Limited per reporter (IP address, hashed with the
+ *  day - not kept as such) and for everyone together, so the table can't be flooded. The memory must exist (or have existed: a
+ *  record, even expired). */
+async function report(request, env, ctx) {
+  const body = await smallJson(request);
+  const text = (value, max) => typeof value === 'string' ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim().slice(0, max) : '';
+  if (!body || !ID.test(body.id ?? '') || !REPORT_REASONS.includes(body.reason)) return error(400, 'id and reason expected');
+  if (!await env.DB.prepare('SELECT 1 AS s FROM splats WHERE id = ?').bind(body.id).first()) return error(404, 'not found');
+  const t = now(), day = Math.floor(t / 86400);
+  const reporter = await sha256(`${request.headers.get('CF-Connecting-IP') ?? ''}|${day}`);
+  const stored = await env.DB.prepare(
+    `INSERT INTO reports (splat, reason, details, contact, reporter, at) SELECT ?1, ?2, ?3, ?4, ?5, ?6
+     WHERE (SELECT COUNT(*) FROM reports WHERE reporter = ?5 AND at > ?6 - 3600) < ?7
+       AND (SELECT COUNT(*) FROM reports WHERE at > ?6 - 3600) < ?8`
+  ).bind(body.id, body.reason, text(body.details, 2000), text(body.contact, 200), reporter, t, REPORTS_PER_HOUR, ALL_REPORTS_PER_HOUR).run();
+  if (!stored.meta.changes) {
+    const mine = await env.DB.prepare('SELECT COUNT(*) AS n FROM reports WHERE reporter = ? AND at > ?').bind(reporter, t - 3600).first();
+    return mine.n >= REPORTS_PER_HOUR ? error(429, 'too many reports, try again later') : error(503, 'try again later');
+  }
+  console.log(`report: ${body.reason} for ${body.id}`);
+  ctx.waitUntil(mailReport(env, body.id, body.reason, text(body.details, 2000), text(body.contact, 200)));
+  return new Response(null, { status: 204 });
+}
+
+/** A report as a plain-text e-mail from REPORT_EMAIL to REPORT_TO, a verified mailbox (Email Routing sends nowhere else; the report is in D1 whether or not it is sent). The reporter's words go
+ *  only into the base64 body: the headers hold the reason and id, both checked against fixed sets. */
+async function mailReport(env, id, reason, details, contact) {
+  if (!env.MAIL || !env.REPORT_EMAIL || !env.REPORT_TO) return;
+  try {
+    const row = await env.DB.prepare('SELECT title, uploader FROM splats WHERE id = ?').bind(id).first();
+    const body = [
+      `Reason: ${reason}`,
+      `Memory: ${env.VIEWER_URL}${id}`,
+      `Title: ${row?.title || '(none)'}`,
+      `Uploader: ${row?.uploader ?? '(gone)'}`,
+      `Contact: ${contact || '(none)'}`,
+      '',
+      details || '(no details)',
+      '',
+      'Take it down or block the uploader: server/README.md, "Reports".',
+    ].join('\r\n');
+    const bytes = new TextEncoder().encode(body);
+    let binary = '';
+    for (const b of bytes) binary += String.fromCharCode(b);
+    const domain = env.REPORT_EMAIL.split('@')[1];
+    const raw = [
+      `From: Memorooms <${env.REPORT_EMAIL}>`,
+      `To: ${env.REPORT_TO}`,
+      `Subject: Report (${reason}): ${id}`,
+      `Message-ID: <${crypto.randomUUID()}@${domain}>`,
+      `Date: ${new Date().toUTCString()}`,
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=utf-8',
+      'Content-Transfer-Encoding: base64',
+      '',
+      btoa(binary).replace(/.{76}/g, '$&\r\n'),
+    ].join('\r\n');
+    await env.MAIL.send(new EmailMessage(env.REPORT_EMAIL, env.REPORT_TO, raw));
+  } catch (e) {
+    console.log(`report e-mail failed: ${e.message}`);
+  }
 }
 
 /** The splat's record while it is shared (not expired), else null. */

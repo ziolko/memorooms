@@ -52,6 +52,18 @@ Without the key the service can't revoke the app's access when someone deletes t
 
 Uploads stay closed (503) until `SHARING_OPEN = "true"` in wrangler.toml - once reporting a link and the privacy policy are in place.
 
+Each report is e-mailed from report@memorooms.app (REPORT_EMAIL) to REPORT_TO (`npx wrangler secret put REPORT_TO`: one of
+Email Routing's verified destination addresses - a Worker can't send to a routed address); a failed e-mail only shows in the Worker's log. All reports
+are in D1, the newest, with the memory's link and its title -
+
+    npx wrangler d1 execute DB --remote --command "SELECT r.at, r.reason, r.details, r.contact, 'https://memorooms.app/m/' || r.splat AS link, s.title FROM reports r LEFT JOIN splats s ON s.id = r.splat ORDER BY r.at DESC LIMIT 20"
+
+Taking a memory down (its file, thumbnail and record), by its id - block its account first if needed (that looks the account up by the
+memory's record):
+
+    npx wrangler r2 object delete memorooms-splats/s/<id>.sog --remote; npx wrangler r2 object delete memorooms-splats/t/<id>.jpg --remote
+    npx wrangler d1 execute DB --remote --command "DELETE FROM splats WHERE id = '<id>'"
+
 Blocking an account after a report (it can't sign in or upload any more, also after deleting the account), by a link's id:
 
     npx wrangler d1 execute DB --remote --command "INSERT INTO blocked (uploader, at) SELECT uploader, unixepoch() FROM splats WHERE id = '<id>'"

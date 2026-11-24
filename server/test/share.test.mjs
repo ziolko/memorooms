@@ -275,6 +275,20 @@ try {
     assert.equal((await fetch(`${BASE}/m/not-an-id`)).status, 404);
   });
 
+  await test('report: kept for the operator, validated, limited per reporter', async () => {
+    const own = await upOk(sog(10), 'reported');
+    const send = (body) => fetch(`${BASE}/report`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal((await send({ id: own.id, reason: 'privacy', details: 'This is my flat', contact: 'me@example.com' })).status, 204);
+    assert.equal((await send({ id: own.id, reason: 'nonsense' })).status, 400, 'unknown reason');
+    assert.equal((await send({ id: 'AAAAAAAAAAAAAAAAAAAAAA', reason: 'other' })).status, 404, 'no such memory');
+    const rows = JSON.parse(execFileSync(wrangler, ['d1', 'execute', 'DB', '--local', '--persist-to', state, '--json', '--command',
+      `SELECT reason, details, contact FROM reports WHERE splat = '${own.id}'`], { env: { ...process.env, CI: '1' } }))[0].results;
+    assert.deepEqual(rows, [{ reason: 'privacy', details: 'This is my flat', contact: 'me@example.com' }]);
+    let last;
+    for (let i = 0; i < 10; i++) last = await send({ id: own.id, reason: 'other' });
+    assert.equal(last.status, 429, 'per reporter, an hour');
+  });
+
   await test('only the layout the app writes is kept (no room for other data)', async () => {
     const refused = {
       'random bytes': Buffer.alloc(5000, 7),
