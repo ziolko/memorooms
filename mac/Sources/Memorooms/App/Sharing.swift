@@ -5,7 +5,8 @@
 //   returns its own token, kept in the Keychain and sent with every upload. Apple's user id is kept too: when the user stops using
 //   Sign in with Apple for this app (System Settings) the token is dropped (credentialState / credentialRevokedNotification).
 //   Logging out ends the sign-in here and on the service; the last sign-in of an account takes the account record with it there
-//   (Apple's access stays - revoking it makes Apple e-mail the user) - shared links keep working until they expire.
+//   (Apple's access stays - revoking it makes Apple e-mail the user) - shared links keep working until they expire. Deleting the
+//   account (asked when signing out) deletes it on the service with every memory it shared, and revokes Apple's access.
 //   Development (an app signed without a provisioning profile can't use Sign in with Apple): the defaults ShareServer (another
 //   service, e.g. http://127.0.0.1:8787 from `npm run dev`) and ShareDevSecret + ShareDevDevice (the service's DEV_SECRET) replace
 //   the account - e.g. `defaults write com.memorooms.ios ShareDevSecret <secret>` (sandboxed: the container's defaults).
@@ -115,6 +116,20 @@ struct SharedLink: Codable, Equatable {
         request.httpMethod = "DELETE"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         _ = try? await URLSession.shared.data(for: request)                       // offline: the sign-in is gone here anyway
+    }
+
+    /// Deletes the account on the service: its sign-ins, every memory it shared (the links stop working) and Apple's access for the
+    /// app. Then signed out here. A sign-in the service no longer knows: signed out, Failure.notSignedIn (sign in again to delete).
+    func deleteAccount() async throws {
+        var request = URLRequest(url: server.appendingPathComponent("account"))
+        request.httpMethod = "DELETE"
+        guard let token = Keychain.read()?.token else { throw Failure.notSignedIn }
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 { forget(); throw Failure.notSignedIn }
+        guard status == 204 else { throw Failure.server(status, Self.message(data, status)) }
+        forget()
     }
 
     // MARK: links

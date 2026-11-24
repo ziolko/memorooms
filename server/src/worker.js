@@ -20,7 +20,7 @@
 //                       201 {id, url, expires} | 400 not a SOG / not a JPEG / incomplete | 401 | 403 | 404 no such upload
 //   DELETE /s/<id>      Bearer <token> of the account that shared it (also after signing in again) -> 204 | 401 | 403 | 404
 //   POST   /report      JSON {id, reason, details?, contact?} from the viewer's Report form -> 204 | 400 | 404 | 429 (per reporter, an
-//                       hour) | 503 (all reporters, an hour); kept in D1 (reports) for the operator (README) and e-mailed to
+//                       hour) | 503 (all reporters, an hour); kept in D1 (reports, a year) for the operator (README) and e-mailed to
 //                       REPORT_TO from REPORT_EMAIL (binding MAIL)
 //   GET    /<id>        the link: the viewer page (website/view) with the file's URL and, for link previews (Open Graph), the
 //                       memory's title and thumbnail | the same page with 404 when the splat is gone or expired (it shows that)
@@ -51,6 +51,8 @@ const SESSIONS_PER_USER = 10, MAX_SIGN_IN_BYTES = 16 << 10, MAX_THUMB_BYTES = 51
 const DROP_CHUNK = 100, EXPIRE_ROUNDS = 20;
 // an upload's presigned URLs work this long; it must be finished within UPLOAD_SECONDS + a margin, or it is deleted
 const UPLOAD_SECONDS = 1800, UNFINISHED_SECONDS = 3600;
+/** How long a report is kept (the privacy policy says a year). */
+const REPORT_SECONDS = 365 * 86400;
 const PUBLIC_CACHE = 'public, max-age=300';                         // shared files: a deleted one may be cached this long
 
 export default {
@@ -394,6 +396,7 @@ async function expire(env) {
     await env.DB.prepare(`DELETE FROM pending WHERE id IN (${ids.map(() => '?').join(', ')})`).bind(...ids).run();
   }
   await env.DB.prepare('DELETE FROM uploads WHERE at <= ?').bind(t - 3600).run();
+  await env.DB.prepare('DELETE FROM reports WHERE at <= ?').bind(t - REPORT_SECONDS).run();
 }
 
 async function remove(id, request, env) {

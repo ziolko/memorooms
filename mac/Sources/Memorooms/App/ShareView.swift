@@ -49,16 +49,98 @@ struct ShareButton: View {
         }
     }
 
-    /// Asks first (what signing out means), on the main window.
+    /// Asks first (what signing out means), on the main window; deleting the account is offered at the bottom of that sheet.
     func signOut() {
         let window = NSApp.mainWindow
         open = false
+        SignOutSheet.show(over: window) { choice in
+            switch choice {
+            case .signOut: Task { await Sharing.shared.logOut() }
+            case .deleteAccount: confirmDelete(over: window)
+            case .cancel: break
+            }
+        }
+    }
+
+    private func confirmDelete(over window: NSWindow?) {
         let ask = NSAlert()
-        ask.messageText = "Sign out of sharing?"
-        ask.informativeText = "Memories you shared stay available until their links expire. You can sign in again anytime to share more."
-        ask.addButton(withTitle: "Sign Out"); ask.addButton(withTitle: "Cancel")
-        let done = { (answer: NSApplication.ModalResponse) in if answer == .alertFirstButtonReturn { Task { await Sharing.shared.logOut() } } }
-        if let window { ask.beginSheetModal(for: window, completionHandler: done) } else { done(ask.runModal()) }
+        ask.alertStyle = .warning
+        ask.messageText = "Delete your account?"
+        ask.informativeText = "Your account and all memories you shared will be deleted, and their links will stop working. This can't be undone."
+        ask.addButton(withTitle: "Cancel")                              // the default (Return): deleting needs a click
+        let delete = ask.addButton(withTitle: "Delete Account")
+        delete.hasDestructiveAction = true
+        present(ask, over: window) { answer in
+            guard answer == .alertSecondButtonReturn else { return }
+            Task { @MainActor in
+                do { try await Sharing.shared.deleteAccount() } catch {
+                    let failed = NSAlert()
+                    failed.messageText = "Your account wasn't deleted"
+                    if case Sharing.Failure.notSignedIn = error {
+                        failed.informativeText = "You were signed out. Sign in again in the Share panel, then delete your account."
+                    } else if error is Sharing.Failure {
+                        failed.informativeText = error.localizedDescription
+                    } else {
+                        failed.informativeText = "\(error.localizedDescription) Check your connection and try again."
+                    }
+                    present(failed, over: window) { _ in }
+                }
+            }
+        }
+    }
+
+    /// A sheet over `window` (the alert window right away if there is none); `done` gets the button.
+    private func present(_ alert: NSAlert, over window: NSWindow?, done: @escaping (NSApplication.ModalResponse) -> Void) {
+        // after the previous alert's sheet has gone: a sheet can't open while another one closes
+        DispatchQueue.main.async {
+            if let window { alert.beginSheetModal(for: window, completionHandler: done) } else { done(alert.runModal()) }
+        }
+    }
+}
+
+/// Signing out, asked in a sheet laid out like the system's alerts, with Delete Account in a footer below the buttons (an NSAlert
+/// can't have anything there: deleting is the rare choice, so not a third button).
+struct SignOutSheet: View {
+    enum Choice { case signOut, cancel, deleteAccount }
+    let done: (Choice) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Sign out of sharing?").font(.headline)
+                Text("Memories you shared stay available until their links expire. You can sign in again anytime to share more.")
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 10)
+                HStack(spacing: 10) {
+                    Button { done(.cancel) } label: { Text("Cancel").frame(maxWidth: .infinity) }.keyboardShortcut(.cancelAction)
+                    Button { done(.signOut) } label: { Text("Sign Out").frame(maxWidth: .infinity) }.keyboardShortcut(.defaultAction)
+                }
+                .controlSize(.large).padding(.top, 20)
+            }
+            .padding(22)
+            Divider()
+            HStack {                                                          // the footer: deleting the account
+                Text("Done with sharing for good?").foregroundStyle(.secondary)
+                Spacer()
+                Button("Delete Account…") { done(.deleteAccount) }.buttonStyle(.link)
+            }
+            .font(.footnote).padding(.horizontal, 22).padding(.vertical, 12)
+        }
+        .frame(width: 300)
+    }
+
+    /// The sheet over `window` (a modal window if there is none); `done` once it has closed.
+    @MainActor static func show(over window: NSWindow?, done: @escaping (Choice) -> Void) {
+        let sheet = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+        var picked = Choice.cancel
+        sheet.contentViewController = NSHostingController(rootView: SignOutSheet { choice in
+            picked = choice
+            if let parent = sheet.sheetParent { parent.endSheet(sheet) } else { NSApp.stopModal() }
+        })
+        if let window {
+            window.beginSheet(sheet) { _ in DispatchQueue.main.async { done(picked) } }   // the next sheet after this one has gone
+        } else {
+            NSApp.runModal(for: sheet); sheet.orderOut(nil); done(picked)
+        }
     }
 }
 
@@ -129,7 +211,8 @@ struct AppleSignInButton: NSViewRepresentable {
 
 /// One switch: on - the memory has a link (made when switched on, with upload progress), shown with Copy and Open; off - no link
 /// (switching off stops the link for everyone). Not signed in: the Sign in with Apple button instead of the switch (a link is still
-/// shown - stopping it needs the account that shared it). At the bottom while signed in with Apple: Sign Out (links keep working).
+/// shown - stopping it needs the account that shared it). At the bottom while signed in with Apple: Sign Out (links keep working;
+/// deleting the account is offered there).
 struct SharePanel: View {
     @ObservedObject var model: ShareModel
     let signIn: () -> Void, signOut: () -> Void
