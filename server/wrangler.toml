@@ -7,8 +7,8 @@ routes = [{ pattern = "memorooms.app", custom_domain = true }]
 workers_dev = false                           # only on memorooms.app
 preview_urls = false
 
-# Paths that are files in website/ are served from there without running the Worker; the rest (/upload, /s/<id>, /m/<id>) runs
-# it. ASSETS: the Worker reads the viewer page from there for /m/<id>.
+# Paths that are files in website/ are served from there without running the Worker; the rest (/upload, /<id>, ...) runs it.
+# ASSETS: the Worker reads the viewer page from there for a link (/<id>).
 [assets]
 directory = "website"
 binding = "ASSETS"
@@ -16,21 +16,24 @@ binding = "ASSETS"
 [vars]
 SHARING_OPEN = "true"                        # signed-in users may upload ("false": closed). Only the app's Share button can sign in,
                                              # so its App Store release waits for reporting and the privacy policy
-VIEWER_URL = "https://memorooms.app/m/"      # links: <VIEWER_URL><id> (the viewer page with the memory's title and thumbnail)
-MAX_FILE_BYTES = "104857600"                 # 100 MB per splat (also the Workers free plan's request body limit)
-STORE_CAP_BYTES = "7000000000"               # all splats together; the oldest are deleted after an upload that goes past it.
-                                             # R2's free 10 GB is per account: the peak (+ MAX_FILE_BYTES) and the bucket
-                                             # memorooms (models, samples: ~2.2 GB) stay under it.
-UPLOADS_PER_HOUR = "5"                       # per device, rolling hour
-GLOBAL_UPLOADS_PER_HOUR = "100"              # all devices together, rolling hour (failed attempts too)
-GLOBAL_BYTES_PER_HOUR = "2000000000"         # all devices together: 2 GB an hour (by Content-Length, failed attempts too)
-ALLOWED_ORIGIN = "https://memorooms.app"     # the only site whose pages may read downloads (the viewer)
+VIEWER_URL = "https://memorooms.app/"      # links: <VIEWER_URL><id> (the viewer page with the memory's title and thumbnail)
+MAX_FILE_BYTES = "104857600"                 # 100 MB per splat
+STORE_CAP_BYTES = "100000000000"             # all splats together: 100 GB; the oldest are deleted after an upload that goes past
+                                             # it. Links last their 7 days up to ~450 shares a day of 30 MB; past R2's
+                                             # free 10 GB (per account) storage costs $0.015 per GB-month - at most ~$1.50.
+UPLOADS_PER_HOUR = "5"                       # per account, rolling hour
+GLOBAL_UPLOADS_PER_HOUR = "100"              # all accounts together, rolling hour (unfinished uploads too)
+GLOBAL_BYTES_PER_HOUR = "2000000000"         # all accounts together: 2 GB an hour (declared sizes, unfinished uploads too)
+R2_ACCOUNT_ID = "c3fb8d3924b4315454e91e5b0e4ec6fa"   # R2's S3 API (presigned uploads, copies): <account>.r2.cloudflarestorage.com
+R2_BUCKET = "memorooms-splats"               # the bucket of the SPLATS binding
+FILES_URL = "https://share.memorooms.app/"   # the bucket's public domain: shared files (s/, t/) - README
 LIFETIME_SECONDS = "604800"                  # a link works for at most 7 days
 APPLE_CLIENT_ID = "com.memorooms.ios"        # Sign in with Apple: the app (identity tokens are for it)
 APPLE_TEAM_ID = "6J97B56MD7"                 # the developer team (client secret)
 REPORT_EMAIL = "report@memorooms.app"        # reports are e-mailed from this address (Email Routing on memorooms.app) to REPORT_TO
 # Secrets (`wrangler secret put`): APPLE_KEY_ID, APPLE_PRIVATE_KEY - the team's Sign in with Apple key (README); REPORT_TO - the
-# mailbox for reports, one of Email Routing's verified destination addresses
+# mailbox for reports, one of Email Routing's verified destination addresses; R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY - an R2 API
+# token with Object Read & Write on memorooms-splats only (README)
 
 [[r2_buckets]]
 binding = "SPLATS"
@@ -46,4 +49,4 @@ migrations_dir = "migrations"
 name = "MAIL"
 
 [triggers]
-crons = ["17 * * * *"]                        # hourly: expired splats, old upload records
+crons = ["*/10 * * * *"]                    # expired links, unfinished uploads, old upload records

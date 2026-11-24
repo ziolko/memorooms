@@ -142,7 +142,7 @@ do {
         let picture = args.count > 3 && !args[3].hasPrefix("-") ? Sharing.previewJPEG(URL(fileURLWithPath: args[3])) : nil   // optional: the link preview's image
         let link = try await Sharing.shared.share(splat: splat, title: URL(fileURLWithPath: splat).deletingPathExtension().lastPathComponent,
                                                   preview: picture, dir: dir, over: nil) { _ in }
-        print(link.url, "- expires", link.expiryDate, "- owner token", link.ownerToken)
+        print(link.url, "- expires", link.expiryDate)
     case "debug-link-preview" where args.count == 4:                            // a splat's link preview picture (PreviewModel.linkPreview) -> JPEG
         let preview = PreviewModel(), splat = URL(fileURLWithPath: args[2])
         preview.load(Place(dir: URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("link-preview"), title: "", created: Date(), file: splat))

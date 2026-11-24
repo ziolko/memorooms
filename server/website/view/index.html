@@ -9,13 +9,15 @@
 <link rel="icon" href="/favicon.png">
 <!--
   Viewer of a Memorooms memory in the browser: a SOG file (the app's splat format) rendered with the PlayCanvas engine (MIT license),
-  walked or flown through like in the Mac app's memory view (PlaceViewer). The splat comes from a shared link, /m/<id> (the sharing
-  service, served by the same Worker as this page: server/); /view/ itself goes to the home page. On this machine only (localhost),
-  for development: /view/ opens a file picked or dropped on it, ?api=<url> takes shared links from another service, ?src=<url> opens
-  any file - not on the public site, where a link must not show content that is not ours to take down.
+  walked or flown through like in the Mac app's memory view (PlaceViewer). The splat comes from a shared link, /<id>: the sharing
+  service (the same Worker as this page: server/) puts the file's URL in the page (meta memorooms:file, the bucket's public domain)
+  while the link works. /view/ itself goes to the home page. On this machine only (localhost), for development: /view/ opens a file
+  picked or dropped on it, ?src=<url> opens any file - not on the public site, where a link must not show content that is not ours
+  to take down.
 
-  - Look: the app's memory view, dark: a top bar over a gradient (back link, the memory's name in the middle, "Ghost mode" while going
-    through walls, the speed menu), the controls in a glass panel in the middle until the first drag or key, hints in the same glass.
+  - Look: the app's memory view, dark: a top bar over a gradient (the app's icon and name linking home, the memory's name in the
+    middle, a menu … with ghost mode, speed and Report), the controls in a glass panel in the middle until the first drag or key,
+    hints in the same glass.
     Icons are drawn here after the app's SF Symbols (those may only be used in apps on Apple platforms); the ghost is the app's own.
   - Start: the pose of the recording's first frame and its field of view (the memorooms metadata in meta.json `extras`); splats without
     it start in the middle of their gaussians, flying.
@@ -45,7 +47,7 @@
   .fade { transition: opacity 0.2s ease-out, transform 0.2s ease-out; }
   .fade.out { opacity: 0; transform: translate(-50%, -50%) scale(0.96) !important; pointer-events: none; }
 
-  /* top bar: back, the name in the middle of the window, ghost mode, speed */
+  /* top bar: home, the name in the middle of the window, the menu (…) */
   #top { position: fixed; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 12px;
     padding: max(14px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 10px max(16px, env(safe-area-inset-left));
     background: linear-gradient(rgba(0, 0, 0, 0.55), rgba(0, 0, 0, 0)); pointer-events: none; }
@@ -53,14 +55,21 @@
   #top .spacer { flex: 1; pointer-events: none; }
   .bar-button { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; opacity: 1; }
   .bar-button:hover { opacity: 0.8; }
+  .app-icon { width: 24px; height: 24px; border-radius: 6px; }
+  /* the menu's button: a finger-sized target (44 pt) around a small mark, reaching into the bar's padding */
+  #more { justify-content: center; min-width: 48px; min-height: 44px; margin: -10px -14px -10px -4px; padding: 0 6px; }
+  #more .icon { width: 20px; height: 20px; }
   .bar-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
   #name { position: absolute; left: 50%; transform: translateX(-50%); max-width: min(360px, 40vw); font-weight: 700; text-align: center;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
-  #speedMenu { position: fixed; min-width: 92px; padding: 5px; border-radius: 10px; }
-  #speedMenu button { display: flex; align-items: center; gap: 6px; width: 100%; padding: 3px 10px 3px 6px; border-radius: 5px; text-align: left; }
-  #speedMenu button:hover, #speedMenu button:focus-visible { background: var(--accent); outline: none; }
-  #speedMenu .check { width: 14px; visibility: hidden; }
-  #speedMenu [aria-checked="true"] .check { visibility: visible; }
+  /* the bar's menu (…): ghost mode, speed, Report */
+  #moreMenu { position: fixed; min-width: 170px; padding: 5px; border-radius: 10px; }
+  #moreMenu button { display: flex; align-items: center; gap: 6px; width: 100%; padding: 7px 12px 7px 8px; border-radius: 5px; text-align: left; white-space: nowrap; }
+  #moreMenu button:hover, #moreMenu button:focus-visible { background: var(--accent); outline: none; }
+  #moreMenu .check { width: 14px; visibility: hidden; }
+  #moreMenu [aria-checked="true"] .check { visibility: visible; }
+  #moreMenu .heading { padding: 8px 12px 2px 28px; color: var(--secondary); font-size: 12px; }
+  #moreMenu hr { border: 0; border-top: 1px solid rgba(255, 255, 255, 0.15); margin: 5px 4px; }
 
   /* controls in the middle until the first drag or key; hints (blocked by a wall, B) in the same place and glass */
   .center { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); border-radius: 36px; pointer-events: none; }
@@ -76,8 +85,8 @@
     #hint .item { white-space: normal; }
     .item { font-size: 17px; gap: 12px; }
     .item svg.icon { width: 34px; height: 26px; }
+    #home .label { display: none; }
     #name { max-width: 34vw; }
-    #ghost .label, #reportLink .label { display: none; }
   }
 
   /* opening, failing, choosing a file: in the middle of the black window, like the app's progress view */
@@ -93,12 +102,20 @@
   #credit { position: fixed; right: 12px; bottom: max(10px, env(safe-area-inset-bottom)); max-width: min(560px, calc(100% - 24px)); text-align: right;
             color: var(--secondary); font-size: 11px; pointer-events: none; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7); }
 
-  /* Report: a button in the top bar (shared links only), and its form in the middle */
-  #report { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(420px, calc(100vw - 32px)); border-radius: 22px;
+  /* Report (the … menu, shared links only): its form in the middle */
+  #report, #about { z-index: 10; position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(420px, calc(100vw - 32px)); border-radius: 22px;
     padding: 22px 24px; display: flex; flex-direction: column; gap: 12px; font-size: 14px; -webkit-user-select: text; user-select: text; }
   /* a form is read and typed in: a nearly opaque dark sheet over the room, not the hints' see-through glass */
-  #report.glass { background: rgba(28, 28, 30, 0.9); }
-  #report h2 { margin: 0; font-size: 17px; }
+  #report.glass, #about.glass { background: rgba(28, 28, 30, 0.9); }
+  #report h2, #about h2 { margin: 0; font-size: 17px; }
+  /* About (the … menu): what Memorooms is, the App Store */
+  #about { align-items: center; text-align: center; }
+  #about img { width: 64px; height: 64px; border-radius: 14px; }
+  #about p { margin: 0; line-height: 1.4; }
+  #about .note { color: var(--secondary); font-size: 12px; }
+  #about .row { display: flex; gap: 10px; margin-top: 4px; }
+  #about button.secondary { padding: 6px 14px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); font-weight: 600; }
+  #about .pill { margin-top: 0; }
   #report input[type=radio] { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
   #report ::placeholder { color: rgba(255, 255, 255, 0.55); }
   #report label.reason { display: flex; align-items: center; gap: 8px; }
@@ -113,16 +130,31 @@
   #report button.pill { margin-top: 0; }
   #report .done { color: var(--secondary); }
 
-  #joy { position: fixed; width: 120px; height: 120px; margin: -60px 0 0 -60px; border-radius: 50%; pointer-events: none; }
+  /* touch: the stick (bottom left) and up / down (bottom right), always there once the memory is open */
+  #joy { position: fixed; left: max(24px, calc(env(safe-area-inset-left) + 12px)); bottom: max(40px, calc(env(safe-area-inset-bottom) + 28px));
+    width: 120px; height: 120px; border-radius: 50%; pointer-events: none; }
   #joy div { position: absolute; left: 50%; top: 50%; width: 48px; height: 48px; margin: -24px 0 0 -24px; border-radius: 50%; background: rgba(255, 255, 255, 0.85); }
+  #lift { position: fixed; right: max(24px, calc(env(safe-area-inset-right) + 12px)); bottom: max(40px, calc(env(safe-area-inset-bottom) + 28px));
+    display: flex; flex-direction: column; gap: 12px; }
+  #lift.hidden { display: none; }
+  #lift button { width: 54px; height: 54px; border-radius: 50%; display: grid; place-items: center; touch-action: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  #lift button.held { background: rgba(255, 255, 255, 0.35); }
+  #lift .icon { width: 22px; height: 22px; }
+  /* iOS: the controls ask before the system does (its question needs a tap on a button); they stay until answered */
+  #motionAsk { grid-column: 1 / -1; pointer-events: auto; display: flex; flex-direction: column; align-items: center; gap: 12px;
+    margin-top: 4px; font-size: 17px; text-align: center; }
+  #motionAsk.hidden { display: none; }
+  #controls.aside { visibility: hidden; }
+  #motionAsk div { display: flex; gap: 10px; }
+  #motionAsk button { padding: 8px 18px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
+  #motionAsk .pill { margin-top: 0; }
+  #motionAsk .later { background: rgba(255, 255, 255, 0.14); }
 </style>
 </head>
 <body>
 <svg width="0" height="0" style="position: absolute">
   <defs>
-    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
-    <symbol id="i-flag" viewBox="0 0 24 24"><path d="M5.5 21V4"/><path d="M5.5 4.5c4-2 7 2 13 0v9c-6 2-9-2-13 0"/></symbol>
-    <symbol id="i-hare" viewBox="0 0 24 24"><path d="M3.5 17.5c0-4 3.6-7 8-7 1.3 0 2.5.2 3.5.7l1.2-4.6c.3-1.3 1.9-1.6 2.5-.4.4.8.2 2-.3 3.2l-.8 2.1c1.9 1 3.4 2.8 3.4 4.6 0 1-.8 1.7-1.8 1.7H17l1 1.7M5.5 18.5H3.5M12.5 19.2l-1.2-1.7"/><path d="M14.6 6.4c-.2-1.3.9-2.4 1.9-2.1"/><circle cx="18.4" cy="14.3" r="0.4"/></symbol>
     <symbol id="i-hand" viewBox="0 0 34 24"><path d="M2 8c3-5 7 3 10-1s-1-6 2-6 4 5 7 3"/><path d="M14 22v-3l-3.6-4.4c-.7-.9.4-2.2 1.4-1.5L14 14.6V7.6a1.3 1.3 0 0 1 2.6 0V13m0-1.6v-1a1.3 1.3 0 0 1 2.6 0V13m0-1.4a1.3 1.3 0 0 1 2.6 0V13m0-.6a1.3 1.3 0 0 1 2.6 0v4.4c0 2.4-1.3 4-2.4 5.2"/></symbol>
     <symbol id="i-keyboard" viewBox="0 0 30 20"><rect x="1.5" y="2" width="27" height="16" rx="3"/><path d="M6 7h.01M10 7h.01M14 7h.01M18 7h.01M22 7h.01M24 7h.01M6 10.5h.01M10 10.5h.01M14 10.5h.01M18 10.5h.01M22 10.5h.01M9 14h12" stroke-width="1.9"/></symbol>
     <symbol id="i-space" viewBox="0 0 30 20"><path d="M3 7v6.5h24V7"/></symbol>
@@ -137,27 +169,33 @@
 <canvas id="canvas" tabindex="0"></canvas>
 
 <div id="top" class="hidden">
-  <a class="bar-button" href="https://memorooms.app/"><svg class="icon"><use href="#i-back"/></svg>Memorooms</a>
+  <a id="home" class="bar-button" href="https://memorooms.app/" aria-label="Memorooms"><img class="app-icon" src="/favicon.png" alt=""><span class="label">Memorooms</span></a>
   <div id="name"></div>
   <div class="spacer"></div>
-  <button id="ghost" class="bar-button hidden" title="Going through walls, ceilings and floors. Space or click: they stop you again"><svg class="icon"><use href="#i-ghost"/></svg><span class="label">Ghost mode</span></button>
-  <button id="speed" class="bar-button" aria-haspopup="menu" aria-expanded="false" title="Moving speed"><svg class="icon"><use href="#i-hare"/></svg><span id="speedText">1×</span></button>
-  <button id="reportLink" class="bar-button hidden" title="Report this memory"><svg class="icon"><use href="#i-flag"/></svg><span class="label">Report</span></button>
+  <button id="more" class="bar-button" aria-haspopup="menu" aria-expanded="false" aria-label="More"><svg class="icon" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/></svg></button>
 </div>
-<div id="speedMenu" class="glass hidden" role="menu"></div>
+<div id="moreMenu" class="glass hidden" role="menu"></div>
 
 <div id="controls" class="center glass fade hidden">
   <div class="item key"><svg class="icon"><use href="#i-hand"/></svg>Drag to look around</div>
   <div class="item key"><svg class="icon"><use href="#i-keyboard"/></svg>W A S D or arrows to walk</div>
-  <div class="item key"><svg class="icon"><use href="#i-space"/></svg>Space to go through walls</div>
   <div class="item key"><svg class="icon"><use href="#i-updown"/></svg>E / Q to go up or down</div>
   <div class="item key"><svg class="icon"><use href="#i-shift"/></svg>Hold Shift to go faster</div>
   <div class="item touch"><svg class="icon"><use href="#i-hand"/></svg>Drag to look around</div>
-  <div class="item touch"><svg class="icon"><use href="#i-joystick"/></svg>Hold the left side to walk</div>
+  <div class="item touch"><svg class="icon"><use href="#i-joystick"/></svg>Use the stick to walk</div>
+  <div class="item touch"><svg class="icon"><use href="#i-updown"/></svg>Hold the arrows to go up or down</div>
+  <div id="motionAsk" class="touch hidden"><span>Look around by moving your phone?</span><div><button class="later" id="motionLater">Not now</button><button class="pill" id="motionAllow">Allow</button></div></div>
 </div>
 <div id="hint" class="center glass fade out"><div class="item"><svg class="icon"><use id="hintIcon" href="#i-space"/></svg><span id="hintText"></span></div></div>
 <div id="info"></div>
 <div id="credit"></div>
+<div id="about" class="glass hidden" role="dialog" aria-labelledby="aboutTitle">
+  <img src="/icon.png" alt="">
+  <h2 id="aboutTitle">Memorooms</h2>
+  <p>Film a room with your iPhone. Your Mac turns it into a 3D place you can walk around in, and share as a link like this one.</p>
+  <p class="note">Free, for iPhone and Mac.</p>
+  <div class="row"><button type="button" class="secondary" id="aboutClose">Close</button><a class="pill" href="https://apps.apple.com/us/app/memorooms/id6832334198">Get it on the App Store</a></div>
+</div>
 <form id="report" class="glass hidden">
   <h2>Report this memory</h2>
   <div>What's wrong with it?</div>
@@ -172,6 +210,10 @@
     <button type="button" class="secondary" id="reportCancel">Cancel</button><button type="submit" class="pill">Send</button></div>
 </form>
 <div id="joy" class="glass hidden"><div></div></div>
+<div id="lift" class="hidden">
+  <button id="liftUp" class="glass" aria-label="Up"><svg class="icon" viewBox="0 0 24 24"><path d="M5 15l7-7 7 7"/></svg></button>
+  <button id="liftDown" class="glass" aria-label="Down"><svg class="icon" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
+</div>
 
 <div id="loading" class="message hidden"><div class="spinner"></div><div>Opening your memory…</div><div id="status" class="detail"></div></div>
 <div id="error" class="message hidden"><div id="errorTitle">This memory couldn't be opened.</div><div id="errorText" class="detail"></div><a class="pill" href="https://memorooms.app/">Memorooms</a></div>
@@ -182,7 +224,7 @@
 </div>
 
 <script type="module">
-import * as pc from '/view/vendor/playcanvas-2.24.2.min.mjs';   // absolute: the page is also served at /m/<id>
+import * as pc from '/view/vendor/playcanvas-2.24.2.min.mjs';   // absolute: the page is also served at /<id>
 
 const $ = (id) => document.getElementById(id);
 const show = (id, on = true) => $(id).classList.toggle('hidden', !on);
@@ -513,6 +555,7 @@ const hintShown = (text) => !$('hint').classList.contains('out') && $('hintText'
 
 /** The controls panel: shown when a memory opens, faded out (0.6 s) by the first drag or key. */
 function showControls(on) {
+  if (!on && state.asking) return;                                         // the question in them waits for an answer (offerMotion)
   state.controls = on;
   const c = $('controls');
   c.style.transition = on ? '' : 'opacity 0.6s ease-out, transform 0.6s ease-out';
@@ -596,8 +639,7 @@ function setThroughWalls(on) {
     const f = s.C[1] - s.eyeHeight, g = s.walker.support(s.C[0], s.C[2], f - s.walker.step, f + s.walker.step);
     if (g !== null) { s.walking = true; s.feet = f; s.feetTarget = g; }
   }
-  show('ghost', on);
-  if (fromWall) hint(touchUI ? 'Tap the ghost to stop going through walls' : 'Press Space again to stop going through walls');
+  if (fromWall) hint(touchUI ? 'Turn ghost mode off in the … menu' : 'Press Space again to stop going through walls');
   else hideHint();
 }
 
@@ -611,14 +653,14 @@ function stepMove(dt) {
   const s = state, axis = (p, n) => (s.keys.has(p) ? 1 : 0) - (s.keys.has(n) ? 1 : 0);
   const speed = BASE_SPEED * s.speed * (s.fast ? 3 : 1);
   let target = [axis('w', 's') * speed, axis('d', 'a') * speed, axis('e', 'q') * speed], along = null;
-  if (s.joy) target = [-s.joy.y * speed, s.joy.x * speed, 0];
+  if (s.joy) { target[0] = -s.joy.y * speed; target[1] = s.joy.x * speed; }
   const blend = 1 - Math.exp(-dt / RAMP);
   for (let i = 0; i < 3; i++) s.velocity[i] += (target[i] - s.velocity[i]) * blend;
   if (s.velocity.every((v) => Math.abs(v) < 0.01) && !(s.walking && Math.abs(s.feetTarget - s.feet) > 0.001)) { s.velocity = [0, 0, 0]; return; }
   if (s.joy && s.throughWalls) {                                           // touch, ghost mode: fly along the view, pitch included
     const { forward, right } = axes(), f = s.velocity[0] * dt, r = s.velocity[1] * dt;
     along = [forward[0] * f + right[0] * r, forward[1] * f, forward[2] * f + right[2] * r];
-    move(0, 0, 0, along);
+    move(0, 0, s.velocity[2] * dt, along);
   } else move(s.velocity[0] * dt, s.velocity[1] * dt, s.velocity[2] * dt);
   if (s.walking) { s.feet += (s.feetTarget - s.feet) * (1 - Math.exp(-dt / 0.15)); s.C[1] = s.feet + walkingEye(); }
 }
@@ -626,9 +668,11 @@ function stepMove(dt) {
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Loading
 
+const GONE = () => Object.assign(new Error('Shared memories stay up for up to 7 days, or until the person who shared them stops sharing.'), { gone: true });
+
 async function fetchWithProgress(url) {
   const response = await fetch(url);
-  if (response.status === 404) throw Object.assign(new Error('Shared memories stay up for up to 7 days, or until the person who shared them stops sharing.'), { gone: true });
+  if (response.status === 404) throw GONE();
   if (!response.ok) throw new Error(`Couldn't download the memory (${response.status}).`);
   const total = Number(response.headers.get('content-length')) || 0;
   if (!response.body) return response.arrayBuffer();
@@ -730,7 +774,7 @@ function frame(dt) {
   app.renderNextFrame = true;
   if (!debug) return;
   frames++;
-  if (now - infoTime > 1000) { $('info').textContent = `${Math.round(frames * 1000 / (now - infoTime))} fps · ${app.graphicsDevice.isWebGPU ? 'WebGPU' : 'WebGL 2'} · sort ${app.scene.gsplat?.currentRenderer === pc.GSPLAT_RENDERER_RASTER_GPU_SORT ? 'GPU' : 'CPU'}`; infoTime = now; frames = 0; }
+  if (now - infoTime > 1000) { $('info').textContent = `${Math.round(frames * 1000 / (now - infoTime))} fps · ${app.graphicsDevice.isWebGPU ? 'WebGPU' : 'WebGL 2'} · sort ${app.scene.gsplat?.currentRenderer === pc.GSPLAT_RENDERER_RASTER_GPU_SORT ? 'GPU' : 'CPU'}${touchUI ? ` · orientation ${sensors.orientation} (${sensors.orientationEvents}) · motion ${sensors.motion} (${sensors.motionEvents})${motion.agree ? `, ${motion.agree < 0 ? 'reversed' : 'as is'}` : ''}` : ''}`; infoTime = now; frames = 0; }
 }
 
 async function open(buffer, name) {
@@ -774,37 +818,171 @@ async function open(buffer, name) {
   const title = ours.title || name.replace(/\.sog$/i, '');
   $('name').textContent = title; document.title = `${title} – Memorooms`;
   $('credit').textContent = typeof ours.credit === 'string' ? ours.credit.slice(0, 300) : '';
-  show('loading', false); show('top'); show('reportLink', Boolean(shared));
+  show('loading', false); show('top');
+  if (touchUI) offerMotion();
   $('canvas').focus();
   showControls(true);
 }
 
-// speed menu (as the app's: 1× = BASE_SPEED world units per second, ×3 with Shift), remembered in this browser
+// speed (as the app's: 1× = BASE_SPEED world units per second, ×3 with Shift), in the … menu, remembered in this browser
 const speedText = (v) => `${v}×`;
 function setSpeed(v) {
-  state.speed = v; $('speedText').textContent = speedText(v);
-  for (const b of $('speedMenu').children) b.setAttribute('aria-checked', String(Number(b.dataset.speed) === v));
+  state.speed = v;
   try { localStorage.setItem('speed', String(v)); } catch { /* storage unavailable */ }
 }
-for (const v of SPEEDS) {
-  const b = document.createElement('button');
-  b.setAttribute('role', 'menuitemradio'); b.dataset.speed = String(v);
-  b.innerHTML = `<svg class="icon check"><use href="#i-check"/></svg>${speedText(v)}`;
-  b.addEventListener('click', () => { setSpeed(v); toggleSpeedMenu(false); });
-  $('speedMenu').append(b);
-}
-function toggleSpeedMenu(on = $('speedMenu').classList.contains('hidden')) {
-  if (on) {
-    const r = $('speed').getBoundingClientRect(), menu = $('speedMenu');
-    show('speedMenu');
-    menu.style.top = `${r.bottom + 6}px`; menu.style.left = `${Math.min(r.left, window.innerWidth - menu.offsetWidth - 8)}px`;
-  } else show('speedMenu', false);
-  $('speed').setAttribute('aria-expanded', String(on));
-}
 try { const saved = Number(localStorage.getItem('speed')); setSpeed(SPEEDS.includes(saved) ? saved : 1); } catch { setSpeed(1); }
-$('speed').addEventListener('click', (e) => { e.stopPropagation(); toggleSpeedMenu(); });
-window.addEventListener('pointerdown', (e) => { if (!$('speedMenu').contains(e.target) && e.target.closest('#speed') === null) toggleSpeedMenu(false); });
-$('ghost').addEventListener('click', () => setThroughWalls(false));
+// the bar's menu (…): ghost mode, speed and Report, built when it opens (it shows the current state)
+function toggleMoreMenu(on = $('moreMenu').classList.contains('hidden')) {
+  const menu = $('moreMenu');
+  if (on) {
+    const item = (label, action, checked) => {
+      const b = document.createElement('button');
+      b.setAttribute('role', checked === undefined ? 'menuitem' : 'menuitemcheckbox');
+      if (checked !== undefined) b.setAttribute('aria-checked', String(checked));
+      b.innerHTML = '<svg class="icon check"><use href="#i-check"/></svg>';
+      b.append(label);
+      b.addEventListener('click', () => { toggleMoreMenu(false); action(); });
+      return b;
+    };
+    menu.replaceChildren();
+    menu.append(item('Ghost mode', toggleGhost, state.throughWalls), document.createElement('hr'));
+    menu.append(Object.assign(document.createElement('div'), { className: 'heading', textContent: 'Speed' }));
+    for (const v of SPEEDS) menu.append(item(speedText(v), () => setSpeed(v), state.speed === v));
+    menu.append(document.createElement('hr'), item('About Memorooms', () => openSheet('about', true)));
+    if (shared) menu.append(item('Report this memory…', startReport));
+    show('moreMenu');
+    const r = $('more').getBoundingClientRect();
+    menu.style.top = `${r.bottom + 6}px`; menu.style.left = `${Math.max(8, Math.min(r.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 8))}px`;
+  } else show('moreMenu', false);
+  $('more').setAttribute('aria-expanded', String(on));
+}
+$('more').addEventListener('click', (e) => { e.stopPropagation(); toggleMoreMenu(); });
+window.addEventListener('pointerdown', (e) => { if (!$('moreMenu').contains(e.target) && e.target.closest('#more') === null) toggleMoreMenu(false); });
+function toggleGhost() {
+  setThroughWalls(!state.throughWalls);
+  hint(state.throughWalls ? 'Ghost mode: you go through walls, ceilings and floors' : 'Ghost mode off: walls stop you again');
+}
+// Moving the phone looks around (touch): from the start, or on iOS once allowed (offerMotion). The view turns as much as the phone's back does since the last reading (heading and pitch of its back, from
+// deviceorientation: earth frame Z·X·Y of alpha, beta, gamma); dragging still turns it too. The screen's rotation doesn't change
+// where the back points.
+// The readings shake a little: heading and pitch go through a One Euro filter (Casiez et al. 2012) - a low-pass whose cutoff rises
+// with the speed of the turn: still or slow, strongly smoothed (no shake); fast, hardly at all (no lag).
+const TILT_MIN_CUTOFF = 1.0, TILT_BETA = 4, TILT_D_CUTOFF = 1.0;           // Hz, Hz per rad/s, Hz
+function oneEuro() {
+  let x = null, dx = 0, t0 = 0;
+  const alpha = (cutoff, dt) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
+  return (value, t) => {
+    if (x === null) { x = value; t0 = t; return x; }
+    const dt = Math.max(1e-3, t - t0); t0 = t;
+    dx += alpha(TILT_D_CUTOFF, dt) * ((value - x) / dt - dx);
+    x += alpha(TILT_MIN_CUTOFF + TILT_BETA * Math.abs(dx), dt) * (value - x);
+    return x;
+  };
+}
+let tiltLast = null, tiltAsked = false, tiltBetaGamma = null, tiltHeading = 0, tiltRaw = null;
+const smoothHeading = oneEuro(), smoothPitch = oneEuro();
+function onTilt(e) {
+  if (e.alpha === null || e.beta === null || e.gamma === null) return;
+  tiltBetaGamma = [e.beta, e.gamma];
+  const r = Math.PI / 180, ca = Math.cos(e.alpha * r), sa = Math.sin(e.alpha * r), cb = Math.cos(e.beta * r), sb = Math.sin(e.beta * r);
+  const cg = Math.cos(e.gamma * r), sg = Math.sin(e.gamma * r);
+  const east = -ca * sg - sa * sb * cg, north = -sa * sg + ca * sb * cg, up = -cb * cg;   // where the back points
+  const heading = Math.atan2(east, north), level = Math.abs(up) < 0.97, t = performance.now() / 1000;
+  // the heading unwrapped (it jumps at ±π) and held while straight up or down, where it means nothing
+  if (tiltRaw !== null && level) tiltHeading += Math.atan2(Math.sin(heading - tiltRaw), Math.cos(heading - tiltRaw));
+  tiltRaw = heading;
+  const now = { heading: smoothHeading(tiltHeading, t), pitch: smoothPitch(Math.asin(Math.max(-1, Math.min(1, up))), t) };
+  if (tiltLast) {
+    state.yaw -= now.heading - tiltLast.heading;                           // heading grows turning right, the view's yaw turning left
+    state.pitch = Math.max(-1.5, Math.min(1.5, state.pitch + now.pitch - tiltLast.pitch));
+  }
+  tiltLast = now;
+}
+// Moving the phone also moves you a little (devicemotion: acceleration without gravity, in the phone's frame), like the stick does
+// (walls stop it; walking keeps to the floor): the acceleration summed into a velocity, the velocity into a step. A move speeds the
+// phone up, then slows it down - the two cancel, so the velocity must not fade during the move's first MOTION_WINDOW s; after
+// that it fades fast (an accelerometer's drift adds up over time, a deliberate move is short). Only a deliberate move counts: one
+// whose acceleration reached MOTION_FIRM - the drift of a phone held still, or the sway of a hand, never does. A move ends (the
+// velocity back to 0) once the phone has been still for MOTION_STILL s.
+const MOTION_NOISE = 0.15, MOTION_FIRM = 1.0, MOTION_STILL = 0.08, MOTION_WINDOW = 1, MOTION_MAX_SPEED = 1.5;   // m/s², m/s², s, s, m/s
+const motion = { v: [0, 0, 0], still: 0, age: 0, firm: false, agree: 0 };   // the move's velocity in the view's frame: right, up, back
+function onMotion(e) {
+  const a = e.acceleration, dt = Math.min(0.05, (e.interval > 1 ? e.interval / 1000 : e.interval) || 1 / 60);
+  if (!a || a.x === null || !state.walker) return;
+  // Browsers differ in the sign of the readings (Safari on iOS reports them reversed). Gravity tells: the part of
+  // accelerationIncludingGravity that isn't acceleration must point where the orientation (beta, gamma) says the phone's up is -
+  // per the specification 9.81 · (-cos β sin γ, sin β, cos β cos γ). `agree` sums the evidence; negative: the readings are reversed.
+  const g = e.accelerationIncludingGravity;
+  if (g && g.x !== null && tiltBetaGamma) {
+    const r = Math.PI / 180, [b, c] = tiltBetaGamma.map((v) => v * r);
+    const expected = [-Math.cos(b) * Math.sin(c), Math.sin(b), Math.cos(b) * Math.cos(c)];
+    const dot = (g.x - a.x) * expected[0] + (g.y - a.y) * expected[1] + (g.z - a.z) * expected[2];
+    motion.agree = Math.max(-50, Math.min(50, motion.agree + Math.sign(dot)));
+  }
+  const sign = motion.agree < 0 ? -1 : 1;
+  // the phone's x right and y up along the screen, z out of it; the screen's rotation turns x, y
+  const turn = ((screen.orientation?.angle ?? window.orientation ?? 0) * Math.PI) / 180, c = Math.cos(turn), sn = Math.sin(turn);
+  const acc = [a.x * c + a.y * sn, -a.x * sn + a.y * c, a.z].map((v) => (Math.abs(v) < MOTION_NOISE ? 0 : v * sign));
+  motion.still = acc.every((v) => v === 0) ? motion.still + dt : 0;
+  if (motion.still >= MOTION_STILL) { Object.assign(motion, { v: [0, 0, 0], age: 0, firm: false }); return; }
+  motion.age += dt;
+  if (Math.hypot(...acc) >= MOTION_FIRM) motion.firm = true;
+  const fade = motion.age > MOTION_WINDOW ? Math.exp(-dt / 0.15) : 1;
+  motion.v = motion.v.map((v, i) => Math.max(-MOTION_MAX_SPEED, Math.min(MOTION_MAX_SPEED, (v + acc[i] * dt) * fade)));
+  if (!motion.firm) return;
+  const [right, up, back] = motion.v.map((v) => v * dt);
+  move(-back, right, state.walking ? 0 : up);
+}
+/** Orientation and motion, asked for where the browser wants it (iOS). Both requests start at once, within the touch: a request
+ *  made after awaiting the other is no longer part of the gesture and is refused (iOS shows one question for both). */
+// (?debug: the requests' answers and the readings that came, in the info line)
+const sensors = { orientation: 'not asked', motion: 'not asked', orientationEvents: 0, motionEvents: 0 };
+function startTilt() {
+  const ask = (api, name) => {
+    if (!api) { sensors[name] = 'unsupported'; return Promise.resolve(false); }
+    if (typeof api.requestPermission !== 'function') { sensors[name] = 'no question'; return Promise.resolve(true); }
+    sensors[name] = 'asking';
+    return api.requestPermission().then((answer) => { sensors[name] = answer; return answer === 'granted'; },
+      (error) => { sensors[name] = `error: ${error?.message ?? error}`; return false; });
+  };
+  const orientation = ask(window.DeviceOrientationEvent, 'orientation'), moving = ask(window.DeviceMotionEvent, 'motion');
+  orientation.then((ok) => { if (ok) window.addEventListener('deviceorientation', (e) => { sensors.orientationEvents++; onTilt(e); }); });
+  moving.then((ok) => { if (ok) window.addEventListener('devicemotion', (e) => { sensors.motionEvents++; onMotion(e); }); });
+}
+// iOS asks only from a tap on a button (not a touch on the page): the controls ask first (they stay, without the stick and the
+// up / down buttons, until answered), iOS itself after Allow; "Not now" holds for this visit only. iOS remembers its own
+// answer for the site: asked without a tap, it gives that answer at once (and refuses only while it has none) - then no question.
+// Elsewhere (no question) the phone's motion is used from the start.
+const motionNeedsAsking = typeof window.DeviceOrientationEvent?.requestPermission === 'function';
+async function offerMotion() {
+  if (motionNeedsAsking && !tiltAsked) {
+    state.asking = true;                                                   // until iOS tells whether it knows the answer
+    const known = await DeviceOrientationEvent.requestPermission().catch(() => null);
+    if (known === null) { show('motionAsk'); show('more', false); return; }   // not decided yet: our question (the menu waits)
+    state.asking = false;
+    if (known === 'granted') { tiltAsked = true; startTilt(); }
+  } else if (!motionNeedsAsking && !tiltAsked) { tiltAsked = true; startTilt(); }
+  show('joy'); show('lift');
+}
+function motionAnswered(allowed) {
+  if (allowed) { tiltAsked = true; startTilt(); }                          // within the tap: iOS asks now
+  state.asking = false; show('motionAsk', false); show('more');
+  showControls(false); show('joy'); show('lift');
+}
+$('motionAllow').addEventListener('click', () => motionAnswered(true));
+$('motionLater').addEventListener('click', () => motionAnswered(false));
+
+// up / down (touch): held like E / Q
+for (const [id, key] of [['liftUp', 'e'], ['liftDown', 'q']]) {
+  const button = $(id), end = () => { state.keys.delete(key); button.classList.remove('held'); };
+  button.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); button.setPointerCapture(e.pointerId);
+    state.keys.add(key); button.classList.add('held');
+    if (state.controls) showControls(false);
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) button.addEventListener(type, end);
+  button.addEventListener('contextmenu', (e) => e.preventDefault());
+}
 $('hint').addEventListener('click', () => { if ($('hint').classList.contains('tappable')) setThroughWalls(true); });
 for (const el of document.querySelectorAll(touchUI ? '#controls .key' : '#controls .touch')) el.remove();
 if (touchUI) $('hintIcon').setAttribute('href', '#i-ghost');                 // no Space key on touch: the hints are about ghost mode
@@ -816,32 +994,31 @@ const canvas = $('canvas');
 const pointers = new Map();                                                // pointerId -> {x, y, role: 'look' | 'joy', x0, y0}
 canvas.addEventListener('pointerdown', (e) => {
   canvas.setPointerCapture(e.pointerId); canvas.focus();
-  const joy = e.pointerType === 'touch' && e.clientX < window.innerWidth * 0.4 && !state.joy;
-  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, role: joy ? 'joy' : 'look' });
-  if (joy) {
-    state.joy = { x: 0, y: 0, id: e.pointerId };
-    Object.assign($('joy').style, { left: `${e.clientX}px`, top: `${e.clientY}px` }); show('joy');
-    $('joy').firstElementChild.style.transform = '';
-  }
+  // a touch on the stick (or just around it) steers from the stick's middle; anywhere else looks around
+  const r = $('joy').getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  const joy = touchUI && !$('joy').classList.contains('hidden') && Math.hypot(e.clientX - cx, e.clientY - cy) < JOY_RADIUS * 1.5 && !state.joy;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: cx, y0: cy, role: joy ? 'joy' : 'look' });
+  if (joy) { state.joy = { x: 0, y: 0, id: e.pointerId }; steer(pointers.get(e.pointerId), e); }
   if (state.controls) showControls(false);
 });
 canvas.addEventListener('pointermove', (e) => {
   const p = pointers.get(e.pointerId);
   if (!p) return;
-  if (p.role === 'look') look(e.clientX - p.x, e.clientY - p.y);
-  else {
-    let dx = e.clientX - p.x0, dy = e.clientY - p.y0;
-    const length = Math.hypot(dx, dy);
-    if (length > JOY_RADIUS) { dx *= JOY_RADIUS / length; dy *= JOY_RADIUS / length; }
-    state.joy.x = dx / JOY_RADIUS; state.joy.y = dy / JOY_RADIUS;
-    $('joy').firstElementChild.style.transform = `translate(${dx}px, ${dy}px)`;
-  }
+  if (p.role === 'look') look(e.clientX - p.x, e.clientY - p.y); else steer(p, e);
   p.x = e.clientX; p.y = e.clientY;
 });
+/** The stick: the touch's offset from its middle, at most JOY_RADIUS. */
+function steer(p, e) {
+  let dx = e.clientX - p.x0, dy = e.clientY - p.y0;
+  const length = Math.hypot(dx, dy);
+  if (length > JOY_RADIUS) { dx *= JOY_RADIUS / length; dy *= JOY_RADIUS / length; }
+  state.joy.x = dx / JOY_RADIUS; state.joy.y = dy / JOY_RADIUS;
+  $('joy').firstElementChild.style.transform = `translate(${dx}px, ${dy}px)`;
+}
 const release = (e) => {
   const p = pointers.get(e.pointerId);
   pointers.delete(e.pointerId);
-  if (p?.role === 'joy') { state.joy = null; show('joy', false); }
+  if (p?.role === 'joy') { state.joy = null; $('joy').firstElementChild.style.transform = ''; }
 };
 canvas.addEventListener('pointerup', release);
 canvas.addEventListener('pointercancel', release);
@@ -857,7 +1034,7 @@ window.addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || !state.walker || e.target.closest?.('#report')) return;   // typing in the Report form
   state.fast = e.shiftKey;
   if (state.controls && e.key !== 'Shift') showControls(false);
-  if (e.key === 'Escape') toggleSpeedMenu(false);
+  if (e.key === 'Escape') toggleMoreMenu(false);
   const key = e.key.toLowerCase();
   if (KEYS[key]) { state.keys.add(KEYS[key]); e.preventDefault(); }
   else if (key === ' ' && !e.repeat) { setThroughWalls(!state.throughWalls); e.preventDefault(); }
@@ -869,7 +1046,7 @@ window.addEventListener('keyup', (e) => {
   if (key) state.keys.delete(key);
   if (e.key === 'Meta') state.keys.clear();                                 // keyup of other keys is lost while Cmd is held
 });
-window.addEventListener('blur', () => { state.keys.clear(); state.joy = null; show('joy', false); });
+window.addEventListener('blur', () => { state.keys.clear(); state.joy = null; $('joy').firstElementChild.style.transform = ''; });
 
 
 // start screen: a file picked or dropped
@@ -886,26 +1063,38 @@ window.addEventListener('drop', (e) => {
   if (file) openFile(file);
 });
 
-const SHARE_API = '';                                  // the sharing service: this page's own origin
 const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
-// the link's id: /m/<id>
+// the link's id: /<id>, read as the service reads it (server/src/worker.js linkId: any case, hyphens, o for 0, i or l for 1)
 const params = new URLSearchParams(location.search), sources = local ? params : new URLSearchParams();
-const shared = location.pathname.match(/^\/m\/([A-Za-z0-9_-]{22})$/)?.[1];
-const src = shared ? `${sources.get('api') || SHARE_API}/s/${shared}` : sources.get('src');
+const shared = location.pathname.slice(1).toLowerCase().replace(/-/g, '').replace(/o/g, '0').replace(/[il]/g, '1')
+  .match(/^[0-9a-hjkmnp-tv-z]{12}$/)?.[0];
+// a link's file: its URL in the page (the service adds it while the link works - the bucket's public domain); none: gone
+const linked = document.querySelector('meta[name="memorooms:file"]')?.content;
+const src = shared ? linked : sources.get('src');
 // Report: the form (reason required), sent to the sharing service (POST /report); a thank-you instead of the form after
-$('reportLink').addEventListener('click', () => { state.keys.clear(); if (state.controls) showControls(false); $('reportError').textContent = ''; show('report'); });
-$('reportCancel').addEventListener('click', () => show('report', false));
+// a sheet (Report's form, About) alone in the middle: the controls step aside (also while they ask about the phone's motion - they
+// come back after)
+function openSheet(id, on) {
+  show(id, on);
+  $('controls').classList.toggle('aside', on);
+}
+const openReport = (on) => openSheet('report', on);
+$('aboutClose').addEventListener('click', () => openSheet('about', false));
+// the controls go at the first touch or click anywhere on the page (not while they ask about the phone's motion: showControls)
+window.addEventListener('pointerdown', () => { if (state.controls) showControls(false); }, true);
+function startReport() { state.keys.clear(); if (state.controls) showControls(false); $('reportError').textContent = ''; openReport(true); }
+$('reportCancel').addEventListener('click', () => openReport(false));
 $('report').addEventListener('submit', async (e) => {
   e.preventDefault();
   const form = new FormData($('report')), button = $('report').querySelector('[type=submit]');
   button.disabled = true; $('reportError').textContent = '';
   try {
-    const r = await fetch(`${sources.get('api') || SHARE_API}/report`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    const r = await fetch('/report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: shared, reason: form.get('reason'), details: form.get('details'), contact: form.get('contact') }) });
     if (!r.ok) throw new Error(r.status === 429 ? 'Too many reports from here. Please try again later.' : 'The report couldn\'t be sent. Please try again.');
     $('report').replaceChildren(Object.assign(document.createElement('h2'), { textContent: 'Thank you' }),
       Object.assign(document.createElement('div'), { className: 'done', textContent: 'We\'ll look at this memory soon.' }));
-    setTimeout(() => show('report', false), 2500);
+    setTimeout(() => openReport(false), 2500);
   } catch (error) {
     $('reportError').textContent = error.message.startsWith('Too many') || error.message.startsWith('The report') ? error.message : 'The report couldn\'t be sent. Please try again.';
     button.disabled = false;
@@ -914,6 +1103,7 @@ $('report').addEventListener('submit', async (e) => {
 
 if (debug) window.viewerState = state;
 if (!shared && !local) location.replace('/');                              // /view/ on the public site: nothing to show
+else if (shared && !src) fail(GONE());
 else if (src) {
   progress(0, 'Downloading…');
   fetchWithProgress(src).then((buffer) => open(buffer, shared ? 'Memory' : decodeURIComponent(src.split('/').pop().split('?')[0]))).catch(fail);

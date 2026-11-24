@@ -1,5 +1,5 @@
 // Sharing a memory as a public link (the sharing service: ../server, memorooms.app): the account (Sign in with Apple), uploading a
-// copy of the memory's SOG file (SOG.shareCopy: no private metadata), the memory's links (shared.json in its working folder, so the
+// copy of the memory's SOG file (SOG.shareCopy: no private metadata) and its link preview picture straight to the service's storage, the memory's links (shared.json in its working folder, so the
 // memory view shows them and can stop them), logging out.
 //   Account: Sign in with Apple once (the system sheet; no name or e-mail asked), the service checks Apple's identity token and
 //   returns its own token, kept in the Keychain and sent with every upload. Apple's user id is kept too: when the user stops using
@@ -14,9 +14,9 @@ import AuthenticationServices
 import Foundation
 import Security
 
-/// A shared link: what the service returned for an upload.
+/// A shared link: what the service returned for an upload. It belongs to the account that shared it (stopping it needs that sign-in).
 struct SharedLink: Codable, Equatable {
-    let id: String, url: String, ownerToken: String, expires: Int
+    let id: String, url: String, expires: Int
     var expiryDate: Date { Date(timeIntervalSince1970: TimeInterval(expires)) }
 }
 
@@ -24,11 +24,13 @@ struct SharedLink: Codable, Equatable {
     static let shared = Sharing()
     /// Can upload: signed in with Apple, or the development stand-in.
     @Published private(set) var signedIn = false
+    /// Apple's part of signing in is done, the service's is not yet (the panel shows that instead of the Sign in button).
+    @Published private(set) var signingIn = false
     /// Signed in with Apple: there is a sign-in to log out of.
     var hasAccount: Bool { Keychain.read() != nil }
 
     enum Failure: LocalizedError {
-        case signInCancelled, signInFailed(String), notSignedIn, tooMany(retryAfter: Int), busy(retryAfter: Int), closed, blocked, server(Int, String)
+        case signInCancelled, signInFailed(String), notSignedIn, tooMany(retryAfter: Int), busy(retryAfter: Int), tooLarge, closed, blocked, server(Int, String)
         var errorDescription: String? {
             switch self {
             case .signInCancelled: "Sign in with Apple was cancelled."
@@ -36,11 +38,14 @@ struct SharedLink: Codable, Equatable {
             case .notSignedIn: "Sign in with Apple to share."
             case .tooMany(let s): "To keep sharing free, you can share only a few memories an hour. Try again in \(Sharing.minutes(s))."
             case .busy(let s): "Many people are sharing right now, so new links are paused for a while. Try again in \(Sharing.minutes(s))."
-            case .closed: "Sharing isn't open yet."
+            case .tooLarge: "This memory is too large to share."
+            case .closed: "Sharing is paused for now. Please try again later."
             case .blocked: "This account can't share memories."
             case .server(let status, let message): "The sharing service answered \(status): \(message)"
             }
         }
+        /// One of the free sharing's limits (the panel then asks what more would be worth: a paid plan's research).
+        var isLimit: Bool { switch self { case .tooMany, .busy, .tooLarge: true; default: false } }
     }
     nonisolated static func minutes(_ seconds: Int) -> String { seconds < 90 ? "a minute" : "\((seconds + 59) / 60) minutes" }
 
@@ -85,6 +90,8 @@ struct SharedLink: Codable, Equatable {
               let code = credential.authorizationCode.flatMap({ String(data: $0, encoding: .utf8) }) else {
             throw Failure.signInFailed("Apple returned no token.")
         }
+        signingIn = true
+        defer { signingIn = false }
         var post = URLRequest(url: server.appendingPathComponent("auth/apple"))
         post.httpMethod = "POST"
         post.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -116,22 +123,15 @@ struct SharedLink: Codable, Equatable {
     static func canShare(_ place: Place) -> Bool { place.supported && place.file?.pathExtension.lowercased() == "sog" }
 
     /// Shares a memory: signed in (the Sign in with Apple sheet over `window` the first time), a copy without private metadata
-    /// uploaded (`progress`: 0...1 of the upload), the picture for link previews (`preview`: a JPEG, if any; a preview without an image
+    /// uploaded (`progress`: 0...1 of the file's upload; then the service checks it), the picture for link previews (`preview`: a JPEG, if any; a preview without an image
     /// when that fails), the link kept with the memory (`dir`: its working folder).
     func share(splat: String, title: String, preview: Data?, dir: URL, over window: NSWindow?, progress: @escaping @MainActor (Double) -> Void) async throws -> SharedLink {
         try await signIn(over: window)
         let copy = FileManager.default.temporaryDirectory.appendingPathComponent("share-\(UUID().uuidString).sog")
         defer { try? FileManager.default.removeItem(at: copy) }
         try await Task.detached { try SOG.shareCopy(splat, title: title, to: copy) }.value
-        let link = try await upload(copy, progress: progress)
+        let link = try await upload(copy, preview: preview, progress: progress)
         Self.saveLinks(Self.links(dir) + [link], dir: dir)
-        if let jpeg = preview {
-            var request = URLRequest(url: server.appendingPathComponent("s/\(link.id)/thumb.jpg"))
-            request.httpMethod = "PUT"
-            request.setValue("Bearer \(link.ownerToken)", forHTTPHeaderField: "Authorization")
-            request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
-            _ = try? await URLSession.shared.upload(for: request, from: jpeg)
-        }
         return link
     }
 
@@ -147,8 +147,10 @@ struct SharedLink: Codable, Equatable {
         return CGImageDestinationFinalize(destination) && out.length < 500_000 ? out as Data : nil
     }
 
-    /// Stops a memory's link: deleted on the service (for everyone) and from the memory.
-    func stopSharing(_ link: SharedLink, dir: URL) async throws {
+    /// Stops a memory's link: deleted on the service (for everyone) and from the memory. Needs the account that shared it: signed out,
+    /// the Sign in with Apple sheet over `window` first.
+    func stopSharing(_ link: SharedLink, dir: URL, over window: NSWindow?) async throws {
+        try await signIn(over: window)
         try await delete(link)
         Self.saveLinks(Self.links(dir).filter { $0.id != link.id }, dir: dir)
     }
@@ -168,32 +170,55 @@ struct SharedLink: Codable, Equatable {
 
     /// Whether the service still has the link: true / false, nil when it can't be asked (offline).
     func isLive(_ link: SharedLink) async -> Bool? {
-        var request = URLRequest(url: server.appendingPathComponent("s/\(link.id)"))
+        guard let url = URL(string: link.url) else { return nil }
+        var request = URLRequest(url: url)                                          // the link's page: 404 once it is gone or expired
         request.httpMethod = "HEAD"
         guard let (_, response) = try? await URLSession.shared.data(for: request), let status = (response as? HTTPURLResponse)?.statusCode else { return nil }
         return status == 200 ? true : status == 404 ? false : nil
     }
 
-    /// Uploads a SOG file written for sharing (the app's layout - the service takes nothing else); the link to it.
-    func upload(_ file: URL, progress: @escaping @MainActor (Double) -> Void = { _ in }) async throws -> SharedLink {
-        var request = URLRequest(url: server.appendingPathComponent("upload"))
-        request.httpMethod = "POST"
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        if let token = Keychain.read()?.token {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        } else if let secret = devSecret {
-            request.setValue(secret, forHTTPHeaderField: "X-Memorooms-Dev")
-            request.setValue(defaults.string(forKey: "ShareDevDevice") ?? "mac", forHTTPHeaderField: "X-Memorooms-Device")
-        } else {
-            throw Failure.notSignedIn
+    /// Uploads a SOG file written for sharing (the app's layout - the service takes nothing else) and the link preview's picture
+    /// (a JPEG, if any); the link to them. The service gives URLs that upload straight to its storage (exactly these sizes, signed -
+    /// the files don't pass through the service), then checks the files and makes the link. `progress`: 0...1 of the file's upload.
+    func upload(_ file: URL, preview: Data?, progress: @escaping @MainActor (Double) -> Void = { _ in }) async throws -> SharedLink {
+        let size = (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue ?? 0
+        var start = URLRequest(url: server.appendingPathComponent("upload"))
+        start.httpMethod = "POST"
+        start.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        try authorize(&start)
+        start.httpBody = try JSONEncoder().encode(["size": size, "thumbSize": preview?.count ?? 0])
+        struct Upload: Decodable { let id: String, file: String, thumb: String? }
+        let urls = try JSONDecoder().decode(Upload.self, from: try await answer(start, expecting: 200))
+
+        guard let fileUrl = URL(string: urls.file) else { throw Failure.server(0, "bad upload URL") }
+        var put = URLRequest(url: fileUrl)
+        put.httpMethod = "PUT"
+        let (_, sent) = try await URLSession.shared.upload(for: put, fromFile: file, delegate: UploadProgress(progress))
+        guard (sent as? HTTPURLResponse)?.statusCode == 200 else { throw Failure.server((sent as? HTTPURLResponse)?.statusCode ?? 0, "the upload failed") }
+        progress(1)
+        if let preview, let thumb = urls.thumb.flatMap(URL.init(string:)) {
+            var request = URLRequest(url: thumb)
+            request.httpMethod = "PUT"
+            let (_, response) = try await URLSession.shared.upload(for: request, from: preview)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure.server((response as? HTTPURLResponse)?.statusCode ?? 0, "the upload failed") }
         }
-        let (data, response) = try await URLSession.shared.upload(for: request, fromFile: file, delegate: UploadProgress(progress))
+
+        var finish = URLRequest(url: server.appendingPathComponent("upload/\(urls.id)"))
+        finish.httpMethod = "POST"
+        try authorize(&finish)
+        return try JSONDecoder().decode(SharedLink.self, from: try await answer(finish, expecting: 201))
+    }
+
+    /// A request to the service: its body when the status is `expecting`, else the failure it means.
+    private func answer(_ request: URLRequest, expecting: Int) async throws -> Data {
+        let (data, response) = try await URLSession.shared.data(for: request)
         let http = response as? HTTPURLResponse, status = http?.statusCode ?? 0
         let retry = Int(http?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 3600
         switch status {
-        case 201: return try JSONDecoder().decode(SharedLink.self, from: data)
+        case expecting: return data
         case 401: forget(); throw Failure.notSignedIn                               // the sign-in is gone on the service (account deleted elsewhere)
         case 403: throw Failure.blocked
+        case 413: throw Failure.tooLarge
         case 429: throw Failure.tooMany(retryAfter: retry)
         case 503: throw Self.message(data, status).contains("not open") ? Failure.closed : Failure.busy(retryAfter: retry)
         default: throw Failure.server(status, Self.message(data, status))
@@ -204,10 +229,23 @@ struct SharedLink: Codable, Equatable {
     func delete(_ link: SharedLink) async throws {
         var request = URLRequest(url: server.appendingPathComponent("s/\(link.id)"))
         request.httpMethod = "DELETE"
-        request.setValue("Bearer \(link.ownerToken)", forHTTPHeaderField: "Authorization")
+        try authorize(&request)
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 { forget(); throw Failure.notSignedIn }
         guard status == 204 || status == 404 else { throw Failure.server(status, Self.message(data, status)) }
+    }
+
+    /// The request as the signed-in account (or the development stand-in).
+    private func authorize(_ request: inout URLRequest) throws {
+        if let token = Keychain.read()?.token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        } else if let secret = devSecret {
+            request.setValue(secret, forHTTPHeaderField: "X-Memorooms-Dev")
+            request.setValue(defaults.string(forKey: "ShareDevDevice") ?? "mac", forHTTPHeaderField: "X-Memorooms-Device")
+        } else {
+            throw Failure.notSignedIn
+        }
     }
 
     private static func message(_ data: Data, _ status: Int) -> String {

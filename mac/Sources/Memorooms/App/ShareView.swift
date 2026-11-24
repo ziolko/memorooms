@@ -11,6 +11,9 @@ import SwiftUI
 struct ShareButton: View {
     let place: Place
     @State private var open = false
+    @State private var signingInHere = false                                   // this button's Sign in with Apple is under way
+    @State private var reopened = false                                        // ...and its panel came back for the service's part
+    @ObservedObject private var sharing = Sharing.shared
     @StateObject private var model: ShareModel
     /// linkPreview: the picture for the link's preview in messengers (PreviewModel.linkPreview: rendered from the start pose).
     init(place: Place, linkPreview: @escaping @MainActor () async -> Data?) {
@@ -28,16 +31,21 @@ struct ShareButton: View {
                     .foregroundStyle(Color.primary).buttonStyle(.bordered)   // the label colour - not `.primary`, which is the bar's white
             }
             .environment(\.colorScheme, system)
+            // Apple's sheet done: the panel again at once, showing the service's part of signing in
+            .onChange(of: sharing.signingIn) { _, now in if now && signingInHere { reopened = true; open = true } }
     }
 
-    /// Sign in with Apple over the main window; then the panel again (with the switch, or the error).
+    /// Sign in with Apple over the main window; the panel again once Apple's sheet is done (signing in, then the switch or the error) -
+    /// only once: closed while the service signs in, it stays closed. Cancelled or failed at Apple: the panel again then.
     func signIn() {
         let window = NSApp.mainWindow
         open = false
+        signingInHere = true
         Task { @MainActor in
             model.error = nil
             do { try await Sharing.shared.signIn(over: window) } catch Sharing.Failure.signInCancelled {} catch { model.error = error.localizedDescription }
-            open = true
+            if !reopened { open = true }
+            signingInHere = false; reopened = false
         }
     }
 
@@ -73,8 +81,9 @@ struct AppleSignInButton: NSViewRepresentable {
     let linkPreview: @MainActor () async -> Data?
     @Published var link: SharedLink?
     @Published var busy = false
-    @Published var progress: Double? = nil                                     // upload 0...1; nil while the copy is written
-    @Published var error: String? = nil
+    @Published var progress: Double? = nil                                     // 0...1 the file going up (Sharing.share; at 1 the service checks it); nil while the copy is written
+    @Published var error: String? = nil { didSet { if error == nil { limitReached = false } } }
+    @Published var limitReached = false                                        // the error is one of sharing's limits
     @Published var copied = false
     init(_ place: Place, linkPreview: @escaping @MainActor () async -> Data?) {
         self.place = place; self.linkPreview = linkPreview
@@ -98,6 +107,7 @@ struct AppleSignInButton: NSViewRepresentable {
         } catch Sharing.Failure.signInCancelled {
         } catch {
             self.error = error.localizedDescription
+            limitReached = (error as? Sharing.Failure)?.isLimit ?? false
         }
     }
 
@@ -105,7 +115,7 @@ struct AppleSignInButton: NSViewRepresentable {
         guard let link else { return }
         busy = true; error = nil
         defer { busy = false }
-        do { try await Sharing.shared.stopSharing(link, dir: place.dir); self.link = Sharing.links(place.dir).last }
+        do { try await Sharing.shared.stopSharing(link, dir: place.dir, over: NSApp.mainWindow); self.link = Sharing.links(place.dir).last }
         catch { self.error = error.localizedDescription }
     }
 
@@ -118,16 +128,15 @@ struct AppleSignInButton: NSViewRepresentable {
 }
 
 /// One switch: on - the memory has a link (made when switched on, with upload progress), shown with Copy and Open; off - no link
-/// (switching off stops the link for everyone). Not signed in (and no link): the Sign in with Apple button instead of the switch.
-/// At the bottom while signed in with Apple: Sign Out (links keep working).
+/// (switching off stops the link for everyone). Not signed in: the Sign in with Apple button instead of the switch (a link is still
+/// shown - stopping it needs the account that shared it). At the bottom while signed in with Apple: Sign Out (links keep working).
 struct SharePanel: View {
     @ObservedObject var model: ShareModel
     let signIn: () -> Void, signOut: () -> Void
     @ObservedObject private var sharing = Sharing.shared
     @Environment(\.colorScheme) private var colorScheme
     var body: some View {
-        // a link can be stopped without signing in (its own token); making one needs the sign-in
-        let needsSignIn = !sharing.signedIn && model.link == nil
+        let needsSignIn = !sharing.signedIn
         VStack(alignment: .leading, spacing: 12) {
             HStack {                                                          // the switch at the right edge, as in System Settings
                 Label("Share with a link", systemImage: "link").font(.headline)
@@ -139,18 +148,20 @@ struct SharePanel: View {
                 }
             }
             if !needsSignIn {
-                Text("Sharing is free. Links work for up to 7 days.")
+                // what may be shared (App Store: the rules for what people share, at hand where they share)
+                Text("Sharing is free. Links work for up to 7 days. [Terms](https://memorooms.app/rules/)")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            // what may be shared (App Store: people agree to the rules for what they share before sharing)
-            Text("By sharing, you agree to the [sharing rules](https://memorooms.app/rules/).")
-                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if needsSignIn {
+            if needsSignIn && sharing.signingIn {
+                ProgressView { Text("Signing in…").font(.footnote).foregroundStyle(.secondary) }.progressViewStyle(.linear)
+            } else if needsSignIn {
                 Text("To share memories, sign in with your Apple Account.").font(.callout).fixedSize(horizontal: false, vertical: true)
                 AppleSignInButton(dark: colorScheme == .dark, action: signIn).frame(height: 32)
-            } else if let link = model.link {
+            }
+            if let link = model.link {
                 HStack(spacing: 8) {
-                    Text(link.url).font(.callout.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                    // without the scheme, so the whole link fits (Copy copies it all)
+                    Text(link.url.replacingOccurrences(of: "https://", with: "")).font(.callout.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
                         .padding(.horizontal, 9).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
                         .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
                     Button { model.copy() } label: { Text(model.copied ? "Copied" : "Copy").frame(minWidth: 52) }
@@ -177,6 +188,11 @@ struct SharePanel: View {
             }
             if let error = model.error {
                 Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            if model.limitReached {
+                // what people would pay for more: asked where they hit a limit
+                Text("Need more? Contact us at [hello@memorooms.app](mailto:hello@memorooms.app?subject=Sharing%20limits).")
+                    .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if sharing.signedIn && sharing.hasAccount {
                 Divider()

@@ -1,10 +1,11 @@
 {
   "name": "memorooms-share",
   "private": true,
+  "type": "module",
   "description": "Sharing service of Memorooms: short-lived public links to splats (Cloudflare Worker, R2, D1).",
   "scripts": {
     "dev": "wrangler dev",
-    "test": "node test/share.test.mjs",
+    "test": "node test/s3.test.mjs && node test/share.test.mjs",
     "deploy": "wrangler deploy"
   },
   "devDependencies": {

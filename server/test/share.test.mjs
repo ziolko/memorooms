@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 
 const PORT = 8799, BASE = `http://127.0.0.1:${PORT}`, SECRET = 'test-secret';
 const LIMITS = { MAX_FILE_BYTES: 3_000_000, STORE_CAP_BYTES: 2_500_000, UPLOADS_PER_HOUR: 3, GLOBAL_UPLOADS_PER_HOUR: 1000, GLOBAL_BYTES_PER_HOUR: 9_000_000, LIFETIME_SECONDS: 30,
-  ALLOWED_ORIGIN: 'https://viewer.example', SHARING_OPEN: 'true', VIEWER_URL: 'https://memorooms.app/m/' };   // over .dev.vars
+  SHARING_OPEN: 'true', VIEWER_URL: 'https://memorooms.app/', LOCAL_R2: 'true', FILES_URL: `${BASE}/dev-r2/` };   // over .dev.vars
 const state = mkdtempSync(join(tmpdir(), 'memorooms-share-'));
 const wrangler = join(import.meta.dirname, '..', 'node_modules', '.bin', 'wrangler');
 
@@ -88,17 +88,27 @@ const APPLE = { APPLE_AUTH_URL: `http://127.0.0.1:${APPLE_PORT}`, APPLE_CLIENT_I
   APPLE_PRIVATE_KEY: teamKey.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64') };
 
 // --- requests ---
-const up = (body, deviceId = 'a', headers = {}) => fetch(`${BASE}/upload`, {
-  method: 'POST', body, headers: { 'X-Memorooms-Dev': SECRET, 'X-Memorooms-Device': deviceId, ...headers }
-});
-const get = (id) => fetch(`${BASE}/s/${id}`);
+const dev = (device) => ({ 'X-Memorooms-Dev': SECRET, 'X-Memorooms-Device': device });
+/** The app's upload: started with the sizes, the files PUT to the URLs it gave (here the Worker's local stand-in for R2), finished.
+ *  -> the response that ended it (the start's when refused). */
+async function share(body, auth, thumb) {
+  const start = await fetch(`${BASE}/upload`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ size: body.length, thumbSize: thumb?.length ?? 0 }) });
+  if (start.status !== 200) return start;
+  const urls = await start.json();
+  assert.equal((await fetch(urls.file, { method: 'PUT', body })).status, 200);
+  if (thumb) assert.equal((await fetch(urls.thumb, { method: 'PUT', body: thumb })).status, 200);
+  return fetch(`${BASE}/upload/${urls.id}`, { method: 'POST', headers: auth });
+}
+const up = (body, deviceId = 'a', thumb) => share(body, dev(deviceId), thumb);
+const get = (id) => fetch(`${BASE}/dev-r2/s/${id}.sog`);                // the shared file, as from the bucket's public domain
 const subOf = (token) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url')).sub;
 const signIn = (identity, code = `good-1-for:${subOf(identity.includes('.') ? identity : 'a.e30.c')}`) => fetch(`${BASE}/auth/apple`, {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ identityToken: identity, authorizationCode: code })
 });
-const upAs = (body, token) => fetch(`${BASE}/upload`, { method: 'POST', body, headers: { Authorization: `Bearer ${token}` } });
-async function upOk(body, deviceId) {
-  const r = await up(body, deviceId);
+const upAs = (body, token) => share(body, { Authorization: `Bearer ${token}` });
+async function upOk(body, deviceId, thumb) {
+  const r = await up(body, deviceId, thumb);
   assert.equal(r.status, 201, await r.clone().text());
   return r.json();
 }
@@ -129,7 +139,7 @@ try {
   });
 
   await test('upload without signing in is refused', async () => {
-    assert.equal((await fetch(`${BASE}/upload`, { method: 'POST', body: sog(10) })).status, 401);
+    assert.equal((await fetch(`${BASE}/upload`, { method: 'POST', body: JSON.stringify({ size: 1000 }) })).status, 401);
     assert.equal((await upAs(sog(10), 'x'.repeat(43))).status, 401);
   });
 
@@ -190,6 +200,14 @@ try {
     assert.equal(JSON.parse(left)[0].results[0].n, 0, 'last sign-in: the account record is gone');
     assert.equal((await out(two)).status, 401);
     assert.equal((await get(shared.id)).status, 200, 'links stay until they expire');
+    // signed in again: the same account, its link is still its own to stop
+    const back = (await (await signIn(identityToken(user), 'good-o3-for:logout.user')).json()).token;
+    const other = (await (await signIn(identityToken({ sub: 'logout.other' }), 'good-o4-for:logout.other')).json()).token;
+    const stop = (token) => fetch(`${BASE}/s/${shared.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+    assert.equal((await stop(two)).status, 401, 'logged out');
+    assert.equal((await stop(other)).status, 403, 'another account');
+    assert.equal((await stop(back)).status, 204);
+    assert.equal((await get(shared.id)).status, 404);
   });
 
   await test('notifications from Apple: consent revoked / Apple Account deleted -> the account goes; forged ones refused', async () => {
@@ -229,50 +247,68 @@ try {
 
   const file = sog(1_000_000);
   let first;
-  await test('upload, link, download (same bytes, CORS, expiry header)', async () => {
+  await test('upload, link, download (same bytes; the link page names the file)', async () => {
     first = await upOk(file, 'a');
-    assert.match(first.id, /^[A-Za-z0-9_-]{22}$/);
-    assert.equal(first.url, `https://memorooms.app/m/${first.id}`);
+    assert.match(first.id, /^[0-9a-hjkmnp-tv-z]{12}$/);
+    assert.equal(first.url, `https://memorooms.app/${first.id}`);
     const r = await get(first.id);
     assert.equal(r.status, 200);
-    assert.equal(r.headers.get('access-control-allow-origin'), LIMITS.ALLOWED_ORIGIN);
-    assert.equal(Number(r.headers.get('x-memorooms-expires')), first.expires);
     assert.ok(Buffer.from(await r.arrayBuffer()).equals(file));
+    assert.ok((await (await fetch(`${BASE}/${first.id}`)).text()).includes(`<meta name="memorooms:file" content="${BASE}/dev-r2/s/${first.id}.sog">`));
   });
 
-  await test('link page /m/<id>: the viewer with the title (escaped) and thumbnail for link previews; gone -> 404', async () => {
-    const own = await upOk(sog(10, { extras: { memorooms: { title: 'Kitchen <b>"2"</b> & co' } } }), 'page');
-    let r = await fetch(`${BASE}/m/${own.id}`), html = await r.text();
+  await test('uploads: finished once, by their uploader, complete; unchecked files are not public', async () => {
+    const start = async (device, size) => (await fetch(`${BASE}/upload`, { method: 'POST', headers: dev(device), body: JSON.stringify({ size }) })).json();
+    const finish = (id, device) => fetch(`${BASE}/upload/${id}`, { method: 'POST', headers: dev(device) });
+    const body = sog(10), started = await start('h', body.length);
+    assert.equal((await fetch(started.file, { method: 'PUT', body: Buffer.concat([body, Buffer.alloc(1)]) })).status, 403, 'size is signed');
+    assert.equal((await fetch(started.file.replace(/sig=\w+/, 'sig=0'), { method: 'PUT', body })).status, 403, 'signature');
+    assert.equal((await fetch(started.file, { method: 'PUT', body })).status, 200);
+    assert.equal((await fetch(`${BASE}/dev-r2/u/${started.id}.sog`)).status, 404, 'not public before the check');
+    assert.equal((await finish(started.id, 'not-h')).status, 404, 'another uploader');
+    assert.equal((await finish(started.id, 'h')).status, 201);
+    assert.equal((await finish(started.id, 'h')).status, 404, 'finished once');
+    const empty = await start('h', body.length);
+    assert.equal((await finish(empty.id, 'h')).status, 400, 'nothing uploaded');
+    assert.equal((await fetch(`${BASE}/${empty.id}`)).status, 404);
+  });
+
+  await test('link page /<id>: the viewer with the title (escaped) and thumbnail for link previews; gone -> 404', async () => {
+    let own = await upOk(sog(10, { extras: { memorooms: { title: 'Kitchen <b>"2"</b> & co' } } }), 'page');
+    let r = await fetch(`${BASE}/${own.id}`), html = await r.text();
     assert.equal(r.status, 200);
     assert.match(html, /<canvas/, 'the viewer page');
     assert.ok(html.includes('content="Kitchen &lt;b&gt;&quot;2&quot;&lt;/b&gt; &amp; co"'), 'og:title escaped');
     assert.ok(html.includes('<title>Kitchen &lt;b&gt;"2"&lt;/b&gt; &amp; co – Memorooms</title>'), 'title escaped');
     assert.ok(!html.includes('<b>"2"</b>'), 'no raw HTML from the upload');
-    assert.ok(!html.includes('og:image'), 'no thumbnail yet');
-    const put = (body, token) => fetch(`${BASE}/s/${own.id}/thumb.jpg`, { method: 'PUT', body, headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    assert.ok(!html.includes('og:image'), 'no thumbnail');
+    // typed by hand: any case, hyphens, o for 0, i or l for 1 - the same link
+    const typed = own.id.toUpperCase().replace(/0/g, 'O').replace(/1/g, 'l').replace(/^(.{4})(.{4})/, '$1-$2-');
+    assert.ok((await (await fetch(`${BASE}/${typed}`)).text()).includes('og:title'), typed);
+    assert.equal((await fetch(`${BASE}/${typed}`, { method: 'HEAD' })).status, 200, typed);
     // a JPEG-shaped file: start, an APP0 segment, a frame header (SOF0) of w × h, filler, end
     const fakeJpeg = (w, h) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16]), Buffer.alloc(14, 1),
       Buffer.from([0xff, 0xc0, 0, 17, 8, h >> 8, h & 255, w >> 8, w & 255, 3]), Buffer.alloc(9, 1), Buffer.alloc(1000, 3), Buffer.from([0xff, 0xd9])]);
     const jpeg = fakeJpeg(1200, 630);
-    assert.equal((await put(jpeg)).status, 403, 'not the owner');
-    assert.equal((await put(Buffer.from('<svg onload=alert(1)>'), own.ownerToken)).status, 400, 'not a JPEG');
-    assert.equal((await put(Buffer.alloc(600 << 10, 0xff), own.ownerToken)).status, 413);
-    assert.equal((await put(fakeJpeg(4000, 3000), own.ownerToken)).status, 400, 'larger than a link preview');
-    assert.equal((await put(Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(100, 5), Buffer.from([0xff, 0xd9])]), own.ownerToken)).status, 400, 'no frame header');
-    assert.equal((await put(jpeg, own.ownerToken)).status, 204);
-    assert.equal((await put(jpeg, own.ownerToken)).status, 409, 'once per splat');
-    r = await fetch(`${BASE}/s/${own.id}/thumb.jpg`);
+    const refused = { 'not a JPEG': [Buffer.from('<svg onload=alert(1)>'), 400], 'larger than a link preview': [fakeJpeg(4000, 3000), 400],
+      'no frame header': [Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(100, 5), Buffer.from([0xff, 0xd9])]), 400],
+      'too many bytes': [Buffer.alloc(600 << 10, 0xff), 413] };
+    for (const [name, [thumb, status]] of Object.entries(refused)) {
+      assert.equal((await up(sog(10), `thumb-${name.replace(/\W+/g, '-')}`, thumb)).status, status, name);
+    }
+    own = await upOk(sog(10), 'page', jpeg);
+    r = await fetch(`${BASE}/dev-r2/t/${own.id}.jpg`);
     assert.equal(r.status, 200);
     assert.equal(r.headers.get('content-type'), 'image/jpeg');
     assert.ok(Buffer.from(await r.arrayBuffer()).equals(jpeg));
-    html = await (await fetch(`${BASE}/m/${own.id}`)).text();
-    assert.ok(html.includes(`property="og:image" content="https://memorooms.app/s/${own.id}/thumb.jpg"`));
-    assert.equal((await fetch(`${BASE}/s/${own.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${own.ownerToken}` } })).status, 204);
-    assert.equal((await fetch(`${BASE}/s/${own.id}/thumb.jpg`)).status, 404, 'thumbnail goes with the splat');
-    r = await fetch(`${BASE}/m/${own.id}`);
+    html = await (await fetch(`${BASE}/${own.id}`)).text();
+    assert.ok(html.includes(`property="og:image" content="${BASE}/dev-r2/t/${own.id}.jpg"`));
+    assert.equal((await fetch(`${BASE}/s/${own.id}`, { method: 'DELETE', headers: dev('page') })).status, 204);
+    assert.equal((await fetch(`${BASE}/dev-r2/t/${own.id}.jpg`)).status, 404, 'thumbnail goes with the splat');
+    r = await fetch(`${BASE}/${own.id}`);
     assert.equal(r.status, 404);
     assert.ok(!(await r.text()).includes('og:title'));
-    assert.equal((await fetch(`${BASE}/m/not-an-id`)).status, 404);
+    for (const path of ['/not-an-id', '/m/' + own.id, '/' + own.id + 'x', '/u' + own.id.slice(1)]) assert.equal((await fetch(BASE + path)).status, 404, path);
   });
 
   await test('report: kept for the operator, validated, limited per reporter', async () => {
@@ -280,7 +316,7 @@ try {
     const send = (body) => fetch(`${BASE}/report`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     assert.equal((await send({ id: own.id, reason: 'privacy', details: 'This is my flat', contact: 'me@example.com' })).status, 204);
     assert.equal((await send({ id: own.id, reason: 'nonsense' })).status, 400, 'unknown reason');
-    assert.equal((await send({ id: 'AAAAAAAAAAAAAAAAAAAAAA', reason: 'other' })).status, 404, 'no such memory');
+    assert.equal((await send({ id: 'aaaaaaaaaaaa', reason: 'other' })).status, 404, 'no such memory');
     const rows = JSON.parse(execFileSync(wrangler, ['d1', 'execute', 'DB', '--local', '--persist-to', state, '--json', '--command',
       `SELECT reason, details, contact FROM reports WHERE splat = '${own.id}'`], { env: { ...process.env, CI: '1' } }))[0].results;
     assert.deepEqual(rows, [{ reason: 'privacy', details: 'This is my flat', contact: 'me@example.com' }]);
@@ -332,19 +368,22 @@ try {
     assert.equal((await get(third.id)).status, 200);
   });
 
-  await test('delete: wrong token refused, owner token deletes', async () => {
+  await test('delete: only by the account that shared it', async () => {
     const own = await upOk(sog(10), 'f');
-    const del = (token) => fetch(`${BASE}/s/${own.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
-    assert.equal((await del('nope')).status, 403);
-    assert.equal((await del(own.ownerToken)).status, 204);
+    const del = (headers) => fetch(`${BASE}/s/${own.id}`, { method: 'DELETE', headers });
+    assert.equal((await del({ Authorization: 'Bearer nope' })).status, 401);
+    assert.equal((await del({ 'X-Memorooms-Dev': SECRET, 'X-Memorooms-Device': 'not-f' })).status, 403);
+    assert.equal((await get(own.id)).status, 200);
+    assert.equal((await del({ 'X-Memorooms-Dev': SECRET, 'X-Memorooms-Device': 'f' })).status, 204);
     assert.equal((await get(own.id)).status, 404);
   });
 
-  await test('expired: refused at once, deleted by the hourly job', async () => {
+  await test('expired: the link page at once, the file by the scheduled job', async () => {
     const old = await upOk(sog(10), 'g');
     await new Promise((r) => setTimeout(r, (LIMITS.LIFETIME_SECONDS + 1) * 1000));
-    assert.equal((await get(old.id)).status, 404);
+    assert.equal((await fetch(`${BASE}/${old.id}`)).status, 404);
     assert.equal((await fetch(`${BASE}/__scheduled`)).status, 200);
+    assert.equal((await get(old.id)).status, 404);
     const after = await up(sog(10), 'g');                                // the store is empty again: nothing to evict, upload works
     assert.equal(after.status, 201);
   });

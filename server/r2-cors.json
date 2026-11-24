@@ -1,0 +1,9 @@
+{
+  "rules": [
+    {
+      "allowed": { "origins": ["https://memorooms.app"], "methods": ["GET", "HEAD"] },
+      "exposeHeaders": ["Content-Length"],
+      "maxAgeSeconds": 86400
+    }
+  ]
+}
