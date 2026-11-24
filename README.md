@@ -37,12 +37,7 @@ Without AI, the project will simply not exist.
 
 ## License
 
-Copyright (C) 2026 Mateusz Zieliński
-
-Memorooms is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License,
-version 3, as published by the Free Software Foundation. It is distributed in the hope that it will be useful, but WITHOUT ANY
-WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the
-full text.
+Copyright (C) 2026 ROOMBELT Mateusz Zieliński. All rights reserved. Proprietary: see [LICENSE](LICENSE).
 
 Parts of the camera tracking are ports of COLMAP (BSD 3-Clause) and VLFeat (BSD 2-Clause), and the depth model is Depth Anything 3
 (Apache 2.0).
