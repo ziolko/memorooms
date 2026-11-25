@@ -3,7 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
+<script>
+  // in a frame (an embed): the light ("normal") colour scheme, as the embed code gives its frame and a frame's first, empty page has -
+  // the same scheme on both sides keeps the frame see-through (a mismatch makes the browser paint it opaque: a dark flash before the
+  // loading screen); elsewhere dark (the page's own colours are set either way)
+  if (window.self !== window.top) document.documentElement.classList.add('framed');
+</script>
 <title>Memorooms</title>
 <meta name="robots" content="noindex">
 <link rel="icon" href="/favicon.png">
@@ -36,10 +41,19 @@
 <style>
   :root { --text: #ffffff; --secondary: rgba(255, 255, 255, 0.6); --accent: #0a84ff; }
   * { box-sizing: border-box; }
+  :root { color-scheme: dark; }
+  :root.framed { color-scheme: normal; }
+  /* in a frame: see-through until the room is on screen - the embed code's own picture under the frame shows meanwhile, the loading
+     screen over it (the room's canvas has its own background) */
+  :root.framed, :root.framed body { background: transparent !important; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: var(--text);
     font: 13px/1.3 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     -webkit-font-smoothing: antialiased; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
+  /* until the room's first sorted frame is drawn (shown): an empty canvas is black - over the loading screen (in a frame: over the
+     picture under it); then it fades in */
+  canvas { transition: opacity 0.3s; }
+  canvas.waiting { opacity: 0; }
   button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
   a { color: inherit; text-decoration: none; }
   svg.icon { width: 1.15em; height: 1.15em; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; flex: none; }
@@ -95,9 +109,10 @@
   /* opening, failing, choosing a file: in the middle of the black window, like the app's progress view */
   .message { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
     padding: 24px 16px; text-align: center; color: rgba(255, 255, 255, 0.8); }
-  .spinner { width: 20px; height: 20px; border-radius: 50%; border: 2.5px solid rgba(255, 255, 255, 0.25); border-top-color: #fff; animation: spin 0.9s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
   .detail { color: var(--secondary); font-size: 12px; min-height: 1.3em; }
+  #loadingText { text-shadow: 0 1px 4px rgba(0, 0, 0, 0.6); }
+  .bar { width: 160px; height: 3px; border-radius: 2px; background: rgba(255, 255, 255, 0.25); overflow: hidden; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35); }
+  .bar i { display: block; height: 100%; width: 0; background: #fff; transition: width 0.15s; }
   .pill { display: inline-block; margin-top: 8px; padding: 6px 14px; border-radius: 999px; background: var(--accent); color: #fff; font-weight: 600; }
   #start.dragging { outline: 2px dashed var(--accent); outline-offset: -16px; }
   #info { position: fixed; left: 12px; bottom: max(10px, env(safe-area-inset-bottom)); color: var(--secondary); font-size: 11px; pointer-events: none; }
@@ -106,11 +121,18 @@
             color: var(--secondary); font-size: 11px; pointer-events: none; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7); }
 
   /* Report (the … menu, shared links only): its form in the middle */
-  #report, #about { z-index: 10; position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(420px, calc(100vw - 32px)); border-radius: 22px;
+  #report, #about, #embed { z-index: 10; position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(420px, calc(100vw - 32px)); border-radius: 22px;
     padding: 22px 24px; display: flex; flex-direction: column; gap: 12px; font-size: 14px; -webkit-user-select: text; user-select: text; }
   /* a form is read and typed in: a nearly opaque dark sheet over the room, not the hints' see-through glass */
-  #report.glass, #about.glass { background: rgba(28, 28, 30, 0.9); }
-  #report h2, #about h2 { margin: 0; font-size: 17px; }
+  #report.glass, #about.glass, #embed.glass { background: rgba(28, 28, 30, 0.9); }
+  #report h2, #about h2, #embed h2 { margin: 0; font-size: 17px; }
+  /* Embed (the … menu, not inside a frame): code for another website - a picture and a button, the memory in a frame on click */
+  #embed p { margin: 0; line-height: 1.4; color: var(--secondary); }
+  #embed textarea { width: 100%; height: 130px; resize: none; font: 11px/1.4 ui-monospace, Menlo, monospace; color: var(--text);
+    background: rgba(255, 255, 255, 0.08); border: 0; border-radius: 10px; padding: 10px; }
+  #embed .row { display: flex; justify-content: flex-end; gap: 10px; }
+  #embed button.secondary { padding: 6px 14px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); font-weight: 600; }
+  #embed button.pill { margin-top: 0; }
   /* About (the … menu): what Memorooms is, the App Store */
   #about { align-items: center; text-align: center; }
   #about img { width: 64px; height: 64px; border-radius: 14px; }
@@ -169,10 +191,10 @@
     <symbol id="i-ghost" viewBox="-0.5 -0.5 14 16.5"><path vector-effect="non-scaling-stroke" stroke-width="1" d="M0.26 13.8C1.04 8.25 0.65 0 6.5 0C12.35 0 11.96 8.25 12.74 13.8Q11.7 15.3 10.14 12.9Q8.58 15.9 6.5 14.1Q4.68 15 3.12 12.9Q1.3 15.6 0.26 13.8Z"/><g fill="currentColor" stroke="none"><ellipse cx="4.75" cy="6" rx="0.85" ry="1.2"/><ellipse cx="8.26" cy="6" rx="0.85" ry="1.2"/><ellipse cx="6.5" cy="9.75" rx="0.65" ry="0.75"/></g></symbol>
   </defs>
 </svg>
-<canvas id="canvas" tabindex="0"></canvas>
+<canvas id="canvas" class="waiting" tabindex="0"></canvas>
 
 <div id="top" class="hidden">
-  <a id="home" class="bar-button" href="https://memorooms.app/" aria-label="Memorooms"><img class="app-icon" src="/favicon.png" alt=""><span class="label">Memorooms</span></a>
+  <a id="home" class="bar-button" href="https://memorooms.app/" target="_top" aria-label="Memorooms"><img class="app-icon" src="/favicon.png" alt=""><span class="label">Memorooms</span></a>
   <div id="name"></div>
   <div class="spacer"></div>
   <button id="more" class="bar-button" aria-haspopup="menu" aria-expanded="false" aria-label="More"><svg class="icon" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/></svg></button>
@@ -199,6 +221,12 @@
   <p class="note">Free, for iPhone and Mac.</p>
   <div class="row"><button type="button" class="secondary" id="aboutClose">Close</button><a class="pill" href="https://apps.apple.com/us/app/memorooms/id6832334198">Get it on the App Store</a></div>
 </div>
+<div id="embed" class="glass hidden" role="dialog" aria-labelledby="embedTitle">
+  <h2 id="embedTitle">Embed on a website</h2>
+  <p id="embedNote"></p>
+  <textarea id="embedCode" readonly spellcheck="false" aria-label="Embed code"></textarea>
+  <div class="row"><button type="button" class="secondary" id="embedClose">Close</button><button type="button" class="pill" id="embedCopy">Copy code</button></div>
+</div>
 <form id="report" class="glass hidden">
   <h2>Report this memory</h2>
   <div>What's wrong with it?</div>
@@ -218,7 +246,20 @@
   <button id="liftDown" class="glass" aria-label="Down"><svg class="icon" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
 </div>
 
-<div id="loading" class="message hidden"><div class="spinner"></div><div>Opening your memory…</div><div id="status" class="detail"></div></div>
+<div id="loading" class="message hidden"><div id="loadingText">Loading… 0%</div><div class="bar"><i id="loadingBar"></i></div></div>
+<script>
+  // The loading screen: the share of the way, 0..1 (only forward). Downloading a link's file is up to 0.8 (fetchWithProgress), a
+  // memory saved as one web page reports its data coming in, up to 0.9 (memoroomsLoading: a script after each part of the data,
+  // WebPage.swift - these run while the page still comes in, long before the viewer's module); opening it does the rest.
+  let loadingShown = 0;
+  function showLoading(fraction) {
+    loadingShown = Math.max(loadingShown, Math.min(1, fraction));
+    const percent = Math.round(loadingShown * 100);
+    document.getElementById('loadingBar').style.width = `${percent}%`;
+    document.getElementById('loadingText').textContent = `Loading… ${percent}%`;
+  }
+  function memoroomsLoading(fraction) { showLoading(0.9 * fraction); }
+</script>
 <div id="error" class="message hidden"><div id="errorTitle">This memory couldn't be opened.</div><div id="errorText" class="detail"></div><a class="pill" href="https://memorooms.app/">Memorooms</a></div>
 <div id="start" class="message hidden">
   <div>Open a memory saved by Memorooms (a .sog file), or drop it here.</div>
@@ -227,23 +268,27 @@
 </div>
 
 <script type="module">
-// Data inside the page (a memory saved as one web page): a script element's text, 7 bits per character in UTF-8 (WebPage.swift):
-// an ASCII character is 7 bits; NUL, CR and '<' (which the page can't hold there) go with the next 7 bits into one 2-byte
-// character, code point (1, 2 or 3) << 7 | next. data-size: the bytes.
-function unpack(element) {
-  const text = element.textContent, size = Number(element.dataset.size), out = new Uint8Array(size), held = [0, 0x00, 0x0d, 0x3c];
+// Data inside the page (a memory saved as one web page): the text of the script elements of a class, in order (parts, so the page
+// can report progress between them: memoroomsLoading), 7 bits per character in UTF-8 (WebPage.swift): an ASCII character is 7 bits;
+// NUL, CR and '<' (which the page can't hold there) go with the next 7 bits into one 2-byte character, code point (1, 2 or 3) << 7 |
+// next. The first part's data-size: the bytes.
+function unpack(parts) {
+  const size = Number(parts[0].dataset.size), out = new Uint8Array(size), held = [0, 0x00, 0x0d, 0x3c];
   let bits = 0, count = 0, n = 0;
   const put = (v) => { bits = (bits << 7) | v; count += 7; if (count >= 8) { count -= 8; out[n++] = bits >> count; bits &= (1 << count) - 1; } };
-  for (let i = 0; i < text.length && n < size; i++) {
-    const c = text.charCodeAt(i);
-    if (c < 0x80) put(c); else { put(held[c >> 7]); if (n < size) put(c & 0x7f); }
+  for (const part of parts) {
+    const text = part.textContent;
+    for (let i = 0; i < text.length && n < size; i++) {
+      const c = text.charCodeAt(i);
+      if (c < 0x80) put(c); else { put(held[c >> 7]); if (n < size) put(c & 0x7f); }
+    }
   }
   if (n < size) throw new Error('the memory in this page is incomplete');
   return out;
 }
 // the engine: the site's file (absolute: the page is also served at /<id>), or inside the page
-const engine = document.getElementById('memorooms-engine');
-const pc = engine ? await import(URL.createObjectURL(new Blob([unpack(engine)], { type: 'text/javascript' })))
+const engine = document.querySelectorAll('script.memorooms-engine');
+const pc = engine.length ? await import(URL.createObjectURL(new Blob([unpack(engine)], { type: 'text/javascript' })))
   : await import('/view/vendor/playcanvas-2.24.2.min.mjs');
 
 const $ = (id) => document.getElementById(id);
@@ -702,12 +747,12 @@ async function fetchWithProgress(url) {
     const { done, value } = await reader.read();
     if (done) break;
     chunks.push(value); received += value.byteLength;
-    progress(total ? received / total * 0.8 : 0.4, `Downloading… ${(received / 1e6).toFixed(1)} MB`);
+    progress(total ? received / total * 0.8 : 0.4);
   }
   return new Blob(chunks).arrayBuffer();
 }
 
-function progress(fraction, text) { show('loading'); $('status').textContent = text; }
+function progress(fraction) { show('loading'); showLoading(fraction); }
 
 function fail(error) {
   console.error(error);
@@ -797,15 +842,31 @@ function frame(dt) {
   if (now - infoTime > 1000) { $('info').textContent = `${Math.round(frames * 1000 / (now - infoTime))} fps · ${app.graphicsDevice.isWebGPU ? 'WebGPU' : 'WebGL 2'} · sort ${app.scene.gsplat?.currentRenderer === pc.GSPLAT_RENDERER_RASTER_GPU_SORT ? 'GPU' : 'CPU'}${touchUI ? ` · orientation ${sensors.orientation} (${sensors.orientationEvents}) · motion ${sensors.motion} (${sensors.motionEvents})${motion.agree ? `, ${motion.agree < 0 ? 'reversed' : 'as is'}` : ''}` : ''}`; infoTime = now; frames = 0; }
 }
 
+/** Resolves once a frame with the splat in its depth order is on the canvas: the order sorted on the GPU is there from the first frame;
+ *  sorted in a worker, from the frame after its first result (gsplat:sorted). At most WAIT_DRAWN ms. */
+const WAIT_DRAWN = 3000;
+function drawn() {
+  if ($('canvas').classList.contains('waiting') === false) return Promise.resolve();
+  return new Promise((resolve) => {
+    let sorted = app.scene.gsplat?.currentRenderer === pc.GSPLAT_RENDERER_RASTER_GPU_SORT, frames = 0;
+    const onSorted = () => { sorted = true; };
+    const onRender = () => { if (sorted && ++frames >= 2) done(); };
+    const timer = setTimeout(() => done(), WAIT_DRAWN);
+    function done() { app.scene.off('gsplat:sorted', onSorted); app.off('postrender', onRender); clearTimeout(timer); resolve(); }
+    app.scene.on('gsplat:sorted', onSorted);
+    app.on('postrender', onRender);
+  });
+}
+
 async function open(buffer, name) {
   show('start', false); show('error', false);
-  progress(0.85, '');
+  progress(0.85);
   const zip = await readZip(buffer);
   const meta = JSON.parse(new TextDecoder().decode(await zip.read('meta.json')));
   if (!meta.means || !meta.scales || !meta.sh0 || !(meta.count > 0) || meta.count > (1 << 24)) throw new Error('not a supported SOG file');
   const ours = meta.extras?.memorooms ?? {};
   const [data] = await Promise.all([walkData(zip, meta), new Promise((resolve) => setTimeout(resolve, 0))]);
-  progress(0.92, '');
+  progress(0.92);
   if (!app) await setupApp();
   // walking grid; body scale from the recorded eye height
   const walker = new Walker(data);
@@ -835,6 +896,13 @@ async function open(buffer, name) {
   splatEntity.addComponent('gsplat', { asset });
   app.root.addChild(splatEntity);
   settleFrames = 120;                                                      // first frames: textures upload and the first sort
+  progress(0.96);
+  await drawn();
+  if ($('canvas').classList.contains('waiting')) {                         // the room fades in, the loading screen (at 100%) over it till then
+    showLoading(1);
+    $('canvas').classList.remove('waiting');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
   const title = ours.title || name.replace(/\.sog$/i, '');
   $('name').textContent = title; document.title = `${title} – Memorooms`;
   $('credit').textContent = typeof ours.credit === 'string' ? ours.credit.slice(0, 300) : '';
@@ -868,8 +936,10 @@ function toggleMoreMenu(on = $('moreMenu').classList.contains('hidden')) {
     menu.append(item('Ghost mode', toggleGhost, state.throughWalls), document.createElement('hr'));
     menu.append(Object.assign(document.createElement('div'), { className: 'heading', textContent: 'Speed' }));
     for (const v of SPEEDS) menu.append(item(speedText(v), () => setSpeed(v), state.speed === v));
-    menu.append(document.createElement('hr'), item('About Memorooms', () => openSheet('about', true)));
-    if (shared) menu.append(item('Report this memory…', startReport));
+    menu.append(document.createElement('hr'));
+    if (window.self === window.top) menu.append(item('Embed…', openEmbed));   // not offered inside a frame (an embed)
+    if (shared) menu.append(item('Report…', startReport));
+    menu.append(item('About', () => openSheet('about', true)));
     show('moreMenu');
     const r = $('more').getBoundingClientRect();
     menu.style.top = `${r.bottom + 6}px`; menu.style.left = `${Math.max(8, Math.min(r.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 8))}px`;
@@ -1071,7 +1141,7 @@ window.addEventListener('blur', () => { state.keys.clear(); state.joy = null; $(
 
 // start screen: a file picked or dropped
 async function openFile(file) {
-  try { progress(0.5, ''); await open(await file.arrayBuffer(), file.name); } catch (error) { fail(error); }
+  try { progress(0.5); await open(await file.arrayBuffer(), file.name); } catch (error) { fail(error); }
 }
 $('pick').addEventListener('click', () => $('file').click());
 $('file').addEventListener('change', () => { if ($('file').files[0]) openFile($('file').files[0]); });
@@ -1100,6 +1170,46 @@ function openSheet(id, on) {
 }
 const openReport = (on) => openSheet('report', on);
 $('aboutClose').addEventListener('click', () => openSheet('about', false));
+// Embed: code for another website - a picture (a link's preview picture by its address; a saved page's own, inside the code: meta
+// memorooms:poster, WebPage.swift) with a button; the
+// memory loads only on a click (in a frame there), not with the page. A shared link embeds its page (it works as long as the link);
+// a saved page embeds itself: its address on a website, or its file name when opened from the disk (put next to the page).
+function openEmbed() {
+  const url = shared ? `https://memorooms.app/${shared}` : location.protocol === 'file:'
+    ? decodeURIComponent(location.pathname.split('/').pop()) : location.origin + location.pathname;
+  const poster = document.querySelector(shared ? 'meta[property="og:image"]' : 'meta[name="memorooms:poster"]')?.content;
+  const title = document.title.replace(/ – Memorooms$/, '');
+  const attr = (text) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  // the picture in its own layer under the button, so hovering can zoom it a little (inline handlers: pasted code has no style sheet)
+  const picture = poster ? `<div style="position:absolute;inset:0;background:url(&quot;${attr(poster)}&quot;) center/cover;` +
+    `transition:transform .6s ease,filter .3s"></div>` : '';
+  // the whole box is the button (a click anywhere loads the memory); the pill in its middle only says so
+  const zoom = poster ? `onmouseenter="this.previousElementSibling.style.cssText+=';transform:scale(1.015);filter:brightness(.92)'" ` +
+    `onmouseleave="this.previousElementSibling.style.transform='';this.previousElementSibling.style.filter=''" ` : '';
+  $('embedCode').value =
+    `<div style="position:relative;aspect-ratio:16/9;border-radius:12px;overflow:hidden;background:#1d1814">${picture}` +
+    // on a click: the frame over the picture (kept, zoomed as under the pointer; the frame is see-through until the room is on screen,
+    // so its loading screen shows over this same picture - no dark flash), the button gone
+    `<button type="button" data-src="${attr(url)}" title="${attr(title)}" ${zoom}onclick="const b=this,p=b.previousElementSibling,` +
+    `f=document.createElement('iframe');f.src=b.dataset.src;f.title=b.title;f.allow='fullscreen; accelerometer; gyroscope';` +
+    `f.style.cssText='position:absolute;inset:0;width:100%;height:100%;border:0;color-scheme:normal;background:transparent';` +
+    `if(p)p.style.cssText+=';transform:scale(1.015);filter:brightness(.92)';b.parentElement.append(f);b.remove()" ` +
+    `style="position:absolute;inset:0;width:100%;height:100%;padding:0;border:0;background:none;cursor:pointer;display:grid;place-items:center">` +
+    `<span style="max-width:90%;padding:12px 20px;border-radius:999px;background:rgba(20,16,14,.6);color:#fff;` +
+    `font:600 16px system-ui,sans-serif">&#9654; Walk through ${poster ? 'it' : attr(title)}</span></button></div>`;
+  $('embedNote').textContent = shared
+    ? 'Paste this into a page of your website. It works as long as this link does (up to 7 days); to keep a memory on your website, save it with Share as a File in the Mac app.'
+    : location.protocol === 'file:'
+      ? `Put this file (${url}) on your website, and paste this code into a page in the same folder.`
+      : 'Paste this into a page of your website. The memory loads only when someone clicks.';
+  $('embedCopy').textContent = 'Copy code';
+  openSheet('embed', true);
+}
+$('embedClose').addEventListener('click', () => openSheet('embed', false));
+$('embedCopy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('embedCode').value); } catch { $('embedCode').select(); document.execCommand('copy'); }
+  $('embedCopy').textContent = 'Copied';
+});
 // the controls go at the first touch or click anywhere on the page (not while they ask about the phone's motion: showControls)
 window.addEventListener('pointerdown', () => { if (state.controls) showControls(false); }, true);
 function startReport() { state.keys.clear(); if (state.controls) showControls(false); $('reportError').textContent = ''; openReport(true); }
@@ -1122,14 +1232,14 @@ $('report').addEventListener('submit', async (e) => {
 });
 
 if (debug) window.viewerState = state;
-const embedded = document.getElementById('memorooms-scene');        // a memory saved as one web page
-if (embedded) {
-  progress(0.5, '');
+const embedded = document.querySelectorAll('script.memorooms-scene');   // a memory saved as one web page
+if (embedded.length) {
+  progress(0.9);
   Promise.resolve().then(() => open(unpack(embedded).buffer, document.title)).catch(fail);
 } else if (!shared && !local) location.replace('/');                              // /view/ on the public site: nothing to show
 else if (shared && !src) fail(GONE());
 else if (src) {
-  progress(0, 'Downloading…');
+  progress(0);
   fetchWithProgress(src).then((buffer) => open(buffer, shared ? 'Memory' : decodeURIComponent(src.split('/').pop().split('?')[0]))).catch(fail);
 } else if (local) show('start');
 </script>

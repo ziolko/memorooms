@@ -1,0 +1,23 @@
+Memorooms
+Copyright 2026 ROOMBELT Mateusz Zieliński
+
+Licensed under the GNU Affero General Public License, version 3 (LICENSE). The name "Memorooms" and its logo and app icon are
+not covered by that license: forks and other versions must use a different name and icon.
+
+This product includes or is derived from the following third-party work:
+
+- COLMAP (https://github.com/colmap/colmap), BSD 3-Clause License: Memorooms' camera tracking is a port of COLMAP's global
+  mapper to Swift and Metal.
+- VLFeat (https://www.vlfeat.org), BSD 2-Clause License: Memorooms' SIFT features are a port of VLFeat's vl_sift.
+- Depth Anything 3 (https://github.com/ByteDance-Seed/Depth-Anything-3), Apache License 2.0, Copyright 2025 The Depth Anything 3
+  Team: the depth model (DA3-LARGE-1.1), converted to Core ML and downloaded on first use.
+- SOG format (https://github.com/playcanvas/splat-transform), MIT License, Copyright PlayCanvas Ltd.: Memorooms has its own
+  implementation of reading and writing SOG files.
+- libwebp 1.6.0 (https://github.com/webmproject/libwebp), BSD 3-Clause License with patent grant, Copyright Google Inc.:
+  included unchanged in mac/Vendor/libwebp.
+- PlayCanvas engine (https://github.com/playcanvas/engine), MIT License, Copyright PlayCanvas Ltd.: included in the web viewer,
+  server/website/view/vendor.
+- Sample scenes: videos and thumbnails made from the Zip-NeRF dataset by Jonathan T. Barron et al., Google Research
+  (https://jonbarron.info/zipnerf/), CC BY 4.0; and from Simon Bethke's garage photos (Kaggle), CC BY-SA 4.0.
+
+The full license texts of these components are shown in the Mac app (Help > Licenses) and kept with their code.

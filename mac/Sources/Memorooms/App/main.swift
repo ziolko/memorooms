@@ -144,7 +144,8 @@ do {
                                                   preview: picture, dir: dir, over: nil) { _ in }
         print(link.url, "- expires", link.expiryDate)
     case "web-page" where args.count == 5:                                      // web-page <splat.sog> <title> <out.html>: Save as Web Page (WebPage.swift)
-        try WebPage.save(splat: args[2], title: args[3], to: URL(fileURLWithPath: args[4]))
+        let poster = await WebPage.poster(URL(fileURLWithPath: args[2]), preview: nil)
+        try WebPage.save(splat: args[2], title: args[3], poster: poster, to: URL(fileURLWithPath: args[4]))
     case "debug-link-preview" where args.count == 4:                            // a splat's link preview picture (PreviewModel.linkPreview) -> JPEG
         let preview = PreviewModel(), splat = URL(fileURLWithPath: args[2])
         preview.load(Place(dir: URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("link-preview"), title: "", created: Date(), file: splat))

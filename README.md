@@ -15,10 +15,23 @@ and Mac from the [App Store](https://apps.apple.com/us/app/memorooms/id683233419
 1. A fast Mac needs somewhere between ten minutes and an hour to process the video of one room. A slower one takes longer.
 1. You can now walk around in the room on your computer.
 
-Everything happens locally on your devices, and it's free. It doesn't send your videos anywhere. The result is a 
-standard .ply file so you can backup it and open in any splat viewer. 
+Everything happens locally on your devices, and it's free. Your videos never leave them. The result is a Gaussian splat
+in the SOG format (PlayCanvas), so you can back it up and open it in other splat viewers too.
+
+To show a memory to others, the Mac app can:
+- **share it as a file**: one web page (.html) with the memory inside, which opens in any browser, also offline - keep it,
+  send it, or put it on your own website;
+- **share it with a link**: `memorooms.app/<id>`, works in any browser for up to 7 days (needs Sign in with Apple; only the
+  finished memory is uploaded, never the videos).
 
 You need a Mac with Apple silicon, ideally with 16 GB of memory or more.
+
+## Building from source
+
+- Mac app: [mac/README.md](mac/README.md) (Swift Package Manager; `mac/make_app.sh` builds Memorooms.app).
+- iPhone app: `ios/` (Xcode project generated with xcodegen from `ios/project.yml`).
+- Formats and the iPhone-to-Mac protocol shared by both apps: `shared/`.
+- Website and sharing service (Cloudflare Workers, D1, R2): [server/README.md](server/README.md).
 
 ## Status of this project
 
@@ -37,7 +50,14 @@ Without AI, the project will simply not exist.
 
 ## License
 
-Copyright (C) 2026 ROOMBELT Mateusz Zieliński. All rights reserved. Proprietary: see [LICENSE](LICENSE).
+Copyright 2026 ROOMBELT Mateusz Zieliński.
 
-Parts of the camera tracking are ports of COLMAP (BSD 3-Clause) and VLFeat (BSD 2-Clause), and the depth model is Depth Anything 3
-(Apache 2.0).
+Memorooms is free software: you can redistribute it and/or modify it under the terms of the [GNU Affero General Public
+License, version 3](LICENSE), as published by the Free Software Foundation. It is distributed in the hope that it will be
+useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+The name "Memorooms" and its logo and app icon are not covered by the license: please use a different name and icon for
+forks and other versions.
+
+Parts of the camera tracking are ports of COLMAP (BSD 3-Clause) and VLFeat (BSD 2-Clause), and the depth model is Depth
+Anything 3 (Apache 2.0). Third-party credits: [NOTICE](NOTICE).

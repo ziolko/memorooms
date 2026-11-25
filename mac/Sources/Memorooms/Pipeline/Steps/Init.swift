@@ -221,9 +221,11 @@ enum Init {
         }
         let C3 = col.floats(3 * n)
         // 5. gaussians
+        // neighbours searched within 12 / 0.7 cubes: a 4th neighbour farther than that alone gives sigma >= 3 cubes (the clamp), so the
+        // result is the same as an unbounded search - which crawls through empty space around a lone point (a view through a window)
         let grid = Grid(P2, cell: VOX); var sig = [Float](repeating: 0, count: n); let sigP = sig.withUnsafeMutableBufferPointer { $0 }
         DispatchQueue.concurrentPerform(iterations: n) { i in
-            let (d, _) = grid.query((Double(P2[3 * i]), Double(P2[3 * i + 1]), Double(P2[3 * i + 2])), k: 5)
+            let (d, _) = grid.query((Double(P2[3 * i]), Double(P2[3 * i + 1]), Double(P2[3 * i + 2])), k: 5, bound: 12 * VOX / 0.7)
             sigP[i] = Float(min(max(0.7 * (d[1] + d[2] + d[3] + d[4]) / 4, 0.2 * VOX), 3 * VOX))
         }
         let ls = sig.map { log($0) }

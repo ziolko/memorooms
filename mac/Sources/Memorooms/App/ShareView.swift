@@ -52,7 +52,7 @@ struct ShareButton: View {
     /// The memory as one web page (WebPage.swift): the save panel on the main window.
     func saveWebPage() {
         open = false
-        WebPage.saveAs(place, over: NSApp.mainWindow)
+        WebPage.saveAs(place, over: NSApp.mainWindow, preview: model.linkPreview)
     }
 
     /// Asks first (what signing out means), on the main window; deleting the account is offered at the bottom of that sheet.
