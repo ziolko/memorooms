@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Sandbox (Mac App Store; the same signature in the DMG): network (receiving from the iPhone via Bonjour, downloading models),
-     ~/Movies (library ~/Movies/Memorooms), files chosen by the user (selecting / dropping a video). Pipeline steps are
+     ~/Movies (library ~/Movies/Memorooms), files chosen by the user (selecting / dropping a video; where Save as Web Page writes). Pipeline steps are
      child processes of the same program - they inherit the sandbox. -->
 <plist version="1.0"><dict>
   <key>com.apple.security.app-sandbox</key><true/>
   <key>com.apple.security.network.client</key><true/>
   <key>com.apple.security.network.server</key><true/>
   <key>com.apple.security.assets.movies.read-write</key><true/>
-  <key>com.apple.security.files.user-selected.read-only</key><true/>
+  <key>com.apple.security.files.user-selected.read-write</key><true/>
 </dict></plist>

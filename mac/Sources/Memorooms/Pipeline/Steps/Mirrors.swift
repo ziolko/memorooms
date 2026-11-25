@@ -7,13 +7,13 @@
 //     reflected eyes are at Dv = f·IPD/ipd_px along the ray to them; mirror normal = that ray made horizontal (mirrors hang vertically),
 //     plane at (Dv - DELTA)/2. Faces are grouped (normal, offset). A group is the operator's own reflection when it follows the camera
 //     like a mirror image: the horizontal positions of the reflected eyes against the camera positions mirrored in the plane have
-//     slope b ~ 1 (a real person stands where they stand: b ~ 0); b >= FOLLOW, with the camera moving at least FOLLOW_MOVE m (rms,
-//     horizontal: lifting the phone by hand does not move the head). Sideways movement does not depend on the operator's pupil distance.
+//     slope b ~ 1 (a real person stands where they stand: b ~ 0; one walking the same way as the camera can give any b); b within
+//     FOLLOW, with the camera moving at least FOLLOW_MOVE m (rms, horizontal: lifting the phone by hand does not move the head). Sideways movement does not depend on the operator's pupil distance.
 //  B. the plane is snapped to the wall: the densest layer of surface points within SNAP m of the face estimate, beside the reflection,
 //     at the height of the reflected eyes.
 //  C. outline: in every face frame, pixels whose surface lies behind the plane, not confirmed by a camera behind the plane, connected to
 //     the reflected person; put on the plane (CELL grid), kept where enough face frames agree; openings where the camera walked through
-//     the plane are removed; holes filled.
+//     the plane are removed; holes filled. An outline under MIN_AREA m² is no mirror (one that shows the operator's face is larger).
 //  D. collision: rays of frames without any mirror in view carve free space and give surfaces; phantom points (rays through the
 //     outline, more than 0.5 m behind the plane) that land in that free space or on those surfaces; share >= COLLIDE = a collision.
 //  E. colliding mirrors: mirror pixels are added to the keyframe masks (a frame filled by a mirror more than DROP_SHARE is masked whole:
@@ -30,7 +30,7 @@ import Vision
 
 enum Mirrors {
     static let IPD: Float = 0.063, DELTA: Float = 0.25, FRONTAL: Float = 0.33, SNAP: Float = 0.30, VOX: Float = 0.08, CELL: Float = 0.10, SPAN: Float = 3.0
-    static let FOLLOW_MOVE: Float = 0.1, FOLLOW: Float = 0.4, COLLIDE = 0.05, DROP_SHARE = 0.3
+    static let FOLLOW_MOVE: Float = 0.1, FOLLOW: ClosedRange<Float> = 0.5...1.5, MIN_AREA: Float = 0.2, COLLIDE = 0.05, DROP_SHARE = 0.3
     static let UP = 1                                                          // session world: y up
 
     typealias F3 = SIMD3<Float>
@@ -203,8 +203,9 @@ enum Mirrors {
             guard spread >= FOLLOW_MOVE else {
                 print(String(format: "  group: %d faces, t %.0f..%.0f s: the camera moved too little to tell (%.2f m)", g.f.count, ts.min()!, ts.max()!, spread)); continue
             }
-            let isReflection = b >= FOLLOW
-            print(String(format: "  group: %d faces, t %.0f..%.0f s: follows the camera %.2f (camera moved %.2f m) -> %@", g.f.count, ts.min()!, ts.max()!, b, spread, isReflection ? "reflection" : "a real person"))
+            let isReflection = FOLLOW.contains(b)
+            print(String(format: "  group: %d faces, t %.0f..%.0f s: follows the camera %.2f (camera moved %.2f m) -> %@", g.f.count, ts.min()!, ts.max()!, b, spread,
+                         isReflection ? "reflection" : b > FOLLOW.upperBound ? "not a reflection (moves on its own)" : "a real person"))
             if isReflection {
                 var Q = F3(0, 0, 0); for a in 0..<3 { Q[a] = median(g.f.map { $0.Q[a] }) }
                 reflections.append((g.n, median(g.f.map { $0.off }), Q, g.f))
@@ -350,7 +351,10 @@ enum Mirrors {
             let us = (0..<(nc * nc)).filter { outline[$0] }.map { $0 / nc }, vs = (0..<(nc * nc)).filter { outline[$0] }.map { $0 % nc }
             print(String(format: "  mirror: plane face %.2f m -> wall %.2f m; outline %.2f m² (%.1f × %.1f m) from %d face frames; walked through the plane %d times",
                          refl.d, d, Float(cells) * CELL * CELL, us.isEmpty ? 0 : Float(us.max()! - us.min()! + 1) * CELL, vs.isEmpty ? 0 : Float(vs.max()! - vs.min()! + 1) * CELL, used, crossings))
-            guard cells > 0 else { continue }
+            guard Float(cells) * CELL * CELL >= MIN_AREA else {
+                if cells > 0 { print(String(format: "    too small for a mirror (under %.2f m²)", MIN_AREA)) }
+                continue
+            }
             mirrors.append(Mirror(n: [n.x, n.y, n.z], d: d, tang: [tang.x, tang.y, tang.z], c0: c0, span: SPAN, cell: CELL, nc: nc, outline: outline.map { $0 ? 1 : 0 }, collision: 0))
         }
         guard !mirrors.isEmpty else { return [] }

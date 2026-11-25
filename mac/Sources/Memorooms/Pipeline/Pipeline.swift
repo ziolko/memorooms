@@ -5,6 +5,15 @@
 import Foundation
 
 enum Pipeline {
+    /// Free disk space a run needs before each step: a step writes up to several GB (frames, depth maps) and the system's swap needs
+    /// room while the largest steps hold many GB in memory.
+    static let MIN_FREE: Int64 = 5_000_000_000
+    /// Bytes free on the volume of `path` (as the Finder counts it: purgeable space included), nil when unknown.
+    static func freeSpace(_ path: String) -> Int64? {
+        let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage
+    }
+
     /// One processing run at a time: a flock lock on a file next to the places folder - shared by all copies of the app (development,
     /// TestFlight: the same container) and windows; released by the system when the run process ends (also when interrupted).
     static var lockPath: String { Brand.places.deletingLastPathComponent().appendingPathComponent("pipeline.lock").path }
@@ -55,7 +64,7 @@ enum Pipeline {
         var status = RunStatus.load(placeDir) ?? RunStatus()
         status.steps = status.steps.filter { $0.value.state == .done }
         status.pid = getpid(); status.state = .running; status.step = nil; status.progress = 0
-        status.code = nil; status.signal = nil; status.message = nil; status.again = nil
+        status.code = nil; status.signal = nil; status.message = nil; status.again = nil; status.lowDisk = nil
         status.save(placeDir)
         do { try FileManager.default.createDirectory(atPath: files.stepsDir, withIntermediateDirectories: true) } catch {   // file of each step (Progress.swift)
             logError("could not create \(files.stepsDir) (step progress and errors won't reach the window): \(error)")
@@ -87,6 +96,12 @@ enum Pipeline {
         // and error go from its own .steps/<step>.json file to status.json. One process - one file: each step writes only its own, the run
         // only status.json; the file from a previous attempt of this step (the process is no longer alive - locks) is deleted before start
         func runStep(_ step: Step, _ arguments: [String]) throws {
+            // a full disk: the step can't write, and the system can't grow its swap (it then kills the largest process - signal 9)
+            if let free = Pipeline.freeSpace(placeDir), free < Pipeline.MIN_FREE {
+                update { s in s.state = .failed; s.step = step.rawValue; s[step] = .init(state: .failed); s.lowDisk = free }
+                log(String(format: "ERROR: not enough free disk space for step %@: %.1f GB free, at least %.0f GB needed", arguments[0], Double(free) / 1e9, Double(Pipeline.MIN_FREE) / 1e9))
+                throw Fail("not enough free disk space")
+            }
             let process = Process()
             process.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
             process.arguments = arguments
@@ -128,10 +143,13 @@ enum Pipeline {
             if killedBySignal || process.terminationStatus != 0 {
                 let exitValue = process.terminationStatus                     // signal number or exit code
                 let message = Progress.read(stepFile)?.error
+                let free = Pipeline.freeSpace(placeDir), lowDisk = free.map { $0 < Pipeline.MIN_FREE } ?? false   // likely why it failed
                 update { s in
                     s.state = .failed; s.step = step.rawValue; s[step] = .init(state: .failed); s.message = message
                     if killedBySignal { s.signal = exitValue } else { s.code = exitValue }
+                    if lowDisk { s.lowDisk = free }
                 }
+                if lowDisk, let free { log(String(format: "disk almost full: %.1f GB free", Double(free) / 1e9)) }
                 let failure = killedBySignal ? "interrupted (signal \(exitValue))" : "exited with code \(exitValue)"
                 log("ERROR: step \(arguments[0]) \(failure)")
                 throw Fail("step \(arguments[0]) \(failure)")

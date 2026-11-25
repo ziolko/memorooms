@@ -21,6 +21,11 @@ cp .build/$CONFIG/Memorooms "$APP/Contents/MacOS/Memorooms"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # from ../ios/tools/make_icon.swift --mac (the same icon as on the iPhone)
 cp -R Resources/Samples "$APP/Contents/Resources/"                   # Zip-NeRF sample thumbnails (Samples.swift)
 cp Resources/container-migration.plist "$APP/Contents/Resources/"   # sandbox: data from Application Support into the container (once)
+# the website's viewer and icons, in the website's layout (Save as Web Page: WebPage.swift)
+mkdir -p "$APP/Contents/Resources/WebViewer/view/vendor"
+cp ../server/website/view/index.html "$APP/Contents/Resources/WebViewer/view/"
+cp ../server/website/view/vendor/playcanvas-*.min.mjs "$APP/Contents/Resources/WebViewer/view/vendor/"
+cp ../server/website/favicon.png ../server/website/icon.png "$APP/Contents/Resources/WebViewer/"
 cat > "$APP/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -298,6 +298,7 @@ struct PlacesGrid: View {
         if app.isQueued(p) { Button("Remove from Queue") { app.dequeue(p) }; Divider() }
         Button("Rename…") { newName = p.title; renaming = p }
         Button("Show in Finder") { p.showInFinder() }
+        Button("Share as a File…") { WebPage.saveAs(p, over: NSApp.mainWindow) }.disabled(!Sharing.canShare(p))
         Divider()
         Button("Delete…", role: .destructive) { toDelete = p }.disabled(job.running && job.isFor(p))
     }

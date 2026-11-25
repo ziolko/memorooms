@@ -27,7 +27,7 @@ struct ShareButton: View {
             .disabled(!Sharing.canShare(place))
             .help(Sharing.canShare(place) ? "Share this memory as a link" : "Only memories made in Memorooms can be shared")
             .popover(isPresented: $open, arrowEdge: .bottom) {
-                SharePanel(model: model, signIn: signIn, signOut: signOut).environment(\.colorScheme, system)
+                SharePanel(model: model, signIn: signIn, signOut: signOut, saveWebPage: saveWebPage).environment(\.colorScheme, system)
                     .foregroundStyle(Color.primary).buttonStyle(.bordered)   // the label colour - not `.primary`, which is the bar's white
             }
             .environment(\.colorScheme, system)
@@ -47,6 +47,12 @@ struct ShareButton: View {
             if !reopened { open = true }
             signingInHere = false; reopened = false
         }
+    }
+
+    /// The memory as one web page (WebPage.swift): the save panel on the main window.
+    func saveWebPage() {
+        open = false
+        WebPage.saveAs(place, over: NSApp.mainWindow)
     }
 
     /// Asks first (what signing out means), on the main window; deleting the account is offered at the bottom of that sheet.
@@ -209,18 +215,27 @@ struct AppleSignInButton: NSViewRepresentable {
     }
 }
 
-/// One switch: on - the memory has a link (made when switched on, with upload progress), shown with Copy and Open; off - no link
-/// (switching off stops the link for everyone). Not signed in: the Sign in with Apple button instead of the switch (a link is still
-/// shown - stopping it needs the account that shared it). At the bottom while signed in with Apple: Sign Out (links keep working;
-/// deleting the account is offered there).
+/// Two ways, equal: a web page (Save…: one file, no account), then a link - one switch: on - the memory has a link (made when
+/// switched on, with upload progress), shown with Copy and Open; off - no link (switching off stops the link for everyone); not signed
+/// in: the Sign in with Apple button instead of the switch (a link is still shown - stopping it needs the account that shared it).
+/// At the bottom while signed in with Apple: Sign Out (links keep working; deleting the account is offered there).
 struct SharePanel: View {
     @ObservedObject var model: ShareModel
-    let signIn: () -> Void, signOut: () -> Void
+    let signIn: () -> Void, signOut: () -> Void, saveWebPage: () -> Void
     @ObservedObject private var sharing = Sharing.shared
     @Environment(\.colorScheme) private var colorScheme
     var body: some View {
         let needsSignIn = !sharing.signedIn
         VStack(alignment: .leading, spacing: 12) {
+            // a web page: one file (WebPage.swift) - no account, no expiry
+            HStack {
+                Label("Share as a file", systemImage: "doc.richtext").font(.headline)
+                Spacer()
+                Button("Save…", action: saveWebPage)
+            }
+            Text("One file that opens in any browser, also offline. Keep it, send it, or put it on your own website.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Divider()
             HStack {                                                          // the switch at the right edge, as in System Settings
                 Label("Share with a link", systemImage: "link").font(.headline)
                 Spacer()
@@ -238,7 +253,7 @@ struct SharePanel: View {
             if needsSignIn && sharing.signingIn {
                 ProgressView { Text("Signing in…").font(.footnote).foregroundStyle(.secondary) }.progressViewStyle(.linear)
             } else if needsSignIn {
-                Text("To share memories, sign in with your Apple Account.").font(.callout).fixedSize(horizontal: false, vertical: true)
+                Text("To share a link, sign in with your Apple Account.").font(.callout).fixedSize(horizontal: false, vertical: true)
                 AppleSignInButton(dark: colorScheme == .dark, action: signIn).frame(height: 32)
             }
             if let link = model.link {

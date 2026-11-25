@@ -7,13 +7,16 @@
 <title>Memorooms</title>
 <meta name="robots" content="noindex">
 <link rel="icon" href="/favicon.png">
+<link rel="modulepreload" href="/view/vendor/playcanvas-2.24.2.min.mjs">
 <!--
   Viewer of a Memorooms memory in the browser: a SOG file (the app's splat format) rendered with the PlayCanvas engine (MIT license),
   walked or flown through like in the Mac app's memory view (PlaceViewer). The splat comes from a shared link, /<id>: the sharing
   service (the same Worker as this page: server/) puts the file's URL in the page (meta memorooms:file, the bucket's public domain)
   while the link works. /view/ itself goes to the home page. On this machine only (localhost), for development: /view/ opens a file
   picked or dropped on it, ?src=<url> opens any file - not on the public site, where a link must not show content that is not ours
-  to take down.
+  to take down. A memory saved as one web page by the Mac app (Save as Web Page…, mac/Sources/Memorooms/App/WebPage.swift) is this
+  page with the engine and the memory inside (script elements memorooms-engine, memorooms-scene: unpack): it opens from the disk,
+  without a server, or from any website.
 
   - Look: the app's memory view, dark: a top bar over a gradient (the app's icon and name linking home, the memory's name in the
     middle, a menu … with ghost mode, speed and Report), the controls in a glass panel in the middle until the first drag or key,
@@ -224,7 +227,24 @@
 </div>
 
 <script type="module">
-import * as pc from '/view/vendor/playcanvas-2.24.2.min.mjs';   // absolute: the page is also served at /<id>
+// Data inside the page (a memory saved as one web page): a script element's text, 7 bits per character in UTF-8 (WebPage.swift):
+// an ASCII character is 7 bits; NUL, CR and '<' (which the page can't hold there) go with the next 7 bits into one 2-byte
+// character, code point (1, 2 or 3) << 7 | next. data-size: the bytes.
+function unpack(element) {
+  const text = element.textContent, size = Number(element.dataset.size), out = new Uint8Array(size), held = [0, 0x00, 0x0d, 0x3c];
+  let bits = 0, count = 0, n = 0;
+  const put = (v) => { bits = (bits << 7) | v; count += 7; if (count >= 8) { count -= 8; out[n++] = bits >> count; bits &= (1 << count) - 1; } };
+  for (let i = 0; i < text.length && n < size; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x80) put(c); else { put(held[c >> 7]); if (n < size) put(c & 0x7f); }
+  }
+  if (n < size) throw new Error('the memory in this page is incomplete');
+  return out;
+}
+// the engine: the site's file (absolute: the page is also served at /<id>), or inside the page
+const engine = document.getElementById('memorooms-engine');
+const pc = engine ? await import(URL.createObjectURL(new Blob([unpack(engine)], { type: 'text/javascript' })))
+  : await import('/view/vendor/playcanvas-2.24.2.min.mjs');
 
 const $ = (id) => document.getElementById(id);
 const show = (id, on = true) => $(id).classList.toggle('hidden', !on);
@@ -1102,7 +1122,11 @@ $('report').addEventListener('submit', async (e) => {
 });
 
 if (debug) window.viewerState = state;
-if (!shared && !local) location.replace('/');                              // /view/ on the public site: nothing to show
+const embedded = document.getElementById('memorooms-scene');        // a memory saved as one web page
+if (embedded) {
+  progress(0.5, '');
+  Promise.resolve().then(() => open(unpack(embedded).buffer, document.title)).catch(fail);
+} else if (!shared && !local) location.replace('/');                              // /view/ on the public site: nothing to show
 else if (shared && !src) fail(GONE());
 else if (src) {
   progress(0, 'Downloading…');

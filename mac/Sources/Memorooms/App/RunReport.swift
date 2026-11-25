@@ -63,6 +63,7 @@ struct RunReport {
             else if let code = status.code { problem = "\(name) ended with an error (code \(code))." }
             else { problem = "\(name) failed." }
             if let message = status.message { problem! += " Message: " + message }
+            if let free = status.lowDisk { problem! += String(format: " Disk almost full: %.1f GB free.", Double(free) / 1e9) }
         }
         // log: live (this run), otherwise the tail of output.log (runs from older versions: run.log)
         if running || (job.isFor(place) && !job.log.isEmpty) { lines = job.log }
