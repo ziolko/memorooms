@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Memorooms – keep the rooms you love in 3D</title>
+<title>Memorooms</title>
 <meta name="description" content="Film a room with your iPhone and let your Mac turn it into a 3D place you can walk around in. Free, private, open source.">
 <meta property="og:title" content="Memorooms">
 <meta property="og:description" content="Film a room with your iPhone and let your Mac turn it into a 3D place you can walk around in.">
@@ -81,7 +81,6 @@
   .live { position: absolute; right: 6%; bottom: calc(100% + 2px); display: flex; flex-direction: column; align-items: center; pointer-events: none;
           font: 500 30px/1 "Caveat", "Bradley Hand", cursive; color: var(--text); transform: rotate(-4deg); }
   .live svg { width: 34px; height: 54px; margin: 4px 0 0 18px; stroke: currentColor; fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
-  .playing .live { display: none; }
   figcaption { font-size: 13px; color: var(--muted); margin-top: 10px; }
   .page-end { height: 72px; }
 
@@ -124,7 +123,7 @@
   </header>
 
   <div class="hero">
-    <h1>Walk back into the rooms <em>you love.</em></h1>
+    <h1>Walk back into the places <em>you love.</em></h1>
     <div>
       <p class="lede">Film a room with your iPhone. Your Mac turns it into a 3D place you can walk around in – privately, on your own devices.</p>
       <div class="actions">
@@ -148,12 +147,6 @@
 
 </div>
 
-<script>
-  // once the embed's button is clicked (its frame in place): the note above goes
-  // (on the way down to the button: its own click handler takes the button out of the page)
-  const figure = document.querySelector('figure');
-  figure.addEventListener('click', (event) => { if (event.target.closest('button')) figure.classList.add('playing'); }, true);
-</script>
 
 <footer>
   <div class="wrap">

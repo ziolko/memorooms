@@ -1,27 +1,31 @@
 # Memorooms
 
-Memorooms is a free tool to create 3D view of the places that are close to your heart. It is meant for places you might 
-not be able to visit again in a few years, like a childhood bedroom, a flat you are moving out of, 
+Memorooms is a free tool to create 3D view of the places that are close to your heart. It is meant for places you might
+not be able to visit again in a few years, like a childhood bedroom, a flat you are moving out of,
 or your grandparents' kitchen.
 
-You can build the app from this repository, but the best way to get started is to download the app on iPhone 
-and Mac from the [App Store](https://apps.apple.com/us/app/memorooms/id6832334198).  
+You can build the app from this repository, but the best way to get started is to download the app on iPhone
+and Mac from the [App Store](https://apps.apple.com/us/app/memorooms/id6832334198).
 
 ## How it works
 
 1. Install the app on iPhone **and** Mac (available on App Store).
 1. Open Memorooms on iPhone and record a video of the room.
-1. Open Memorooms on Mac to load the video from iPhone and start processing it. 
-1. A fast Mac needs somewhere between ten minutes and an hour to process the video of one room. A slower one takes longer.
+1. Open Memorooms on Mac to load the video from iPhone and start processing it.
+1. A fast Mac needs somewhere between ten minutes and an hour to process the video of one room. A slower one takes
+   longer.
 1. You can now walk around in the room on your computer.
 
 Everything happens locally on your devices, and it's free. Your videos never leave them. The result is a Gaussian splat
 in the SOG format (PlayCanvas), so you can back it up and open it in other splat viewers too.
 
 To show a memory to others, the Mac app can:
-- **share it as a file**: one web page (.html) with the memory inside, which opens in any browser, also offline - keep it,
+
+- **share it as a file**: one web page (.html) with the memory inside, which opens in any browser, also offline - keep
+  it,
   send it, or put it on your own website;
-- **share it with a link**: `memorooms.app/<id>`, works in any browser for up to 7 days (needs Sign in with Apple; only the
+- **share it with a link**: `memorooms.app/<id>`, works in any browser for up to 7 days (needs Sign in with Apple; only
+  the
   finished memory is uploaded, never the videos).
 
 You need a Mac with Apple silicon, ideally with 16 GB of memory or more.
@@ -45,7 +49,7 @@ welcome: please star the repository and join our [Discord](https://discord.gg/a7
 
 ## AI disclaimer
 
-I created Memorooms using Claude Code & [HeyDeer](https://heydeer.ai) for code reviews. 
+I created Memorooms using Claude Code & [HeyDeer](https://heydeer.ai) (that I work on) for code reviews.
 Without AI, the project will simply not exist.
 
 ## License
@@ -53,8 +57,10 @@ Without AI, the project will simply not exist.
 Copyright 2026 ROOMBELT Mateusz Zieliński.
 
 Memorooms is free software: you can redistribute it and/or modify it under the terms of the [GNU Affero General Public
-License, version 3](LICENSE), as published by the Free Software Foundation. It is distributed in the hope that it will be
-useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+License, version 3](LICENSE), as published by the Free Software Foundation. It is distributed in the hope that it will
+be
+useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+PURPOSE.
 
 The name "Memorooms" and its logo and app icon are not covered by the license: please use a different name and icon for
 forks and other versions.
