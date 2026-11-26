@@ -402,17 +402,28 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             let is4by3 = size.width * 3 == size.height * 4
             return size.width <= Self.maxWidth && is4by3 && (!useLidar || format.isMultiCamSupported) && Self.supports30fps(format)
         }
-        // the widest; among equally wide ones an 8-bit 4:2:0 one (420f, then 420v): a 10-bit one (x422 on Pro models, ProRes/Log formats)
-        // ignores the 8-bit frames asked for and makes a 10-bit 4:2:2 HEVC file, which many Macs cannot decode in hardware
+        // the widest; among equally wide ones, in this order: an 8-bit 4:2:0 one (a 10-bit one - x422 on Pro models, ProRes/Log formats -
+        // ignores the 8-bit frames asked for and makes a 10-bit 4:2:2 HEVC file, which many Macs cannot decode in hardware), one that reads
+        // the sensor without 2x2 binning (binning: less noise in the dark, but less detail), full range (420f) before video range (420v)
         func subtype(_ format: AVCaptureDevice.Format) -> FourCharCode { CMFormatDescriptionGetMediaSubType(format.formatDescription) }
-        func rank(_ format: AVCaptureDevice.Format) -> (Int32, Int) {
-            let type = subtype(format)
-            return (Self.dimensions(format).width, type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? 2 : type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ? 1 : 0)
+        func rank(_ format: AVCaptureDevice.Format) -> (Int32, Int, Int, Int) {
+            let type = subtype(format), full = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            let eightBit = full || type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            return (Self.dimensions(format).width, eightBit ? 1 : 0, format.isVideoBinned ? 0 : 1, full ? 1 : 0)
         }
         let chosen = videoFormats.max { rank($0) < rank($1) }
+        // per format what tells the same-sized ones apart: top frame rate, 2x2 binning, video HDR, field of view, largest photo, depth formats
         formatsNote = videoFormats.map { format in
             let size = Self.dimensions(format)
-            return "\(size.width)x\(size.height) \(Self.fourCC(subtype(format)))" + (format === chosen ? "*" : "")
+            let fps = format.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
+            let photo = format.supportedMaxPhotoDimensions.max { $0.width < $1.width }
+            var note = "\(size.width)x\(size.height) \(Self.fourCC(subtype(format))) \(Int(fps.rounded()))fps"
+            if format.isVideoBinned { note += " binned" }
+            if format.isVideoHDRSupported { note += " hdr" }
+            note += String(format: " fov%.1f", format.videoFieldOfView)
+            if let photo { note += " photo\(photo.width)x\(photo.height)" }
+            if !format.supportedDepthDataFormats.isEmpty { note += " depth\(format.supportedDepthDataFormats.count)" }
+            return note + (format === chosen ? "*" : "")
         }.joined(separator: ", ")
         try cam.lockForConfiguration()
         if let chosen { cam.activeFormat = chosen }

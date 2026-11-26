@@ -1,0 +1,11 @@
+# memorooms.com and www.memorooms.com: a permanent redirect to memorooms.app, the same path and query.
+# Deploy: `npx wrangler deploy` here (Cloudflare adds the DNS records and certificates of the custom domains).
+name = "memorooms-redirect"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+routes = [
+  { pattern = "memorooms.com", custom_domain = true },
+  { pattern = "www.memorooms.com", custom_domain = true },
+]
+workers_dev = false
+preview_urls = false
