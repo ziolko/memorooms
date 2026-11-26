@@ -57,23 +57,26 @@
   nav svg { width: 22px; height: 22px; fill: currentColor; }
 
   /* hero */
-  .hero { padding: 56px 0 40px; display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 48px; align-items: end; }
+  /* centred, one under another: headline, what it does, and the App Store button on the line of sight right under them */
+  .hero { padding: 64px 0 24px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 26px; }
   h1 {
     font: 400 clamp(46px, 7.2vw, 92px)/0.98 var(--serif); letter-spacing: -0.02em; margin: 0;
   }
   h1 em { font-style: italic; background: linear-gradient(100deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; padding-right: 0.06em; }
-  .lede { font-size: 19px; color: var(--muted); margin: 0 0 24px; max-width: 30em; }
-  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 18px; }
+  .lede { font-size: 20px; color: var(--muted); margin: 0 auto 30px; max-width: 32em; }
+  .actions { display: flex; flex-direction: column; align-items: center; gap: 12px; }
   .button {
-    display: inline-flex; align-items: center; gap: 10px; padding: 14px 22px; border-radius: 14px; text-decoration: none;
-    background: var(--button); color: var(--on-button); font-weight: 600; font-size: 16px; line-height: 1;
+    display: inline-flex; align-items: center; gap: 12px; padding: 18px 30px; border-radius: 16px; text-decoration: none;
+    background: var(--button); color: var(--on-button); font-weight: 600; font-size: 19px; line-height: 1;
+    transition: transform 0.15s ease;
   }
-  .button svg { width: 18px; height: 18px; fill: currentColor; margin-top: -2px; }
+  .button:hover { transform: translateY(-1px); }
+  .button svg { width: 21px; height: 21px; fill: currentColor; margin-top: -3px; }
   .facts { color: var(--muted); font-size: 15px; }
 
   /* the product */
   figure { margin: 0; }
-  figure { position: relative; margin-top: 140px; }
+  figure { position: relative; margin-top: 96px; }
   /* the note above the picture's right part: the words, under them an arrow down into the picture */
   .live { position: absolute; right: 6%; bottom: calc(100% + 2px); display: flex; flex-direction: column; align-items: center; pointer-events: none;
           font: 500 30px/1 "Caveat", "Bradley Hand", cursive; color: var(--text); transform: rotate(-4deg); }
@@ -96,7 +99,7 @@
   footer .eu { white-space: nowrap; }
 
   @media (max-width: 860px) {
-    .hero { grid-template-columns: 1fr; gap: 22px; padding: 28px 0 28px; }
+    .hero { gap: 20px; padding: 32px 0 20px; }
   }
   @media (max-width: 640px) {
     body { font-size: 16px; }
@@ -129,7 +132,7 @@
           <svg viewBox="0 0 384 512" aria-hidden="true"><path d="M318.7 268.7c-.2-36.7 16.4-64.4 50-84.8-18.8-26.9-47.2-41.7-84.7-44.6-35.5-2.8-74.3 20.7-88.5 20.7-15 0-49.4-19.7-76.4-19.7C63.3 141.2 4 184.8 4 273.5q0 39.3 14.4 81.2c12.8 36.7 59 126.7 107.2 125.2 25.2-.6 43-17.9 75.8-17.9 31.8 0 48.3 17.9 76.4 17.9 48.6-.7 90.4-82.5 102.6-119.3-65.2-30.7-61.7-90-61.7-91.9zm-56.6-164.2c27.3-32.4 24.8-61.9 24-72.5-24.1 1.4-52 16.4-67.9 34.9-17.5 19.8-27.8 44.3-25.6 71.9 26.1 2 49.9-11.4 69.5-34.3z"/></svg>
           Get it on the App Store
         </a>
-        <span class="facts">Free · iPhone and Mac</span>
+        <span class="facts">Free · Open Source</span>
       </div>
     </div>
   </div>
