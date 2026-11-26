@@ -1,4 +1,5 @@
 import AVFoundation
+import VideoToolbox
 import CoreMotion
 import ImageIO
 import MemoroomsShared
@@ -20,6 +21,10 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     /// Exposure times that cover whole pulses of mains-powered light (100 pulses a second on 50 Hz mains, 120 on 60 Hz), tried
     /// when the short exposure shows the light flickering (see the light check).
     static let flickerExposures = [CMTime(value: 1, timescale: 100), CMTime(value: 1, timescale: 120)]
+    /// The light check's stages: (exposure measured - nil: the short one, frame rate). The short exposure at the recording's rate (30:
+    /// the bands of 100-pulse light wander between frames, as they will in the recording) and at lightCheckRate (the bands of 120-pulse
+    /// light, which stand still at 30); each pulse-long exposure at the rate where the bands of its own pulses wander.
+    static let lightStages: [(exposure: CMTime?, rate: Int32)] = [(nil, 30), (nil, lightCheckRate), (flickerExposures[0], 30), (flickerExposures[1], lightCheckRate)]
     static let maxBlur = 1.5                                      // predicted frame blur [px]; above this, “slower”
     static let minSeconds = 10.0
     static let maxWidth: Int32 = 1920
@@ -84,7 +89,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private var settings: (exposure: Double, iso: Float, wb: [Float]) = (0, 0, [])
     private var sessionId = ""
     private var width = 0, height = 0
-    private var intrinsicsNote = ""
+    private var intrinsicsNote = "", formatsNote = ""
 
     override init() {
         super.init()
@@ -200,13 +205,13 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     /// Recording description fields that stay the same during a recording (captured on the main thread).
     private struct InfoBase: Sendable {
         let width: Int, height: Int, exposure: Double, iso: Float, wb: [Float], hasLidar: Bool, intrinsicsNote: String
-        let lidarToCamera: [Float]?, lidarToCameraFrom: String?, globalToneSupported: Bool, flicker: String?
+        let lidarToCamera: [Float]?, lidarToCameraFrom: String?, globalToneSupported: Bool, flicker: String?, formats: String
     }
 
     private func infoBase(lidarToCamera: [Float]?, lidarToCameraFrom: String?) -> InfoBase {
         InfoBase(width: width, height: height, exposure: settings.exposure, iso: settings.iso, wb: settings.wb, hasLidar: lidar != nil,
                  intrinsicsNote: intrinsicsNote, lidarToCamera: lidarToCamera, lidarToCameraFrom: lidarToCameraFrom,
-                 globalToneSupported: camera?.activeFormat.isGlobalToneMappingSupported ?? false, flicker: flickerNote)
+                 globalToneSupported: camera?.activeFormat.isGlobalToneMappingSupported ?? false, flicker: flickerNote, formats: formatsNote)
     }
 
     private func makeInfo(base: InfoBase, rotation: Int, gravity: [Double], depthFrames: Int, frames: [RecordingInfo.Frame]) -> RecordingInfo {
@@ -223,7 +228,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                              gravity: gravity, exposure: base.exposure, iso: base.iso, whiteBalance: base.wb,
                              lidar: base.hasLidar ? "recorded" : Self.lidarNote, lidarToCamera: base.lidarToCamera,
                              lidarToCameraFrom: base.lidarToCameraFrom, intrinsics: intrinsicsStatus, depthFrames: depthFrames, frames: frames,
-                             toneMapping: toneMapping, flicker: base.flicker, device: Self.deviceModel)
+                             toneMapping: toneMapping, flicker: base.flicker, formats: base.formats, device: Self.deviceModel)
     }
 
     /// Hardware model identifier of this iPhone (utsname.machine, e.g. "iPhone17,1").
@@ -397,10 +402,20 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             let is4by3 = size.width * 3 == size.height * 4
             return size.width <= Self.maxWidth && is4by3 && (!useLidar || format.isMultiCamSupported) && Self.supports30fps(format)
         }
-        try cam.lockForConfiguration()
-        if let widest = videoFormats.max(by: { Self.dimensions($0).width < Self.dimensions($1).width }) {
-            cam.activeFormat = widest
+        // the widest; among equally wide ones an 8-bit 4:2:0 one (420f, then 420v): a 10-bit one (x422 on Pro models, ProRes/Log formats)
+        // ignores the 8-bit frames asked for and makes a 10-bit 4:2:2 HEVC file, which many Macs cannot decode in hardware
+        func subtype(_ format: AVCaptureDevice.Format) -> FourCharCode { CMFormatDescriptionGetMediaSubType(format.formatDescription) }
+        func rank(_ format: AVCaptureDevice.Format) -> (Int32, Int) {
+            let type = subtype(format)
+            return (Self.dimensions(format).width, type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? 2 : type == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ? 1 : 0)
         }
+        let chosen = videoFormats.max { rank($0) < rank($1) }
+        formatsNote = videoFormats.map { format in
+            let size = Self.dimensions(format)
+            return "\(size.width)x\(size.height) \(Self.fourCC(subtype(format)))" + (format === chosen ? "*" : "")
+        }.joined(separator: ", ")
+        try cam.lockForConfiguration()
+        if let chosen { cam.activeFormat = chosen }
         cam.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30); cam.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
         // focus: continuous autofocus on the frame center until locking (lockCamera waits until it stops adjusting)
         if cam.isFocusPointOfInterestSupported { cam.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
@@ -543,9 +558,9 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             func isoNeeded(for exposure: CMTime) -> Float { Float(device.exposureDuration.seconds / exposure.seconds) * device.iso }
             var exposure = Self.exposure
             if isoNeeded(for: exposure) > format.maxISO { exposure = Self.darkExposure }
-            if lightStage >= 1 && lightStage <= Self.flickerExposures.count { exposure = Self.flickerExposures[lightStage - 1] }   // being tried
+            if lightStage < Self.lightStages.count, let tried = Self.lightStages[lightStage].exposure { exposure = tried }   // being tried
             if let steadyExposure { exposure = steadyExposure }
-            if lightStage == 0 { setFrameRate(device, Self.lightCheckRate) }
+            if lightStage < Self.lightStages.count { setFrameRate(device, Self.lightStages[lightStage].rate) }
             let target = CMTimeClampToRange(exposure, range: allowedRange)
             let neededISO = isoNeeded(for: target), iso = min(max(neededISO, format.minISO), format.maxISO)
             let wb = Self.fixedWhiteBalance(device)
@@ -586,17 +601,21 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     // sensor reads its rows one after another, the frame gets brighter and darker bands that wander from frame to frame. An exposure
     // of exactly one pulse (1/100 s or 1/120 s) sees every row equally lit, at the price of more motion blur - so it is used only
     // when needed. The light check, before recording: with the short exposure locked, the row brightness profiles of consecutive
-    // frames are compared (measureBands); if bands show, the two pulse-long exposures are tried the same way and the one with the
-    // weakest bands is kept, provided it at least halves them. During the check the camera runs at lightCheckRate frames a second:
-    // at 30 the bands of 120-pulse light stand still between frames and would go unnoticed.
+    // frames are compared (measureBands), at the recording's 30 frames a second and at lightCheckRate (at 30 the bands of 120-pulse
+    // light stand still between frames and would go unnoticed); if bands show at either, the two pulse-long exposures are tried the
+    // same way (lightStages) and the one that cuts the bands most against the short exposure at the same rate is kept, provided it
+    // at least halves them. recording.json's flicker note lists every stage with the frame rate and exposure the measured frames had.
     /// BAND_WAIT: frames waited for the new exposure time to show in the frames' own metadata; after that they are measured anyway.
     static let lightCheckRate: Int32 = 27, BAND_FRAMES = 11, BAND_SKIP = 3, BAND_WAIT = 15, BAND_LIMIT: Float = 0.02
-    private var lightStage = 0                                     // 0 short exposure, 1... flickerExposures being tried, then the final lock
-    private var lightBands = [Float]()                             // band strength per stage
+    private var lightStage = 0                                     // index into lightStages; lightStages.count: the final lock
+    private var lightBands = [BandMeasurement]()                   // per stage
     private var steadyExposure: CMTime?                            // the pulse-long exposure chosen (nil: the short one stays)
     private var flickerNote: String?                               // what the check found, for recording.json
     // under the lock (main thread and video queue)
-    private var bandsDone: ((Float) -> Void)?, bandProfiles = [[Float]](), bandSkip = 0, bandWaited = 0
+    private var bandsDone: ((BandMeasurement) -> Void)?, bandProfiles = [[Float]](), bandSkip = 0, bandWaited = 0
+    private var bandTimes = [Double](), bandExposures = [Double](), bandFormat: OSType?
+    /// Band strength and what the measured frames really had: frame rate (from their timestamps) and median exposure time.
+    struct BandMeasurement { let strength: Float, fps: Double, exposure: Double? }
 
     private func setFrameRate(_ device: AVCaptureDevice, _ rate: Int32) {
         guard device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= Double(rate) && $0.maxFrameRate >= Double(rate) }) else { return }
@@ -607,7 +626,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private func exposureLocked(attempt: Int) {
         guard phase == .preparing, attempt == lockTries, lockConfirmed < attempt else { return }
         lockConfirmed = attempt; lockRetries = 0
-        if lightStage > Self.flickerExposures.count { beginRecording(dark: lockDark); return }
+        if lightStage >= Self.lightStages.count { beginRecording(dark: lockDark); return }
         if hint != "Checking the light…" { hint = "Checking the light…" }
         // no measurement within 3 s (frames not arriving): the check ends with what it has
         let stage = lightStage, measured = lightBands.count
@@ -616,24 +635,40 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             self.lock.withLock { self.bandsDone = nil }
             self.finishLightCheck()
         }
-        measureBands { [weak self] strength in
+        measureBands { [weak self] measured in
             guard let self, self.phase == .preparing else { return }
-            self.lightBands.append(strength)
-            if self.lightStage == 0 && strength < Self.BAND_LIMIT { self.finishLightCheck(); return }   // steady light: the short exposure stays
-            if self.lightStage < Self.flickerExposures.count { self.lightStage += 1; self.lockCamera(); return }
-            // all tried: the pulse-long exposure with the weakest bands, if it at least halves those of the short exposure
-            let tried = Array(self.lightBands.dropFirst()), best = tried.indices.min { tried[$0] < tried[$1] }!
-            if tried[best] < 0.5 * self.lightBands[0] { self.steadyExposure = Self.flickerExposures[best] }
+            self.lightBands.append(measured)
+            // steady light: the short exposure shows no bands at either rate - it stays
+            if self.lightStage == 1 && max(self.lightBands[0].strength, self.lightBands[1].strength) < Self.BAND_LIMIT { self.finishLightCheck(); return }
+            if self.lightStage + 1 < Self.lightStages.count { self.lightStage += 1; self.lockCamera(); return }
+            // all tried: each pulse-long exposure against the short one at the same rate; the one that cuts the bands most is kept,
+            // provided it at least halves them
+            var best: (ratio: Float, exposure: CMTime)? = nil
+            for (i, stage) in Self.lightStages.enumerated() {
+                guard let tried = stage.exposure, i < self.lightBands.count,
+                      let short = Self.lightStages.firstIndex(where: { $0.exposure == nil && $0.rate == stage.rate }) else { continue }
+                let ratio = self.lightBands[i].strength / max(self.lightBands[short].strength, 1e-6)
+                if ratio < 0.5 && ratio < (best?.ratio ?? .infinity) { best = (ratio, tried) }
+            }
+            self.steadyExposure = best?.exposure
             self.finishLightCheck()
         }
     }
 
+    /// A pixel format code as its four characters (e.g. 420f).
+    static func fourCC(_ code: OSType) -> String {
+        String((0..<4).map { Character(UnicodeScalar(UInt8((code >> (24 - 8 * UInt32($0))) & 0xFF))) })
+    }
+
     /// Ends the light check: the recording frame rate again and the final lock (the short exposure or the chosen pulse-long one).
     private func finishLightCheck() {
-        let percent = lightBands.map { String(format: "%.1f %%", $0 * 100) }
-        let names = ["short"] + Self.flickerExposures.map { "1/\($0.timescale) s" }
-        flickerNote = zip(names, percent).map { "\($0) \($1)" }.joined(separator: ", ") + (steadyExposure.map { "; 1/\($0.timescale) s used" } ?? "; short exposure used")
-        lightStage = Self.flickerExposures.count + 1
+        flickerNote = lightBands.enumerated().map { i, m in
+            let stage = Self.lightStages[i], name = stage.exposure.map { "1/\($0.timescale) s" } ?? "short"
+            let real = String(format: "%.1f fps, ", m.fps) + (m.exposure.map { String(format: "1/%.0f s", 1 / $0) } ?? "exposure unknown")
+            return "\(name) at \(stage.rate) " + String(format: "%.1f %%", m.strength * 100) + " (\(real))"
+        }.joined(separator: ", ") + (steadyExposure.map { "; 1/\($0.timescale) s used" } ?? "; short exposure used")
+            + (lock.withLock { bandFormat }.map { "; frames " + Self.fourCC($0) } ?? "")
+        lightStage = Self.lightStages.count
         if let device = camera, (try? device.lockForConfiguration()) != nil { setFrameRate(device, 30); device.unlockForConfiguration() }
         lockCamera()
     }
@@ -641,9 +676,27 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     /// Strength of the bands that wander between consecutive frames, from the next BAND_FRAMES frames (after BAND_SKIP, for the new
     /// exposure to show): the relative amplitude of the strongest wave of 1...8 periods over the frame's height in the difference of
     /// their row brightness profiles, median over the frame pairs. `done` runs on the main thread.
-    private func measureBands(_ done: @escaping (Float) -> Void) {
-        lock.withLock { bandProfiles = []; bandSkip = Self.BAND_SKIP; bandWaited = 0; bandsDone = done }
+    private func measureBands(_ done: @escaping (BandMeasurement) -> Void) {
+        lock.withLock { bandProfiles = []; bandTimes = []; bandExposures = []; bandSkip = Self.BAND_SKIP; bandWaited = 0; bandsDone = done }
     }
+
+    /// The frame with an 8-bit luma plane (video queue): as delivered when it is 8-bit bi-planar 4:2:0, else converted to it - the
+    /// camera may deliver another format (10-bit or losslessly compressed, e.g. next to LiDAR), whose bytes read as luma are noise.
+    private func eightBitLuma(_ pixels: CVPixelBuffer) -> CVPixelBuffer? {
+        let format = CVPixelBufferGetPixelFormatType(pixels)
+        lock.withLock { if bandFormat == nil { bandFormat = format } }
+        if format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange { return pixels }
+        let width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels)
+        if transferSession == nil { VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transferSession) }
+        if converted.map({ CVPixelBufferGetWidth($0) != width || CVPixelBufferGetHeight($0) != height }) ?? true {
+            converted = nil
+            CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &converted)
+        }
+        guard let session = transferSession, let out = converted, VTPixelTransferSessionTransferImage(session, from: pixels, to: out) == noErr else { return nil }
+        return out
+    }
+    private var transferSession: VTPixelTransferSession?, converted: CVPixelBuffer?   // video queue only
 
     /// A frame for the band measurement (video queue): its row brightness profile - log of the mean of every 16th pixel in 180
     /// groups of rows, scaled to linear light.
@@ -658,7 +711,7 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             if bandSkip > 0 { bandSkip -= 1; return false }
             if !exposureMatches && bandWaited < Self.BAND_WAIT { bandWaited += 1; return false }
             return true
-        }), let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        }), let delivered = CMSampleBufferGetImageBuffer(sampleBuffer), let pixels = eightBitLuma(delivered) else { return }
         CVPixelBufferLockBaseAddress(pixels, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddressOfPlane(pixels, 0) else { return }
         let width = CVPixelBufferGetWidthOfPlane(pixels, 0), height = CVPixelBufferGetHeightOfPlane(pixels, 0), stride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
@@ -672,14 +725,17 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             }
             profile[group] = 2.2 * log(Float(sum) / Float(max(count, 1)) + 1)
         }
-        let finished = lock.withLock { () -> (((Float) -> Void), [[Float]])? in
+        let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+        let finished = lock.withLock { () -> (((BandMeasurement) -> Void), [[Float]], [Double], [Double])? in
             guard let done = bandsDone else { return nil }
-            bandProfiles.append(profile)
+            bandProfiles.append(profile); bandTimes.append(time); if let exposure { bandExposures.append(exposure) }
             guard bandProfiles.count >= Self.BAND_FRAMES else { return nil }
-            let all = bandProfiles; bandsDone = nil; bandProfiles = []
-            return (done, all)
+            let all = (done, bandProfiles, bandTimes, bandExposures); bandsDone = nil; bandProfiles = []
+            return all
         }
-        guard let (done, profiles) = finished else { return }
+        guard let (done, profiles, times, exposures) = finished else { return }
+        let fps = times.count > 1 && times.last! > times.first! ? Double(times.count - 1) / (times.last! - times.first!) : 0
+        let medianExposure = exposures.isEmpty ? nil : exposures.sorted()[exposures.count / 2]
         var strengths = [Float]()
         for k in 1..<profiles.count {
             var difference = zip(profiles[k], profiles[k - 1]).map { $0 - $1 }
@@ -696,8 +752,8 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             }
             strengths.append(strongest)
         }
-        let strength = strengths.sorted()[strengths.count / 2]
-        DispatchQueue.main.async { done(strength) }
+        let measured = BandMeasurement(strength: strengths.sorted()[strengths.count / 2], fps: fps, exposure: medianExposure)
+        DispatchQueue.main.async { done(measured) }
     }
 
     /// A frame whose exposure time differs from the locked one by > 10 %: after 5 such frames in a row we re-lock the same settings

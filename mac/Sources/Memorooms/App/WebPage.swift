@@ -8,7 +8,8 @@
 //   UTF-8 - an ASCII character is 7 bits; NUL, CR and '<' (the HTML parser drops or reads them there) go with the next 7 bits into one
 //   2-byte character, code point (1, 2 or 3) << 7 | next. About 8/7 of the file (base64: 4/3); the viewer's unpack reads it back.
 //   Any server's charset header leaves it intact (it is UTF-8 throughout).
-//   The memory's picture (the link preview's: PreviewModel.linkPreview) in the page head, meta memorooms:poster (a data URL): the
+//   The memory's picture (the link preview's: PreviewModel.linkPreview) in the page head, once, as the style's --poster property (a
+//   data URL): the page's background when scripts do not run (Finder's Quick Look and thumbnails show it, not a black page), and the
 //   viewer's Embed puts it into the code it gives, so another website shows it before anyone loads the memory - small for that:
 //   POSTER_W wide, AVIF of POSTER_QUALITY (about 4-5 times smaller than JPEG at the same look; every current browser shows it), ~30 KB.
 import AppKit
@@ -45,7 +46,10 @@ enum WebPage {
         let escaped = title.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
         html = html.replacingOccurrences(of: "<title>Memorooms</title>", with: "<title>\(escaped)</title>")
         if let poster = poster.flatMap(small) {
-            html = html.replacingOccurrences(of: "</head>", with: "<meta name=\"memorooms:poster\" content=\"data:image/avif;base64,\(poster.base64EncodedString())\">\n</head>")
+            // once, as the --poster property: the viewer's Embed reads it; without scripts (Finder's Quick Look and its thumbnails) the
+            // viewer never starts and the picture fills the page instead
+            html = html.replacingOccurrences(of: "</head>", with: "<style>html { --poster: url(\"data:image/avif;base64,\(poster.base64EncodedString())\"); } "
+                + "html:not(.js) body { background: #000 var(--poster) center / cover no-repeat; } html:not(.js) #loading { display: none; }</style>\n</head>")
         }
         guard let body = html.range(of: "</body>", options: .backwards) else { throw Fail("web viewer: no </body>") }
 

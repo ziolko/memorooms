@@ -8,6 +8,8 @@
   // the same scheme on both sides keeps the frame see-through (a mismatch makes the browser paint it opaque: a dark flash before the
   // loading screen); elsewhere dark (the page's own colours are set either way)
   if (window.self !== window.top) document.documentElement.classList.add('framed');
+  // scripts run: a page shown without them (a saved page in Finder's Quick Look) shows the memory's picture instead (WebPage.swift)
+  document.documentElement.classList.add('js');
 </script>
 <title>Memorooms</title>
 <meta name="robots" content="noindex">
@@ -1173,14 +1175,16 @@ function openSheet(id, on) {
 }
 const openReport = (on) => openSheet('report', on);
 $('aboutClose').addEventListener('click', () => openSheet('about', false));
-// Embed: code for another website - a picture (a link's preview picture by its address; a saved page's own, inside the code: meta
-// memorooms:poster, WebPage.swift) with a button; the
+// Embed: code for another website - a picture (a link's preview picture by its address; a saved page's own, inside the code: the
+// --poster property of its style, WebPage.swift; pages saved before it: meta memorooms:poster) with a button; the
 // memory loads only on a click (in a frame there), not with the page. A shared link embeds its page (it works as long as the link);
 // a saved page embeds itself: its address on a website, or its file name when opened from the disk (put next to the page).
 function openEmbed() {
   const url = shared ? `https://memorooms.app/${shared}` : location.protocol === 'file:'
     ? decodeURIComponent(location.pathname.split('/').pop()) : location.origin + location.pathname;
-  const poster = document.querySelector(shared ? 'meta[property="og:image"]' : 'meta[name="memorooms:poster"]')?.content;
+  const saved = getComputedStyle(document.documentElement).getPropertyValue('--poster').trim().match(/^url\(["']?(.*?)["']?\)$/)?.[1];
+  const poster = shared ? document.querySelector('meta[property="og:image"]')?.content
+    : saved ?? document.querySelector('meta[name="memorooms:poster"]')?.content;
   const title = document.title.replace(/ – Memorooms$/, '');
   const attr = (text) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
   // the picture in its own layer under the button, so hovering can zoom it a little (inline handlers: pasted code has no style sheet)
