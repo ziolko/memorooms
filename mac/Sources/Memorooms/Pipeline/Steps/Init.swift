@@ -24,7 +24,7 @@ enum Init {
     /// Cube size (m) and the density thresholds tied to it (single-surface radii 1.5 / 4 cubes, gaussian size 0.2-3 cubes,
     /// reseeding occupancy grid): VOX_PX texture pixels at the median depth (median z / fx - scale independent); if the cube count comes out
     /// > INIT_MAX, cube × √(excess), once. A 2-pixel cube instead of a fixed 1 cm one: roughly half the gaussians and 2× shorter training for -0.1 dB.
-    static let VOX_PX = 2.0, INIT_MAX = 4_000_000.0
+    static let VOX_PX = 2.0, INIT_MAX = 16_000_000.0
     /// DMED: median depth of good frames; PX = DMED / fx - pixel size at the median depth: the unit of all absolute distances
     /// (tolerances, jump thresholds, near limit), so that nothing depends on the scene scale (which is only estimated and can be off by ~2×).
     static var VOX = 0.01, DMED = 2.5, PX = 0.01

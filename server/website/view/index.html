@@ -779,6 +779,9 @@ async function setupApp() {
   // view-dependent colour (spherical harmonics: highlights, reflections) for the camera of every frame, like the app - the engine's
   // default re-evaluates it only after the view direction to a splat turned by 10°, so highlights jumped while walking
   app.scene.gsplat.colorUpdateAngle = 0;
+  // depth order by the distance from the eye, not along the view direction: turning on the spot keeps the order, so overlapping
+  // semi-transparent splats (a thin layer just in front of a wall) do not swap and flicker while looking around
+  app.scene.gsplat.radialSorting = true;
   window.addEventListener('resize', () => { app.resizeCanvas(); updateFov(); settle(); });
   document.addEventListener('visibilitychange', settle);
   cameraEntity = new pc.Entity('camera');

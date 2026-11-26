@@ -25,7 +25,7 @@ final class Trainer {
     static func steps(frames n: Int) -> Int { min(MAX_STEPS, max(MIN_STEPS, PASSES * n)) }
     static let DENSIFY_FROM = 500, DENSIFY_EVERY = 200, DENSIFY_MAX_FRAC = 0.03
     static let DENSIFY_UNTIL_FRAC = 0.6                                         // densify until 60 % of steps, the rest: refinement
-    static let GRAD_THR: Float = 2e-4, PRUNE_OPAC: Float = 0.005, MAX_SIZE: Float = 0.1, MAX_GAUSS = 6_000_000
+    static let GRAD_THR: Float = 2e-4, PRUNE_OPAC: Float = 0.005, MAX_SIZE: Float = 0.1, MAX_GAUSS = 8_000_000
     static let LOG_THIN: Float = log(1e-4)
     /// Flatness: second differences of positions P = F/A along x and y at scales PLANE_S px (at 1280), penalty PLANE_W·wsm·max(|e|/D - TOL, 0),
     /// skipped where |e|/D >= CAP (depth edges). The XYZ anchor on smooth areas (wsm ~ 1: no texture / depth only from DA3) has

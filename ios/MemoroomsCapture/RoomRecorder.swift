@@ -589,13 +589,14 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     // frames are compared (measureBands); if bands show, the two pulse-long exposures are tried the same way and the one with the
     // weakest bands is kept, provided it at least halves them. During the check the camera runs at lightCheckRate frames a second:
     // at 30 the bands of 120-pulse light stand still between frames and would go unnoticed.
-    static let lightCheckRate: Int32 = 27, BAND_FRAMES = 11, BAND_SKIP = 3, BAND_LIMIT: Float = 0.02
+    /// BAND_WAIT: frames waited for the new exposure time to show in the frames' own metadata; after that they are measured anyway.
+    static let lightCheckRate: Int32 = 27, BAND_FRAMES = 11, BAND_SKIP = 3, BAND_WAIT = 15, BAND_LIMIT: Float = 0.02
     private var lightStage = 0                                     // 0 short exposure, 1... flickerExposures being tried, then the final lock
     private var lightBands = [Float]()                             // band strength per stage
     private var steadyExposure: CMTime?                            // the pulse-long exposure chosen (nil: the short one stays)
     private var flickerNote: String?                               // what the check found, for recording.json
     // under the lock (main thread and video queue)
-    private var bandsDone: ((Float) -> Void)?, bandProfiles = [[Float]](), bandSkip = 0
+    private var bandsDone: ((Float) -> Void)?, bandProfiles = [[Float]](), bandSkip = 0, bandWaited = 0
 
     private func setFrameRate(_ device: AVCaptureDevice, _ rate: Int32) {
         guard device.activeFormat.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= Double(rate) && $0.maxFrameRate >= Double(rate) }) else { return }
@@ -641,15 +642,21 @@ final class RoomRecorder: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     /// exposure to show): the relative amplitude of the strongest wave of 1...8 periods over the frame's height in the difference of
     /// their row brightness profiles, median over the frame pairs. `done` runs on the main thread.
     private func measureBands(_ done: @escaping (Float) -> Void) {
-        lock.withLock { bandProfiles = []; bandSkip = Self.BAND_SKIP; bandsDone = done }
+        lock.withLock { bandProfiles = []; bandSkip = Self.BAND_SKIP; bandWaited = 0; bandsDone = done }
     }
 
     /// A frame for the band measurement (video queue): its row brightness profile - log of the mean of every 16th pixel in 180
     /// groups of rows, scaled to linear light.
     private func bandFrame(_ sampleBuffer: CMSampleBuffer) {
+        // the frame's own exposure time: a new exposure reaches the frames some frames after the camera confirms it (more of them on
+        // the ultra wide camera next to LiDAR), so frames still taken with the previous exposure are skipped
+        let exif = CMGetAttachment(sampleBuffer, key: kCGImagePropertyExifDictionary, attachmentModeOut: nil) as? [String: Any]
+        let exposure = exif?[kCGImagePropertyExifExposureTime as String] as? Double, target = locked?.duration.seconds
+        let exposureMatches = exposure == nil || target == nil || abs(exposure! - target!) <= 0.1 * target!
         guard lock.withLock({ () -> Bool in
             guard bandsDone != nil else { return false }
             if bandSkip > 0 { bandSkip -= 1; return false }
+            if !exposureMatches && bandWaited < Self.BAND_WAIT { bandWaited += 1; return false }
             return true
         }), let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         CVPixelBufferLockBaseAddress(pixels, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
