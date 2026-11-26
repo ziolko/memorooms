@@ -130,6 +130,8 @@
   #report h2, #about h2, #embed h2 { margin: 0; font-size: 17px; }
   /* Embed (the … menu, not inside a frame): code for another website - a picture and a button, the memory in a frame on click */
   #embed p { margin: 0; line-height: 1.4; color: var(--secondary); }
+  #embed p a, #embed p .name { color: var(--text); }
+  #embedNote p + p { margin-top: 10px; }
   #embed textarea { width: 100%; height: 130px; resize: none; font: 11px/1.4 ui-monospace, Menlo, monospace; color: var(--text);
     background: rgba(255, 255, 255, 0.08); border: 0; border-radius: 10px; padding: 10px; }
   #embed .row { display: flex; justify-content: flex-end; gap: 10px; }
@@ -225,7 +227,7 @@
 </div>
 <div id="embed" class="glass hidden" role="dialog" aria-labelledby="embedTitle">
   <h2 id="embedTitle">Embed on a website</h2>
-  <p id="embedNote"></p>
+  <div id="embedNote"></div>
   <textarea id="embedCode" readonly spellcheck="false" aria-label="Embed code"></textarea>
   <div class="row"><button type="button" class="secondary" id="embedClose">Close</button><button type="button" class="pill" id="embedCopy">Copy code</button></div>
 </div>
@@ -1176,12 +1178,28 @@ function openSheet(id, on) {
 const openReport = (on) => openSheet('report', on);
 $('aboutClose').addEventListener('click', () => openSheet('about', false));
 // Embed: code for another website - a picture (a link's preview picture by its address; a saved page's own, inside the code: the
-// --poster property of its style, WebPage.swift; pages saved before it: meta memorooms:poster) with a button; the
-// memory loads only on a click (in a frame there), not with the page. A shared link embeds its page (it works as long as the link);
-// a saved page embeds itself: its address on a website, or its file name when opened from the disk (put next to the page).
+// --poster property of its style, WebPage.swift; pages saved before it: meta memorooms:poster) with a button; the memory loads only on a click (in a frame there), not with the page.
+// A saved page on a website embeds itself by its address; a shared link embeds its page (its preview picture), with a note that it is
+// it stops working with the link, 7 days after it was created (for good: ask us to host it). A page opened from the disk gets no code, a note
+// instead: it has no address yet - put it on a website first, or ask us to host it.
+const CONTACT = 'hello@memorooms.app';
+// px, the embed's box: smaller opens a new tab (the viewer's touch controls - top bar, 120 px stick and lift, 40 px under them - fit)
+const EMBED_MIN_WIDTH = 360, EMBED_MIN_HEIGHT = 360;
+// paragraphs, each a list of text parts (or elements); CONTACT in them becomes a mail link
+function embedNote(...paragraphs) {
+  $('embedNote').replaceChildren(...paragraphs.map((parts) => {
+    const p = document.createElement('p');
+    p.append(...parts.map((part) => {
+      if (part !== CONTACT) return part;
+      const a = document.createElement('a'); a.href = `mailto:${CONTACT}`; a.textContent = CONTACT; return a;
+    }));
+    return p;
+  }));
+}
 function openEmbed() {
-  const url = shared ? `https://memorooms.app/${shared}` : location.protocol === 'file:'
-    ? decodeURIComponent(location.pathname.split('/').pop()) : location.origin + location.pathname;
+  // opened from the disk: the code points to the file by its name (the page with the code next to it on the website)
+  const fromDisk = !shared && location.protocol === 'file:', file = decodeURIComponent(location.pathname.split('/').pop());
+  const url = shared ? `https://memorooms.app/${shared}` : fromDisk ? file : location.origin + location.pathname;
   const saved = getComputedStyle(document.documentElement).getPropertyValue('--poster').trim().match(/^url\(["']?(.*?)["']?\)$/)?.[1];
   const poster = shared ? document.querySelector('meta[property="og:image"]')?.content
     : saved ?? document.querySelector('meta[name="memorooms:poster"]')?.content;
@@ -1196,19 +1214,24 @@ function openEmbed() {
   $('embedCode').value =
     `<div style="position:relative;aspect-ratio:16/9;border-radius:12px;overflow:hidden;background:#1d1814">${picture}` +
     // on a click: the frame over the picture (kept, zoomed as under the pointer; the frame is see-through until the room is on screen,
-    // so its loading screen shows over this same picture - no dark flash), the button gone
-    `<button type="button" data-src="${attr(url)}" title="${attr(title)}" ${zoom}onclick="const b=this,p=b.previousElementSibling,` +
+    // so its loading screen shows over this same picture - no dark flash), the button gone; a box smaller than EMBED_MIN_WIDTH × EMBED_MIN_HEIGHT
+    // (a phone) has no room for the viewer's controls: the memory opens in a new tab instead
+    `<button type="button" data-src="${attr(url)}" title="${attr(title)}" ${zoom}onclick="const b=this;` +
+    `const r=b.parentElement;if(r.offsetWidth<${EMBED_MIN_WIDTH}||r.offsetHeight<${EMBED_MIN_HEIGHT}){window.open(b.dataset.src,'_blank');return}` +
+    `const p=b.previousElementSibling,` +
     `f=document.createElement('iframe');f.src=b.dataset.src;f.title=b.title;f.allow='fullscreen; accelerometer; gyroscope';` +
     `f.style.cssText='position:absolute;inset:0;width:100%;height:100%;border:0;color-scheme:normal;background:transparent';` +
     `if(p)p.style.cssText+=';transform:scale(1.015);filter:brightness(.92)';b.parentElement.append(f);b.remove()" ` +
     `style="position:absolute;inset:0;width:100%;height:100%;padding:0;border:0;background:none;cursor:pointer;display:grid;place-items:center">` +
     `<span style="max-width:90%;padding:12px 20px;border-radius:999px;background:rgba(20,16,14,.6);color:#fff;` +
     `font:600 16px system-ui,sans-serif">&#9654; Walk through ${poster ? 'it' : attr(title)}</span></button></div>`;
-  $('embedNote').textContent = shared
-    ? 'Paste this into a page of your website. It works as long as this link does (up to 7 days); to keep a memory on your website, save it with Share as a File in the Mac app.'
-    : location.protocol === 'file:'
-      ? `Put this file (${url}) on your website, and paste this code into a page in the same folder.`
-      : 'Paste this into a page of your website. The memory loads only when someone clicks.';
+  if (shared) embedNote(['Copy this code and paste it into your website. It stops working 7 days after this link was created.'],
+    ['Want it to stay up longer? Write to ', CONTACT, '.']);
+  else if (fromDisk) {
+    const name = document.createElement('span'); name.className = 'name'; name.textContent = `“${file}”`;
+    embedNote(['Upload ', name, ' to your website, then add this code to a page in the same folder.']);
+  }
+  else embedNote(['Copy this code and paste it into your website.']);
   $('embedCopy').textContent = 'Copy code';
   openSheet('embed', true);
 }

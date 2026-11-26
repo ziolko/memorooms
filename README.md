@@ -47,6 +47,9 @@ and I wish someone created it 10 years ago. The results are not perfect, but I w
 Memorooms is developed by its author with the help of AI. Ideas, questions, and feedback are
 welcome: please star the repository and join our [Discord](https://discord.gg/a78rTbx2T).
 
+The best way to support this project financially is to use my paid products: 
+[Roombelt](https://roombelt.com) and [Naboro](https://naboro.io).
+
 ## AI disclaimer
 
 I created Memorooms using Claude Code & [HeyDeer](https://heydeer.ai) (that I work on) for code reviews.
