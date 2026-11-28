@@ -401,13 +401,15 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
     }
 
     /// Rename: the memory's folder or file in the library (its name = memory name; a copy or foreign splat - also its state folder) and title in
-    /// the working folder's place.json. The working folder is unchanged.
+    /// the working folder's place.json. The working folder is unchanged. The memory open on the screen: the renamed one there (its paths moved).
     func rename(_ p: Place, to name: String) {
         let newTitle = name.trimmingCharacters(in: .whitespacesAndNewlines), fileManager = FileManager.default
         guard !newTitle.isEmpty, newTitle != p.title else { return }
+        var moved: URL? = nil                                                 // its folder or file under the new name
         if let file = p.package ?? p.file {
             let newFile = Library.freeURL(newTitle, ext: file.pathExtension, except: file)
             guard (try? fileManager.moveItem(at: file, to: newFile)) != nil else { notice = "Could not rename “\(p.title)”."; return }
+            moved = newFile
             if p.package != nil {                                             // its working folder pointing at it, its splat named like the memory
                 if PlaceInfo.load(p.dir)?.package != nil { Library.claim(p.dir, newFile) }
                 let splat = Library.splat(newFile), named = Library.splatURL(newFile)
@@ -431,6 +433,9 @@ enum Screen: Equatable { case home, working(Place), viewing(Place) }
             }
         }
         reload()
+        let key = (moved ?? p.package ?? p.file ?? p.dir).standardizedFileURL.path
+        if case .viewing(let shown) = screen, shown.id == p.id,
+           let renamed = places.first(where: { ($0.package ?? $0.file ?? $0.dir).standardizedFileURL.path == key }) { screen = .viewing(renamed) }
     }
 
     /// To the Trash: the memory's folder (with its recordings) or file in the library and the working folder (or a copy's state folder).

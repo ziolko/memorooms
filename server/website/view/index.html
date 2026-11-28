@@ -26,7 +26,7 @@
   without a server, or from any website.
 
   - Look: the app's memory view, dark: a top bar over a gradient (the app's icon and name linking home, the memory's name in the
-    middle, a menu … with ghost mode, speed and Report), the controls in a glass panel in the middle until the first drag or key,
+    middle, a menu … with ghost mode, speed, Download, Embed, Report and About), the controls in a glass panel in the middle until the first drag or key,
     hints in the same glass.
     Icons are drawn here after the app's SF Symbols (those may only be used in apps on Apple platforms); the ghost is the app's own.
   - Start: the pose of the recording's first frame and its field of view (the memorooms metadata in meta.json `extras`); splats without
@@ -41,9 +41,8 @@
     otherwise WebGL 2 (sorted on the CPU in a worker, arriving a few frames late). ?gpu=webgl forces WebGL 2 (comparisons).
 -->
 <style>
-  :root { --text: #ffffff; --secondary: rgba(255, 255, 255, 0.6); --accent: #0a84ff; }
+  :root { color-scheme: dark; --text: #ffffff; --secondary: rgba(255, 255, 255, 0.6); --accent: #0a84ff; }
   * { box-sizing: border-box; }
-  :root { color-scheme: dark; }
   :root.framed { color-scheme: normal; }
   /* in a frame: see-through until the room is on screen - the embed code's own picture under the frame shows meanwhile, the loading
      screen over it (the room's canvas has its own background) */
@@ -51,10 +50,9 @@
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: var(--text);
     font: 13px/1.3 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     -webkit-font-smoothing: antialiased; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
-  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
   /* until the room's first sorted frame is drawn (shown): an empty canvas is black - over the loading screen (in a frame: over the
      picture under it); then it fades in */
-  canvas { transition: opacity 0.3s; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; transition: opacity 0.3s; }
   canvas.waiting { opacity: 0; }
   button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
   a { color: inherit; text-decoration: none; }
@@ -122,29 +120,27 @@
   #credit { position: fixed; right: 12px; bottom: max(10px, env(safe-area-inset-bottom)); max-width: min(560px, calc(100% - 24px)); text-align: right;
             color: var(--secondary); font-size: 11px; pointer-events: none; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7); }
 
-  /* Report (the … menu, shared links only): its form in the middle */
-  #report, #about, #embed { z-index: 10; position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(420px, calc(100vw - 32px)); border-radius: 22px;
+  /* sheets (the … menu: Embed, Report - shared links only - and About): in the middle, over the controls */
+  .sheet { z-index: 10; position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(420px, calc(100vw - 32px)); border-radius: 22px;
     padding: 22px 24px; display: flex; flex-direction: column; gap: 12px; font-size: 14px; -webkit-user-select: text; user-select: text; }
-  /* a form is read and typed in: a nearly opaque dark sheet over the room, not the hints' see-through glass */
-  #report.glass, #about.glass, #embed.glass { background: rgba(28, 28, 30, 0.9); }
-  #report h2, #about h2, #embed h2 { margin: 0; font-size: 17px; }
+  /* a sheet is read and typed in: nearly opaque, not the hints' see-through glass */
+  .sheet.glass { background: rgba(28, 28, 30, 0.9); }
+  .sheet h2 { margin: 0; font-size: 17px; }
+  .sheet p { margin: 0; line-height: 1.4; }
+  .sheet .row { display: flex; justify-content: flex-end; align-items: center; gap: 10px; }
+  .sheet button.secondary { padding: 6px 14px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); font-weight: 600; }
+  .sheet .pill { margin-top: 0; }
   /* Embed (the … menu, not inside a frame): code for another website - a picture and a button, the memory in a frame on click */
-  #embed p { margin: 0; line-height: 1.4; color: var(--secondary); }
+  #embed p { color: var(--secondary); }
   #embed p a, #embed p .name { color: var(--text); }
   #embedNote p + p { margin-top: 10px; }
   #embed textarea { width: 100%; height: 130px; resize: none; font: 11px/1.4 ui-monospace, Menlo, monospace; color: var(--text);
     background: rgba(255, 255, 255, 0.08); border: 0; border-radius: 10px; padding: 10px; }
-  #embed .row { display: flex; justify-content: flex-end; gap: 10px; }
-  #embed button.secondary { padding: 6px 14px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); font-weight: 600; }
-  #embed button.pill { margin-top: 0; }
   /* About (the … menu): what Memorooms is, the App Store */
   #about { align-items: center; text-align: center; }
   #about img { width: 64px; height: 64px; border-radius: 14px; }
-  #about p { margin: 0; line-height: 1.4; }
   #about .note { color: var(--secondary); font-size: 12px; }
-  #about .row { display: flex; gap: 10px; margin-top: 4px; }
-  #about button.secondary { padding: 6px 14px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); font-weight: 600; }
-  #about .pill { margin-top: 0; }
+  #about .row { margin-top: 4px; }
   #report input[type=radio] { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
   #report ::placeholder { color: rgba(255, 255, 255, 0.55); }
   #report label.reason { display: flex; align-items: center; gap: 8px; }
@@ -152,11 +148,8 @@
     border: 0.5px solid rgba(255, 255, 255, 0.3); border-radius: 8px; padding: 8px 10px; }
   #report textarea:focus, #report input[type=email]:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
   #report textarea { height: 80px; resize: none; }
-  #report .row { display: flex; justify-content: flex-end; gap: 10px; align-items: center; }
   #report .row .note { margin-right: auto; color: var(--secondary); font-size: 12px; }
   #report a { text-decoration: underline; color: rgba(255, 255, 255, 0.75); }
-  #report button.secondary { padding: 6px 14px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); font-weight: 600; }
-  #report button.pill { margin-top: 0; }
   #report .done { color: var(--secondary); }
 
   /* touch: the stick (bottom left) and up / down (bottom right), always there once the memory is open */
@@ -165,7 +158,6 @@
   #joy div { position: absolute; left: 50%; top: 50%; width: 48px; height: 48px; margin: -24px 0 0 -24px; border-radius: 50%; background: rgba(255, 255, 255, 0.85); }
   #lift { position: fixed; right: max(24px, calc(env(safe-area-inset-right) + 12px)); bottom: max(40px, calc(env(safe-area-inset-bottom) + 28px));
     display: flex; flex-direction: column; gap: 12px; }
-  #lift.hidden { display: none; }
   #lift button { width: 54px; height: 54px; border-radius: 50%; display: grid; place-items: center; touch-action: none;
     -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   #lift button.held { background: rgba(255, 255, 255, 0.35); }
@@ -173,7 +165,6 @@
   /* iOS: the controls ask before the system does (its question needs a tap on a button); they stay until answered */
   #motionAsk { grid-column: 1 / -1; pointer-events: auto; display: flex; flex-direction: column; align-items: center; gap: 12px;
     margin-top: 4px; font-size: 17px; text-align: center; }
-  #motionAsk.hidden { display: none; }
   #controls.aside { visibility: hidden; }
   #motionAsk div { display: flex; gap: 10px; }
   #motionAsk button { padding: 8px 18px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
@@ -220,20 +211,20 @@
 <div id="hint" class="center glass fade out"><div class="item"><svg class="icon"><use id="hintIcon" href="#i-space"/></svg><span id="hintText"></span></div></div>
 <div id="info"></div>
 <div id="credit"></div>
-<div id="about" class="glass hidden" role="dialog" aria-labelledby="aboutTitle">
+<div id="about" class="sheet glass hidden" role="dialog" aria-labelledby="aboutTitle">
   <img src="/icon.png" alt="">
   <h2 id="aboutTitle">Memorooms</h2>
   <p>Film a room with your iPhone. Your Mac turns it into a 3D place you can walk around in, and share as a link like this one.</p>
   <p class="note">Free, for iPhone and Mac.</p>
   <div class="row"><button type="button" class="secondary" id="aboutClose">Close</button><a class="pill" href="https://apps.apple.com/us/app/memorooms/id6832334198">Get it on the App Store</a></div>
 </div>
-<div id="embed" class="glass hidden" role="dialog" aria-labelledby="embedTitle">
+<div id="embed" class="sheet glass hidden" role="dialog" aria-labelledby="embedTitle">
   <h2 id="embedTitle">Embed on a website</h2>
   <div id="embedNote"></div>
   <textarea id="embedCode" readonly spellcheck="false" aria-label="Embed code"></textarea>
   <div class="row"><button type="button" class="secondary" id="embedClose">Close</button><button type="button" class="pill" id="embedCopy">Copy code</button></div>
 </div>
-<form id="report" class="glass hidden">
+<form id="report" class="sheet glass hidden">
   <h2>Report this memory</h2>
   <div>What's wrong with it?</div>
   <label class="reason"><input type="radio" name="reason" value="privacy" required>It shows me or my home without my permission</label>
@@ -299,6 +290,21 @@ const pc = engine.length ? await import(URL.createObjectURL(new Blob([unpack(eng
 
 const $ = (id) => document.getElementById(id);
 const show = (id, on = true) => $(id).classList.toggle('hidden', !on);
+
+// What this page shows (opened at the end): a memory saved inside it (embedded), a shared link's file (src: its URL in the page - the
+// service adds it while the link works, the bucket's public domain; none: gone), or on this machine only, for development, a file
+// given by ?src=, picked or dropped.
+const params = new URLSearchParams(location.search);
+const debug = params.has('debug');                                        // frame rate etc. in the corner, the state on window.viewerState
+const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+// the link's id: /<id>, read as the service reads it (server/src/worker.js linkId: any case, hyphens, o for 0, i or l for 1)
+const shared = location.pathname.slice(1).toLowerCase().replace(/-/g, '').replace(/o/g, '0').replace(/[il]/g, '1')
+  .match(/^[0-9a-hjkmnp-tv-z]{12}$/)?.[0];
+const src = shared ? document.querySelector('meta[name="memorooms:file"]')?.content : local ? params.get('src') : null;
+const embedded = document.querySelectorAll('script.memorooms-scene');
+const fromDisk = location.protocol === 'file:';
+const pageFile = decodeURIComponent(location.pathname.split('/').pop());   // a saved page's file name
+let memoryTitle = '';                                                      // the open memory's (open)
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // SOG archive: ZIP of WebP textures and meta.json. Stored and deflate entries; every offset checked against the archive (files come
@@ -601,6 +607,7 @@ function adjustTargets(data) {
 // Viewer
 
 const BASE_SPEED = 2.0, RAMP = 0.1, CROUCH_MIN = 0.3, BLOCKED_HINT = 0.6, JOY_RADIUS = 60;
+const SETTLE = 20, MAX_FPS = 60, MAX_PIXEL_RATIO = 2;                     // frame pacing (frame)
 const touchUI = matchMedia('(pointer: coarse)').matches;
 const WALL_HINT = touchUI ? 'Something\'s in the way. Tap here to go through it' : 'Something\'s in the way. Press Space to go through it';
 const FLOOR_HINT = 'You\'re on the ground. Press Space to go through the floor';
@@ -610,12 +617,12 @@ const state = {
   C: [0, 0, 0], yaw: 0, pitch: 0, walking: true, throughWalls: false, walker: null, eyeHeight: Walker.EYE,
   feet: 0, feetTarget: 0, crouch: 0, velocity: [0, 0, 0], keys: new Set(), fast: false, joy: null,
   autoAdjust: true, wb: [1, 1, 1], exposure: 1, targetWb: [1, 1, 1], targetExposure: 1,
-  blockedSince: null, lastBlocked: 0, hintTimer: 0, focal: 0.6, speed: 1, controls: false
+  blockedSince: null, lastBlocked: 0, hintTimer: 0, focal: 0.6, speed: 1, controls: false, asking: false
 };
 const walkingEye = () => state.eyeHeight - state.crouch;
 
-/** Bubble in the middle for 3 s (not while the controls are shown); on touch the wall hint is a button going through. */
-// a hint at the bottom; its icon: `icon` (a symbol id), else the ghost mode's key (Space; on touch: the ghost - no Space key there)
+/** Bubble in the middle for 3 s (not while the controls are shown); on touch the wall hint is a button going through. Its icon:
+ *  `icon` (a symbol id), else ghost mode's (Space; on touch the ghost - no Space key there). */
 function hint(text, icon = touchUI ? 'i-ghost' : 'i-space') {
   if (state.controls) return;
   $('hintIcon').setAttribute('href', `#${icon}`);
@@ -818,13 +825,11 @@ function updateFov() {
   cameraEntity.camera.fov = 2 * Math.atan(0.5 / state.focal) * 180 / Math.PI;
 }
 
-const debug = new URLSearchParams(location.search).has('debug');          // ?debug: frame rate and the state on window.viewerState
 let infoTime = 0, frames = 0;
 // Drawing on demand, like the app: a frame only when the view changed or the white balance / exposure are still moving, then SETTLE
 // more (the splat's depth order is sorted in a worker and arrives a few frames after a move). Idle: no GPU work at all.
 // At most MAX_FPS frames a second, like the app (a 120 Hz display would otherwise get a frame every 8 ms, about what one frame of
 // a large splat costs the GPU: a busy GPU and uneven frames). Resolution: up to MAX_PIXEL_RATIO (the cost hardly depends on it).
-const SETTLE = 20, MAX_FPS = 60, MAX_PIXEL_RATIO = 2;
 let settleFrames = 0, lastView = '', lastRender = 0;
 function settle() { settleFrames = SETTLE; }
 function frame(dt) {
@@ -850,7 +855,17 @@ function frame(dt) {
   app.renderNextFrame = true;
   if (!debug) return;
   frames++;
-  if (now - infoTime > 1000) { $('info').textContent = `${Math.round(frames * 1000 / (now - infoTime))} fps · ${app.graphicsDevice.isWebGPU ? 'WebGPU' : 'WebGL 2'} · sort ${app.scene.gsplat?.currentRenderer === pc.GSPLAT_RENDERER_RASTER_GPU_SORT ? 'GPU' : 'CPU'}${touchUI ? ` · orientation ${sensors.orientation} (${sensors.orientationEvents}) · motion ${sensors.motion} (${sensors.motionEvents})${motion.agree ? `, ${motion.agree < 0 ? 'reversed' : 'as is'}` : ''}` : ''}`; infoTime = now; frames = 0; }
+  if (now - infoTime > 1000) { $('info').textContent = debugInfo(frames * 1000 / (now - infoTime)); infoTime = now; frames = 0; }
+}
+/** ?debug: frame rate, device, where the splat is sorted; on touch what the sensors answered and sent. */
+function debugInfo(fps) {
+  const parts = [`${Math.round(fps)} fps`, app.graphicsDevice.isWebGPU ? 'WebGPU' : 'WebGL 2',
+    `sort ${app.scene.gsplat?.currentRenderer === pc.GSPLAT_RENDERER_RASTER_GPU_SORT ? 'GPU' : 'CPU'}`];
+  if (touchUI) {
+    parts.push(`orientation ${sensors.orientation} (${sensors.orientationEvents})`,
+      `motion ${sensors.motion} (${sensors.motionEvents})${motion.agree ? `, ${motion.agree < 0 ? 'reversed' : 'as is'}` : ''}`);
+  }
+  return parts.join(' · ');
 }
 
 /** Resolves once a frame with the splat in its depth order is on the canvas: the order sorted on the GPU is there from the first frame;
@@ -876,7 +891,7 @@ async function open(buffer, name) {
   const meta = JSON.parse(new TextDecoder().decode(await zip.read('meta.json')));
   if (!meta.means || !meta.scales || !meta.sh0 || !(meta.count > 0) || meta.count > (1 << 24)) throw new Error('not a supported SOG file');
   const ours = meta.extras?.memorooms ?? {};
-  const [data] = await Promise.all([walkData(zip, meta), new Promise((resolve) => setTimeout(resolve, 0))]);
+  const data = await walkData(zip, meta);
   progress(0.92);
   if (!app) await setupApp();
   // walking grid; body scale from the recorded eye height
@@ -914,8 +929,8 @@ async function open(buffer, name) {
     $('canvas').classList.remove('waiting');
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
-  const title = ours.title || name.replace(/\.sog$/i, '');
-  $('name').textContent = title; document.title = `${title} – Memorooms`;
+  memoryTitle = ours.title || name.replace(/\.sog$/i, '');
+  $('name').textContent = memoryTitle; document.title = `${memoryTitle} – Memorooms`;
   $('credit').textContent = typeof ours.credit === 'string' ? ours.credit.slice(0, 300) : '';
   show('loading', false); show('top');
   if (touchUI) offerMotion();
@@ -930,7 +945,7 @@ function setSpeed(v) {
   try { localStorage.setItem('speed', String(v)); } catch { /* storage unavailable */ }
 }
 try { const saved = Number(localStorage.getItem('speed')); setSpeed(SPEEDS.includes(saved) ? saved : 1); } catch { setSpeed(1); }
-// the bar's menu (…): ghost mode, speed and Report, built when it opens (it shows the current state)
+// the bar's menu (…): ghost mode, speed, Download, Embed, Report, About - built when it opens (it shows the current state)
 function toggleMoreMenu(on = $('moreMenu').classList.contains('hidden')) {
   const menu = $('moreMenu');
   if (on) {
@@ -1080,12 +1095,13 @@ for (const [id, key] of [['liftUp', 'e'], ['liftDown', 'q']]) {
   button.addEventListener('pointerdown', (e) => {
     e.preventDefault(); button.setPointerCapture(e.pointerId);
     state.keys.add(key); button.classList.add('held');
-    if (state.controls) showControls(false);
   });
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) button.addEventListener(type, end);
   button.addEventListener('contextmenu', (e) => e.preventDefault());
 }
 $('hint').addEventListener('click', () => { if ($('hint').classList.contains('tappable')) setThroughWalls(true); });
+// the controls go at the first touch or click anywhere on the page (not while they ask about the phone's motion: showControls)
+window.addEventListener('pointerdown', () => { if (state.controls) showControls(false); }, true);
 for (const el of document.querySelectorAll(touchUI ? '#controls .key' : '#controls .touch')) el.remove();
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1100,7 +1116,6 @@ canvas.addEventListener('pointerdown', (e) => {
   const joy = touchUI && !$('joy').classList.contains('hidden') && Math.hypot(e.clientX - cx, e.clientY - cy) < JOY_RADIUS * 1.5 && !state.joy;
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: cx, y0: cy, role: joy ? 'joy' : 'look' });
   if (joy) { state.joy = { x: 0, y: 0, id: e.pointerId }; steer(pointers.get(e.pointerId), e); }
-  if (state.controls) showControls(false);
 });
 canvas.addEventListener('pointermove', (e) => {
   const p = pointers.get(e.pointerId);
@@ -1108,7 +1123,7 @@ canvas.addEventListener('pointermove', (e) => {
   if (p.role === 'look') look(e.clientX - p.x, e.clientY - p.y); else steer(p, e);
   p.x = e.clientX; p.y = e.clientY;
 });
-/** The stick: the touch's offset from its middle, at most JOY_RADIUS. */
+/** The stick: the touch's offset from its middle, at most JOY_RADIUS; released: back to the middle. */
 function steer(p, e) {
   let dx = e.clientX - p.x0, dy = e.clientY - p.y0;
   const length = Math.hypot(dx, dy);
@@ -1116,10 +1131,11 @@ function steer(p, e) {
   state.joy.x = dx / JOY_RADIUS; state.joy.y = dy / JOY_RADIUS;
   $('joy').firstElementChild.style.transform = `translate(${dx}px, ${dy}px)`;
 }
+function releaseStick() { state.joy = null; $('joy').firstElementChild.style.transform = ''; }
 const release = (e) => {
   const p = pointers.get(e.pointerId);
   pointers.delete(e.pointerId);
-  if (p?.role === 'joy') { state.joy = null; $('joy').firstElementChild.style.transform = ''; }
+  if (p?.role === 'joy') releaseStick();
 };
 canvas.addEventListener('pointerup', release);
 canvas.addEventListener('pointercancel', release);
@@ -1135,11 +1151,15 @@ window.addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || !state.walker || e.target.closest?.('#report')) return;   // typing in the Report form
   state.fast = e.shiftKey;
   if (state.controls && e.key !== 'Shift') showControls(false);
-  if (e.key === 'Escape') toggleMoreMenu(false);
   const key = e.key.toLowerCase();
   if (KEYS[key]) { state.keys.add(KEYS[key]); e.preventDefault(); }
   else if (key === ' ' && !e.repeat) { setThroughWalls(!state.throughWalls); e.preventDefault(); }
   else if (key === 'b' && !e.repeat) setAutoAdjust(!state.autoAdjust);
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  toggleMoreMenu(false);
+  for (const id of ['embed', 'about', 'report']) if (!$(id).classList.contains('hidden')) openSheet(id, false);
 });
 window.addEventListener('keyup', (e) => {
   state.fast = e.shiftKey;
@@ -1147,7 +1167,7 @@ window.addEventListener('keyup', (e) => {
   if (key) state.keys.delete(key);
   if (e.key === 'Meta') state.keys.clear();                                 // keyup of other keys is lost while Cmd is held
 });
-window.addEventListener('blur', () => { state.keys.clear(); state.joy = null; $('joy').firstElementChild.style.transform = ''; });
+window.addEventListener('blur', () => { state.keys.clear(); releaseStick(); });
 
 
 // start screen: a file picked or dropped
@@ -1164,16 +1184,7 @@ window.addEventListener('drop', (e) => {
   if (file) openFile(file);
 });
 
-const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
-// the link's id: /<id>, read as the service reads it (server/src/worker.js linkId: any case, hyphens, o for 0, i or l for 1)
-const params = new URLSearchParams(location.search), sources = local ? params : new URLSearchParams();
-const shared = location.pathname.slice(1).toLowerCase().replace(/-/g, '').replace(/o/g, '0').replace(/[il]/g, '1')
-  .match(/^[0-9a-hjkmnp-tv-z]{12}$/)?.[0];
-// a link's file: its URL in the page (the service adds it while the link works - the bucket's public domain); none: gone
-const linked = document.querySelector('meta[name="memorooms:file"]')?.content;
-const src = shared ? linked : sources.get('src');
-// Report: the form (reason required), sent to the sharing service (POST /report); a thank-you instead of the form after
-// a sheet (Report's form, About) alone in the middle: the controls step aside (also while they ask about the phone's motion - they
+// a sheet (Embed, Report, About) alone in the middle: the controls step aside (also while they ask about the phone's motion - they
 // come back after)
 function openSheet(id, on) {
   show(id, on);
@@ -1182,32 +1193,25 @@ function openSheet(id, on) {
 const openReport = (on) => openSheet('report', on);
 $('aboutClose').addEventListener('click', () => openSheet('about', false));
 // Embed: code for another website - a picture (a link's preview picture by its address; a saved page's own, inside the code: the
-// --poster property of its style, WebPage.swift; pages saved before it: meta memorooms:poster) with a button; the memory loads only on a click (in a frame there), not with the page.
-// A saved page on a website embeds itself by its address; a shared link embeds its page (its preview picture), with a note that it is
-// it stops working with the link, 7 days after it was created (for good: ask us to host it). A page opened from the disk gets no code, a note
-// instead: it has no address yet - put it on a website first, or ask us to host it.
+// --poster property of its style, WebPage.swift; pages saved before it: meta memorooms:poster) with a button; the memory loads only
+// on a click (in a frame there), not with the page. A shared link embeds its page, with a note that it stops working with the link,
+// 7 days after it was created (for longer: write to us); a saved page on a website embeds itself by its address; a saved page opened
+// from the disk embeds its file by name, with a note to put the file on the website, next to the page with the code.
 const CONTACT = 'hello@memorooms.app';
 // px, the embed's box: smaller opens a new tab (the viewer's touch controls - top bar, 120 px stick and lift, 40 px under them - fit)
 const EMBED_MIN_WIDTH = 360, EMBED_MIN_HEIGHT = 360;
-// paragraphs, each a list of text parts (or elements); CONTACT in them becomes a mail link
+// paragraphs, each a list of parts: text or elements (mailLink, quoted)
 function embedNote(...paragraphs) {
-  $('embedNote').replaceChildren(...paragraphs.map((parts) => {
-    const p = document.createElement('p');
-    p.append(...parts.map((part) => {
-      if (part !== CONTACT) return part;
-      const a = document.createElement('a'); a.href = `mailto:${CONTACT}`; a.textContent = CONTACT; return a;
-    }));
-    return p;
-  }));
+  $('embedNote').replaceChildren(...paragraphs.map((parts) => { const p = document.createElement('p'); p.append(...parts); return p; }));
 }
+const mailLink = () => Object.assign(document.createElement('a'), { href: `mailto:${CONTACT}`, textContent: CONTACT });
+const quoted = (text) => Object.assign(document.createElement('span'), { className: 'name', textContent: `“${text}”` });
 function openEmbed() {
-  // opened from the disk: the code points to the file by its name (the page with the code next to it on the website)
-  const fromDisk = !shared && location.protocol === 'file:', file = decodeURIComponent(location.pathname.split('/').pop());
-  const url = shared ? `https://memorooms.app/${shared}` : fromDisk ? file : location.origin + location.pathname;
+  const url = shared ? `https://memorooms.app/${shared}` : fromDisk ? pageFile : location.origin + location.pathname;
   const saved = getComputedStyle(document.documentElement).getPropertyValue('--poster').trim().match(/^url\(["']?(.*?)["']?\)$/)?.[1];
   const poster = shared ? document.querySelector('meta[property="og:image"]')?.content
     : saved ?? document.querySelector('meta[name="memorooms:poster"]')?.content;
-  const title = document.title.replace(/ – Memorooms$/, '');
+  const title = memoryTitle || document.title;
   const attr = (text) => text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
   // the picture in its own layer under the button, so hovering can zoom it a little (inline handlers: pasted code has no style sheet)
   const picture = poster ? `<div style="position:absolute;inset:0;background:url(&quot;${attr(poster)}&quot;) center/cover;` +
@@ -1230,11 +1234,8 @@ function openEmbed() {
     `<span style="max-width:90%;padding:12px 20px;border-radius:999px;background:rgba(20,16,14,.6);color:#fff;` +
     `font:600 16px system-ui,sans-serif">&#9654; Walk through ${poster ? 'it' : attr(title)}</span></button></div>`;
   if (shared) embedNote(['Copy this code and paste it into your website. It stops working 7 days after this link was created.'],
-    ['Want it to stay up longer? Write to ', CONTACT, '.']);
-  else if (fromDisk) {
-    const name = document.createElement('span'); name.className = 'name'; name.textContent = `“${file}”`;
-    embedNote(['Upload ', name, ' to your website, then add this code to a page in the same folder.']);
-  }
+    ['Want it to stay up longer? Write to ', mailLink(), '.']);
+  else if (fromDisk) embedNote(['Upload ', quoted(pageFile), ' to your website, then add this code to a page in the same folder.']);
   else embedNote(['Copy this code and paste it into your website.']);
   $('embedCopy').textContent = 'Copy code';
   openSheet('embed', true);
@@ -1249,7 +1250,7 @@ $('embedCopy').addEventListener('click', async () => {
 // AVIF) and the memory inside, packed 7 bits per character (pack: unpack's reverse) in parts of PAGE_PART bytes, each followed by its
 // memoroomsLoading. A saved page on a website downloads its own file; one opened from the disk offers no Download (it is the file).
 const PAGE_PART = 1 << 20;
-const canDownload = () => Boolean(src) || (embedded.length > 0 && location.protocol !== 'file:');
+const canDownload = () => Boolean(src) || (embedded.length > 0 && !fromDisk);
 function pack(data) {
   const n = data.length, out = new Uint8Array(Math.ceil(n * 8 / 7) + 16);
   let i = 0, bits = 0, count = 0, o = 0;
@@ -1271,6 +1272,7 @@ function pack(data) {
 }
 async function fetchBytes(url) {
   const response = await fetch(url);
+  if (response.status === 404 && url === src) throw GONE();
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
 }
@@ -1286,15 +1288,14 @@ async function webPage(title) {
   const [engine, scene, ...icons] = await Promise.all([fetchBytes(enginePath), fetchBytes(src), fetchBytes('/favicon.png'), fetchBytes('/icon.png')]);
   html = html.replace(`<link rel="modulepreload" href="${enginePath}">\n`, '');
   ['favicon.png', 'icon.png'].forEach((icon, k) => { html = html.replaceAll(`"/${icon}"`, `"data:image/png;base64,${base64(icons[k])}"`); });
-  // (written escaped: WebPage.swift replaces every occurrence of the loading screen's tag, the title and the head's end in the page
-  // as is - here too, in a saved page's own code)
-  html = html.replace('<div id="loading" class="message hidden"\x3e', '<div id="loading" class="message"\x3e');
-  html = html.replace('<title>Memorooms<\/title>', () => `<title>${title.replace(/&/g, '&amp;').replace(/</g, '&lt;')}<\/title>`);
+  // (each the first occurrence, like WebPage.swift: these strings are in this code too)
+  html = html.replace('<div id="loading" class="message hidden">', '<div id="loading" class="message">');
+  html = html.replace('<title>Memorooms</title>', () => `<title>${title.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</title>`);
   const preview = shared && document.querySelector('meta[property="og:image"]')?.content;
   const poster = preview ? await fetchBytes(preview).catch(() => null) : null;
   if (poster) {
-    html = html.replace('<\/head>', () => `<style>html { --poster: url("data:image/jpeg;base64,${base64(poster)}"); } ` +
-      'html:not(.js) body { background: #000 var(--poster) center / cover no-repeat; } html:not(.js) #loading { display: none; }<\/style>\n<\/head>');
+    html = html.replace('</head>', () => `<style>html { --poster: url("data:image/jpeg;base64,${base64(poster)}"); } ` +
+      'html:not(.js) body { background: #000 var(--poster) center / cover no-repeat; } html:not(.js) #loading { display: none; }</style>\n</head>');
   }
   const body = html.lastIndexOf('</body>');
   if (body < 0) throw new Error('web viewer: no </body>');
@@ -1321,50 +1322,43 @@ window.addEventListener('keydown', (e) => {
   e.preventDefault();
   if (!e.repeat) download();
 });
+function save(href, name) {
+  const a = Object.assign(document.createElement('a'), { href, download: name });
+  document.body.append(a); a.click(); a.remove();
+}
 async function download() {
-  const save = (blob, name) => {
-    const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: name });
-    document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
-  };
+  const title = memoryTitle || 'Memory', name = `${title.replace(/[\\/:*?"<>|]/g, '-')}.html`;
+  if (embedded.length) { save(location.href, pageFile || name); return; }  // a saved page on a website: its own file
+  hint('Preparing the download…', 'i-download');
   try {
-    if (embedded.length) {                                                // a saved page on a website: its own file
-      const response = await fetch(location.href);
-      save(await response.blob(), decodeURIComponent(location.pathname.split('/').pop()) || `${$('name').textContent}.html`);
-      return;
-    }
-    hint('Preparing the download…', 'i-download');
-    const title = $('name').textContent || 'Memory';
-    save(await webPage(title), `${title.replace(/[\\/:*?"<>|]/g, '-')}.html`);
+    const url = URL.createObjectURL(await webPage(title));
+    save(url, name);
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
     hideHint();
   } catch (error) {
     console.error(error);
-    hint(error.message?.startsWith('/') || error.message?.startsWith('http') ? 'The memory is no longer available.' : 'The download couldn\'t be prepared.', 'i-download');
+    hint(error.gone ? 'This link has expired.' : 'The download couldn\'t be prepared.', 'i-download');
   }
 }
-// the controls go at the first touch or click anywhere on the page (not while they ask about the phone's motion: showControls)
-window.addEventListener('pointerdown', () => { if (state.controls) showControls(false); }, true);
 function startReport() { state.keys.clear(); if (state.controls) showControls(false); $('reportError').textContent = ''; openReport(true); }
 $('reportCancel').addEventListener('click', () => openReport(false));
 $('report').addEventListener('submit', async (e) => {
   e.preventDefault();
   const form = new FormData($('report')), button = $('report').querySelector('[type=submit]');
   button.disabled = true; $('reportError').textContent = '';
-  try {
-    const r = await fetch('/report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: shared, reason: form.get('reason'), details: form.get('details'), contact: form.get('contact') }) });
-    if (!r.ok) throw new Error(r.status === 429 ? 'Too many reports from here. Please try again later.' : 'The report couldn\'t be sent. Please try again.');
-    $('report').replaceChildren(Object.assign(document.createElement('h2'), { textContent: 'Thank you' }),
-      Object.assign(document.createElement('div'), { className: 'done', textContent: 'We\'ll look at this memory soon.' }));
-    setTimeout(() => openReport(false), 2500);
-  } catch (error) {
-    $('reportError').textContent = error.message.startsWith('Too many') || error.message.startsWith('The report') ? error.message : 'The report couldn\'t be sent. Please try again.';
+  const r = await fetch('/report', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: shared, reason: form.get('reason'), details: form.get('details'), contact: form.get('contact') }) }).catch(() => null);
+  if (!r?.ok) {
+    $('reportError').textContent = r?.status === 429 ? 'Too many reports from here. Please try again later.' : 'The report couldn\'t be sent. Please try again.';
     button.disabled = false;
+    return;
   }
+  $('report').replaceChildren(Object.assign(document.createElement('h2'), { textContent: 'Thank you' }),
+    Object.assign(document.createElement('div'), { className: 'done', textContent: 'We\'ll look at this memory soon.' }));
+  setTimeout(() => openReport(false), 2500);
 });
 
 if (debug) window.viewerState = state;
-const embedded = document.querySelectorAll('script.memorooms-scene');   // a memory saved as one web page
 if (embedded.length) {
   progress(0.9);
   Promise.resolve().then(() => open(unpack(embedded).buffer, document.title)).catch(fail);

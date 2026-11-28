@@ -27,7 +27,9 @@ import SwiftUI
     // stops, touching the ground with Q lands (walking again); throughWalls - ghost mode (Space): moving freely, no walking, no collisions
     @Published var walking = true
     @Published var throughWalls = false
-    @Published var flyHint: String? = nil                                     // bubble in the middle: how to go through a wall (and back)
+    /// Bubble in the middle for 3 s: how to go through a wall (and back), what B did; its symbol says what it is about.
+    struct Bubble: Equatable { var text: String; var symbol = "space" }
+    @Published var flyHint: Bubble? = nil
     private var flyHintTask: Task<Void, Never>? = nil
     @Published var speed = 1.0                                                // multiple of BASE_SPEED (Shift ×3); speed menu, saved in <place>/viewer.json
     var walker: Walker? = nil
@@ -110,11 +112,12 @@ import SwiftUI
     func toggleAutoAdjust() {
         guard let live else { return }
         live.autoAdjust.toggle(); render()
-        showFlyHint(live.autoAdjust ? "Automatic white balance and exposure on (B: off)" : "Automatic white balance and exposure off (B: on)")
+        showFlyHint(live.autoAdjust ? "Automatic white balance and exposure on (B: off)" : "Automatic white balance and exposure off (B: on)",
+                    symbol: "circle.lefthalf.filled")
     }
 
     func toggleThroughWalls() {
-        let fromWall = !throughWalls && (flyHint == Self.WALL_HINT || flyHint == Self.FLOOR_HINT)   // went through after the obstacle bubble: how to go back
+        let fromWall = !throughWalls && (flyHint?.text == Self.WALL_HINT || flyHint?.text == Self.FLOOR_HINT)   // went through after the obstacle bubble: how to go back
         throughWalls.toggle()
         if throughWalls { walking = false; crouch = 0 } else { landIfNear() }
         render()
@@ -130,6 +133,8 @@ import SwiftUI
 
     /// Memory preview settings (<folder>/viewer.json): speed.
     var settingsURL: URL? { settingsDir?.appendingPathComponent("viewer.json") }
+    /// The memory renamed while open: its settings where its state folder is now (a copy's moves with its name).
+    func follow(_ place: Place) { settingsDir = place.dir }
     func loadSettings() {
         guard let url = settingsURL, let data = try? Data(contentsOf: url),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
@@ -159,8 +164,10 @@ import SwiftUI
         fast = shift
         if !heldKeys.isEmpty { startMoveTimer() }
     }
-    private func showFlyHint(_ text: String) {
-        flyHintTask?.cancel(); if flyHint != text { flyHint = text }
+    private func showFlyHint(_ text: String, symbol: String = "space") {
+        flyHintTask?.cancel()
+        let bubble = Bubble(text: text, symbol: symbol)
+        if flyHint != bubble { flyHint = bubble }
         flyHintTask = Task { try? await Task.sleep(for: .seconds(3)); if !Task.isCancelled { flyHint = nil } }
     }
     func releaseAll() { heldKeys.removeAll() }
@@ -422,6 +429,10 @@ struct PlaceViewer: View {
     @State var lastDrag: CGPoint? = nil
     @State var hint = true
     @State var lensSeen = false
+    @State var editingName = false                                            // the name in the bar: click (a pencil on hover) to rename
+    @State var newName = ""
+    @State var nameHover = false
+    @FocusState var nameFocused: Bool
     var body: some View {
         ZStack {
             Color.black
@@ -454,11 +465,10 @@ struct PlaceViewer: View {
                 } label: { Label(Self.speedText(preview.speed), systemImage: "hare") }
                     .menuStyle(.borderlessButton).fixedSize().help("Moving speed")
                 ShareButton(place: place, linkPreview: preview.linkPreview)   // a link to it for a web browser (ShareView.swift)
+                    .id(place.id)                                             // renamed: its model for the file at the new path
                 Button { place.showInFinder() } label: { Label("Show in Finder", systemImage: "folder") }
             }
-            .overlay {                                                        // the name in the middle of the window, not of the free space: it stays put
-                Text(place.title).font(.headline).lineLimit(1).truncationMode(.middle).frame(maxWidth: 360)   // when “Ghost mode” comes and goes
-            }
+            .overlay { name }                                                 // in the middle of the window, not of the free space: it stays put
             .padding(.horizontal, 16).padding(.top, 34).padding(.bottom, 10)
             .background(LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .top, endPoint: .bottom))
             .foregroundStyle(.white).buttonStyle(.borderless)
@@ -498,7 +508,7 @@ struct PlaceViewer: View {
         }
         .overlay {                                                            // blocked by a wall: how to go through it - in the middle, like the controls
             if !hint, let flyHint = preview.flyHint {
-                HintItem(symbol: "space", text: flyHint)
+                HintItem(symbol: flyHint.symbol, text: flyHint.text)
                     .padding(.horizontal, 52).padding(.vertical, 36)
                     .glassEffect(.regular, in: .rect(cornerRadius: 36))
                     .transition(.opacity.combined(with: .scale(scale: 0.96))).allowsHitTesting(false)
@@ -506,7 +516,37 @@ struct PlaceViewer: View {
         }
         .animation(.easeOut(duration: 0.2), value: preview.flyHint)
         .onAppear { preview.load(place) }
+        .onChange(of: place.dir) { preview.follow(place) }
         .environment(\.colorScheme, .dark)
+    }
+    /// The memory's name in the bar (when “Ghost mode” comes and goes it stays put); a click - a pencil beside it on hover - edits it in
+    /// place (focused at once): Return or clicking elsewhere renames (AppModel.rename, like the home screen's Rename…), Escape keeps the old name.
+    @ViewBuilder var name: some View {
+        if editingName {
+            TextField("Name", text: $newName)
+                .textFieldStyle(.plain).font(.headline).multilineTextAlignment(.center).frame(width: 300)
+                .padding(.horizontal, 8).padding(.vertical, 3).background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                .focused($nameFocused)
+                .onSubmit { finishRename(save: true) }
+                .onExitCommand { finishRename(save: false) }
+                .onChange(of: nameFocused) { if !nameFocused { finishRename(save: true) } }
+                .onAppear { preview.releaseAll(); DispatchQueue.main.async { nameFocused = true } }   // once it is in the window
+        } else {
+            Button { newName = place.title; editingName = true } label: {
+                // the pencil on the right, a hidden one on the left: the name stays centered, the pencil is part of the button
+                HStack(spacing: 6) {
+                    Image(systemName: "pencil").font(.subheadline).hidden()
+                    Text(place.title).font(.headline).lineLimit(1).truncationMode(.middle)
+                    Image(systemName: "pencil").font(.subheadline).opacity(nameHover ? 0.8 : 0)
+                }.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).frame(maxWidth: 400).onHover { nameHover = $0 }.help("Rename")
+        }
+    }
+    func finishRename(save: Bool) {
+        guard editingName else { return }
+        editingName = false; nameHover = false
+        if save { app.rename(place, to: newName) }
     }
     /// Speed in the menu: 1× = 1 world unit per second (×3 with Shift).
     static func speedText(_ s: Double) -> String { (s == s.rounded() ? String(format: "%.0f", s) : String(format: "%g", s)) + "×" }
@@ -545,13 +585,19 @@ struct InputCatcher: NSViewRepresentable {
                 MainActor.assumeIsolated { view.preview?.move(fwd: forward) }
                 view.onInput?(); return nil
             }!)
+            // a click anywhere but in the text being edited (the name) ends the editing - SwiftUI keeps the focus on a click elsewhere
+            monitors.append(NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let window = self?.window, event.window == window, let editor = window.firstResponder as? NSText else { return event }
+                if let hit = window.contentView?.hitTest(event.locationInWindow), hit.isDescendant(of: editor) { return event }
+                window.makeFirstResponder(nil); return event
+            }!)
             monitors.append(NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
                 guard let view = self, let window = view.window, event.window == window else { return event }
                 MainActor.assumeIsolated { view.preview?.fast = event.modifierFlags.contains(.shift) }; return event
             }!)
             monitors.append(NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
                 guard let view = self, let window = view.window, event.window == window, let preview = view.preview,
-                      !event.modifierFlags.contains(.command) else { return event }
+                      !event.modifierFlags.contains(.command), !(window.firstResponder is NSText) else { return event }
                 let down = event.type == .keyDown, shift = event.modifierFlags.contains(.shift)
                 // arrow keys act as W S A D (forward, back, step left, step right)
                 let arrow: Character? = [126: "w", 125: "s", 123: "a", 124: "d"][event.keyCode]

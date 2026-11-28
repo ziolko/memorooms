@@ -8,6 +8,7 @@
 //   UTF-8 - an ASCII character is 7 bits; NUL, CR and '<' (the HTML parser drops or reads them there) go with the next 7 bits into one
 //   2-byte character, code point (1, 2 or 3) << 7 | next. About 8/7 of the file (base64: 4/3); the viewer's unpack reads it back.
 //   Any server's charset header leaves it intact (it is UTF-8 throughout).
+//   The viewer's Download (server/website/view: webPage) writes the same page in the browser - the two must stay the same.
 //   The memory's picture (the link preview's: PreviewModel.linkPreview) in the page head, once, as the style's --poster property (a
 //   data URL): the page's background when scripts do not run (Finder's Quick Look and thumbnails show it, not a black page), and the
 //   viewer's Embed puts it into the code it gives, so another website shows it before anyone loads the memory - small for that:
@@ -42,13 +43,15 @@ enum WebPage {
             html = html.replacingOccurrences(of: "\"/\(icon)\"", with: "\"data:image/png;base64,\(data.base64EncodedString())\"")
         }
         // the loading screen from the first bytes: the page is tens of MB and the viewer runs only once all of it is in
-        html = html.replacingOccurrences(of: "<div id=\"loading\" class=\"message hidden\">", with: "<div id=\"loading\" class=\"message\">")
+        // the loading screen, the title and the head's end: each the first occurrence (the viewer's own Download has them in its code,
+        // further down - and does the same)
+        replaceFirst(&html, "<div id=\"loading\" class=\"message hidden\">", with: "<div id=\"loading\" class=\"message\">")
         let escaped = title.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
-        html = html.replacingOccurrences(of: "<title>Memorooms</title>", with: "<title>\(escaped)</title>")
+        replaceFirst(&html, "<title>Memorooms</title>", with: "<title>\(escaped)</title>")
         if let poster = poster.flatMap(small) {
             // once, as the --poster property: the viewer's Embed reads it; without scripts (Finder's Quick Look and its thumbnails) the
             // viewer never starts and the picture fills the page instead
-            html = html.replacingOccurrences(of: "</head>", with: "<style>html { --poster: url(\"data:image/avif;base64,\(poster.base64EncodedString())\"); } "
+            replaceFirst(&html, "</head>", with: "<style>html { --poster: url(\"data:image/avif;base64,\(poster.base64EncodedString())\"); } "
                 + "html:not(.js) body { background: #000 var(--poster) center / cover no-repeat; } html:not(.js) #loading { display: none; }</style>\n</head>")
         }
         guard let body = html.range(of: "</body>", options: .backwards) else { throw Fail("web viewer: no </body>") }
@@ -77,6 +80,10 @@ enum WebPage {
         }
         page.append(Data(html[body.lowerBound...].utf8))
         try page.write(to: out, options: .atomic)
+    }
+
+    static func replaceFirst(_ text: inout String, _ target: String, with replacement: String) {
+        if let range = text.range(of: target) { text.replaceSubrange(range, with: replacement) }
     }
 
     /// `jpeg` at most POSTER_W wide, as an AVIF of POSTER_QUALITY.
