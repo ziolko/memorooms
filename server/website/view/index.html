@@ -187,6 +187,8 @@
     <symbol id="i-hand" viewBox="0 0 34 24"><path d="M2 8c3-5 7 3 10-1s-1-6 2-6 4 5 7 3"/><path d="M14 22v-3l-3.6-4.4c-.7-.9.4-2.2 1.4-1.5L14 14.6V7.6a1.3 1.3 0 0 1 2.6 0V13m0-1.6v-1a1.3 1.3 0 0 1 2.6 0V13m0-1.4a1.3 1.3 0 0 1 2.6 0V13m0-.6a1.3 1.3 0 0 1 2.6 0v4.4c0 2.4-1.3 4-2.4 5.2"/></symbol>
     <symbol id="i-keyboard" viewBox="0 0 30 20"><rect x="1.5" y="2" width="27" height="16" rx="3"/><path d="M6 7h.01M10 7h.01M14 7h.01M18 7h.01M22 7h.01M24 7h.01M6 10.5h.01M10 10.5h.01M14 10.5h.01M18 10.5h.01M22 10.5h.01M9 14h12" stroke-width="1.9"/></symbol>
     <symbol id="i-space" viewBox="0 0 30 20"><path d="M3 7v6.5h24V7"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3.5v11.5M7 10.5l5 5 5-5M4.5 17v3.5h15V17"/></symbol>
+    <symbol id="i-exposure" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor"/></symbol>
     <symbol id="i-updown" viewBox="0 0 24 24"><path d="M12 3v18M7 7.5l5-4.5 5 4.5M7 16.5l5 4.5 5-4.5"/></symbol>
     <symbol id="i-shift" viewBox="0 0 24 24"><path d="M12 3.5L3.5 12.5H8v8h8v-8h4.5z"/></symbol>
     <symbol id="i-joystick" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9" r="3.2"/></symbol>
@@ -613,8 +615,10 @@ const state = {
 const walkingEye = () => state.eyeHeight - state.crouch;
 
 /** Bubble in the middle for 3 s (not while the controls are shown); on touch the wall hint is a button going through. */
-function hint(text) {
+// a hint at the bottom; its icon: `icon` (a symbol id), else the ghost mode's key (Space; on touch: the ghost - no Space key there)
+function hint(text, icon = touchUI ? 'i-ghost' : 'i-space') {
   if (state.controls) return;
+  $('hintIcon').setAttribute('href', `#${icon}`);
   $('hintText').textContent = text; $('hint').classList.remove('out');
   $('hint').classList.toggle('tappable', touchUI && text === WALL_HINT);
   clearTimeout(state.hintTimer); state.hintTimer = setTimeout(hideHint, 3000);
@@ -714,7 +718,7 @@ function setThroughWalls(on) {
 
 function setAutoAdjust(on) {
   state.autoAdjust = on;
-  hint(on ? 'Automatic white balance and exposure on (B: off)' : 'Automatic white balance and exposure off (B: on)');
+  hint(on ? 'Automatic white balance and exposure on (B: off)' : 'Automatic white balance and exposure off (B: on)', 'i-exposure');
 }
 
 /** One frame of movement: keys / joystick -> target velocity, velocity follows it (~RAMP s), feet follow the ground (~0.15 s). */
@@ -944,6 +948,7 @@ function toggleMoreMenu(on = $('moreMenu').classList.contains('hidden')) {
     menu.append(Object.assign(document.createElement('div'), { className: 'heading', textContent: 'Speed' }));
     for (const v of SPEEDS) menu.append(item(speedText(v), () => setSpeed(v), state.speed === v));
     menu.append(document.createElement('hr'));
+    if (canDownload()) menu.append(item('Download', download));
     if (window.self === window.top) menu.append(item('Embed…', openEmbed));   // not offered inside a frame (an embed)
     if (shared) menu.append(item('Report…', startReport));
     menu.append(item('About', () => openSheet('about', true)));
@@ -1082,7 +1087,6 @@ for (const [id, key] of [['liftUp', 'e'], ['liftDown', 'q']]) {
 }
 $('hint').addEventListener('click', () => { if ($('hint').classList.contains('tappable')) setThroughWalls(true); });
 for (const el of document.querySelectorAll(touchUI ? '#controls .key' : '#controls .touch')) el.remove();
-if (touchUI) $('hintIcon').setAttribute('href', '#i-ghost');                 // no Space key on touch: the hints are about ghost mode
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Input
@@ -1240,6 +1244,104 @@ $('embedCopy').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText($('embedCode').value); } catch { $('embedCode').select(); document.execCommand('copy'); }
   $('embedCopy').textContent = 'Copied';
 });
+// Download: the memory as one web page, as the Mac app's Save as Web Page writes it (WebPage.swift - the two must stay the same): the
+// site's viewer with the engine, the site's icons, the memory's title, its picture (the link's preview: a JPEG here, the app's is an
+// AVIF) and the memory inside, packed 7 bits per character (pack: unpack's reverse) in parts of PAGE_PART bytes, each followed by its
+// memoroomsLoading. A saved page on a website downloads its own file; one opened from the disk offers no Download (it is the file).
+const PAGE_PART = 1 << 20;
+const canDownload = () => Boolean(src) || (embedded.length > 0 && location.protocol !== 'file:');
+function pack(data) {
+  const n = data.length, out = new Uint8Array(Math.ceil(n * 8 / 7) + 16);
+  let i = 0, bits = 0, count = 0, o = 0;
+  const next = () => {                                                     // the next 7 bits (the last ones padded with zeros); -1: none
+    if (count < 7) {
+      if (i < n) { bits = (bits << 8) | data[i++]; count += 8; } else if (count === 0) return -1; else { bits <<= 7 - count; count = 7; }
+    }
+    count -= 7;
+    const v = (bits >> count) & 0x7f; bits &= (1 << count) - 1;
+    return v;
+  };
+  for (let v = next(); v >= 0; v = next()) {
+    const held = v === 0x00 ? 1 : v === 0x0d ? 2 : v === 0x3c ? 3 : 0;
+    if (!held) { out[o++] = v; continue; }
+    const code = (held << 7) | Math.max(0, next());                        // 0x80 ... 0x1FF: two bytes of UTF-8
+    out[o++] = 0xc0 | (code >> 6); out[o++] = 0x80 | (code & 0x3f);
+  }
+  return out.subarray(0, o);
+}
+async function fetchBytes(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: ${response.status}`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+function base64(bytes) {
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(text);
+}
+async function webPage(title) {
+  let html = await (await fetch('/view/', { cache: 'no-cache' })).text();
+  const enginePath = html.match(/\/view\/vendor\/playcanvas-[^'"]+\.mjs/)?.[0];
+  if (!enginePath) throw new Error('web viewer: no engine import');
+  const [engine, scene, ...icons] = await Promise.all([fetchBytes(enginePath), fetchBytes(src), fetchBytes('/favicon.png'), fetchBytes('/icon.png')]);
+  html = html.replace(`<link rel="modulepreload" href="${enginePath}">\n`, '');
+  ['favicon.png', 'icon.png'].forEach((icon, k) => { html = html.replaceAll(`"/${icon}"`, `"data:image/png;base64,${base64(icons[k])}"`); });
+  // (written escaped: WebPage.swift replaces every occurrence of the loading screen's tag, the title and the head's end in the page
+  // as is - here too, in a saved page's own code)
+  html = html.replace('<div id="loading" class="message hidden"\x3e', '<div id="loading" class="message"\x3e');
+  html = html.replace('<title>Memorooms<\/title>', () => `<title>${title.replace(/&/g, '&amp;').replace(/</g, '&lt;')}<\/title>`);
+  const preview = shared && document.querySelector('meta[property="og:image"]')?.content;
+  const poster = preview ? await fetchBytes(preview).catch(() => null) : null;
+  if (poster) {
+    html = html.replace('<\/head>', () => `<style>html { --poster: url("data:image/jpeg;base64,${base64(poster)}"); } ` +
+      'html:not(.js) body { background: #000 var(--poster) center / cover no-repeat; } html:not(.js) #loading { display: none; }<\/style>\n<\/head>');
+  }
+  const body = html.lastIndexOf('</body>');
+  if (body < 0) throw new Error('web viewer: no </body>');
+  const files = [['memorooms-engine', engine.length, pack(engine)], ['memorooms-scene', scene.length, pack(scene)]];
+  const total = files.reduce((sum, file) => sum + file[2].length, 0), page = [html.slice(0, body)];
+  let written = 0;
+  for (const [name, size, text] of files) {
+    for (let start = 0, first = true; start < text.length; first = false) {
+      let end = Math.min(start + PAGE_PART, text.length);
+      while (end < text.length && (text[end] & 0xc0) === 0x80) end++;    // not inside a 2-byte character
+      page.push(`<script type="application/octet-stream" class="${name}"${first ? ` data-size="${size}"` : ''}>`, text.subarray(start, end));
+      written += end - start;
+      page.push(`<\/script><script>memoroomsLoading(${(written / total).toFixed(3)})<\/script>\n`);
+      start = end;
+    }
+  }
+  page.push(html.slice(body));
+  return new Blob(page, { type: 'text/html' });
+}
+// Cmd+S (Mac) / Ctrl+S: Download instead of the browser's own Save (which saves only the viewer, not the memory); a page opened from
+// the disk keeps the browser's Save (it saves the file itself)
+window.addEventListener('keydown', (e) => {
+  if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 's' || !canDownload()) return;
+  e.preventDefault();
+  if (!e.repeat) download();
+});
+async function download() {
+  const save = (blob, name) => {
+    const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: name });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+  };
+  try {
+    if (embedded.length) {                                                // a saved page on a website: its own file
+      const response = await fetch(location.href);
+      save(await response.blob(), decodeURIComponent(location.pathname.split('/').pop()) || `${$('name').textContent}.html`);
+      return;
+    }
+    hint('Preparing the download…', 'i-download');
+    const title = $('name').textContent || 'Memory';
+    save(await webPage(title), `${title.replace(/[\\/:*?"<>|]/g, '-')}.html`);
+    hideHint();
+  } catch (error) {
+    console.error(error);
+    hint(error.message?.startsWith('/') || error.message?.startsWith('http') ? 'The memory is no longer available.' : 'The download couldn\'t be prepared.', 'i-download');
+  }
+}
 // the controls go at the first touch or click anywhere on the page (not while they ask about the phone's motion: showControls)
 window.addEventListener('pointerdown', () => { if (state.controls) showControls(false); }, true);
 function startReport() { state.keys.clear(); if (state.controls) showControls(false); $('reportError').textContent = ''; openReport(true); }
