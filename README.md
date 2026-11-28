@@ -7,6 +7,9 @@ or your grandparents' kitchen.
 You can build the app from this repository, but the best way to get started is to download the app on iPhone
 and Mac from the [App Store](https://apps.apple.com/us/app/memorooms/id6832334198).
 
+The official version is usually a few weeks behind the source code. To use the latest features, 
+sign up for the beta version with TestFlight: https://testflight.apple.com/join/s7Kb3QB4.
+
 ## How it works
 
 1. Install the app on iPhone **and** Mac (available on App Store).
