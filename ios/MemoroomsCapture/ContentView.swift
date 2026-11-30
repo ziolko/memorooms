@@ -134,7 +134,7 @@ struct ContentView: View {
                 .frame(width: 56, height: 56).background(Color.accentColor, in: Circle())
             VStack(spacing: 4) {
                 Text("Record a room").font(.title3.bold())
-                Text("Walk slowly along the walls. Two to five minutes is enough.")
+                Text("Walk slowly along the walls. Two to five minutes is enough. Then send it to Memorooms on your Mac, which turns it into 3D.")
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             Button { if tipsSeen { record() } else { tips = .beforeRecording } } label: {   // first time: the tips, “Continue” there starts recording
@@ -549,7 +549,9 @@ struct TipsSheet: View {
     typealias Tip = (icon: String, title: String, text: String)
     /// Phones without the 0.5× camera record with 1×: one extra tip.
     static let wideTip: Tip = ("camera.aperture", "Step back a little", "This iPhone has no 0.5× camera, so the 1× camera is used. It sees less at once: keep a bit further from the walls and film more slowly.")
-    var tips: [Tip] { (RoomRecorder.ultraWide == nil ? [Self.wideTip] : []) + Self.roomTips }
+    var tips: [Tip] { [Self.macTip] + (RoomRecorder.ultraWide == nil ? [Self.wideTip] : []) + Self.roomTips }
+    /// First on the list: the iPhone only records, the 3D memory is made on a Mac.
+    static let macTip: Tip = ("macbook", "You'll need your Mac too", "Memorooms on your Mac turns the recording into a 3D memory. Install it there from the App Store.")
     static let roomTips: [Tip] = [
                 ("lightbulb", "Switch on the lights", "Bright rooms come out sharp."),
                 ("scope", "Start facing the room", "Point the phone at something about 2 m away when you start: focus is set then and kept for the whole recording."),
@@ -584,7 +586,8 @@ struct TipsSheet: View {
                             .buttonStyle(.bordered)
                     }
                 }
-                .controlSize(.large).padding(.horizontal, 20).padding(.bottom, 8)
+                .controlSize(.large).padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 8)
+                .background(Color(.systemGroupedBackground))   // opaque: the tips scroll under the buttons, not through them
             }
         }
     }
