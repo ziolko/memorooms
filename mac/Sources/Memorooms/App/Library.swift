@@ -1,4 +1,5 @@
-// Library: ~/Movies/Memorooms (not in Documents: protected folder, macOS asks for permission).
+// Library: ~/Library/Application Support/Memorooms/Library (inside the sandbox container: no entitlement, no permission prompt; reached
+// by the user through Show in Finder).
 // - Memories: <name>/ - a folder (folder name = memory name) with its recordings - a folder each: a video with the iPhone app's files
 //   next to it (recording.json, motion.json, depth.bin), or a folder of photos (media) - and the splat <name>.sog once it is made. No
 //   other file: what the splat was made from is in its header (recordings), its working folder's place.json points at the folder
@@ -25,11 +26,11 @@ import Foundation
 import ImageIO
 
 enum Library {
-    /// ~/Movies/Memorooms (MEMOROOMS_LIBRARY=<directory>: a different one, e.g. for testing). ~/Movies because a sandboxed app
-    /// (Mac App Store) has access to ~/Movies through an entitlement, without asking the user.
+    /// Application Support/Memorooms/Library, next to Places and Models (MEMOROOMS_LIBRARY=<directory>: a different one, e.g. for
+    /// testing). In the sandbox (Mac App Store) this is inside the app container, so it needs no entitlement.
     static var dir: URL {
         let libraryDir = ProcessInfo.processInfo.environment["MEMOROOMS_LIBRARY"].map { URL(fileURLWithPath: $0) }
-            ?? Paths.home.appendingPathComponent("Movies/Memorooms")
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Memorooms/Library")
         try? FileManager.default.createDirectory(at: libraryDir, withIntermediateDirectories: true)
         return libraryDir
     }

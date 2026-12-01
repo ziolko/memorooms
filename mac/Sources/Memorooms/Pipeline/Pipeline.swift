@@ -225,7 +225,7 @@ enum Cleanup {
     /// Deletes unneeded data; returns the number of bytes freed. Also: moves the training result to the library (Library.publish).
     @discardableResult static func run(_ placeDir: String) -> Int64 {
         let fm = FileManager.default, files = PlaceFiles(placeDir)
-        if fm.fileExists(atPath: files.marker(.train)), Result.find(placeDir) != nil {   // finished result -> library ~/Movies/Memorooms (Library.publish)
+        if fm.fileExists(atPath: files.marker(.train)), Result.find(placeDir) != nil {   // finished result -> library (Library.publish)
             do { if let u = try Library.publish(placeDir: placeDir) { print("in library: \(u.path)") } } catch { print("ERROR: moving to library: \(error)") }
         }
         if ProcessInfo.processInfo.environment["MEMOROOMS_KEEP"] == "1" { return 0 }

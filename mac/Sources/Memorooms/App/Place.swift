@@ -13,7 +13,7 @@ enum Brand {
     static var imported: URL { places.deletingLastPathComponent().appendingPathComponent("Imported") }
 }
 
-/// Memory: its folder in the library (package: ~/Movies/Memorooms/<name>/ - recordings, <name>.sog; Library.swift) and working folder dir
+/// Memory: its folder in the library (package: Library/<name>/ - recordings, <name>.sog; Library.swift) and working folder dir
 /// (run, thumbnail, preview settings: Places/<id>; a splat from outside the app: Imported/<file>). file: the splat, once made.
 struct Place: Identifiable, Equatable {
     let dir: URL

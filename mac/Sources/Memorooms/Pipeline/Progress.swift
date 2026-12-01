@@ -73,11 +73,6 @@ struct RunStatus: Codable {
 /// Resources: embedded kernels (EmbedKernels plugin); models outside the program for now: environment variable, then the current directory (project root), then the source tree
 /// of this file (window launched from Finder / any directory).
 enum Paths {
-    /// The real home directory (in the sandbox homeDirectoryForCurrentUser is the app container).
-    static let home: URL = {
-        if let user = getpwuid(getuid()), let dir = String(validatingCString: user.pointee.pw_dir) { return URL(fileURLWithPath: dir) }
-        return FileManager.default.homeDirectoryForCurrentUser
-    }()
     /// A path saved in place.json / video.json, but the place folder has moved (e.g. Application Support moved into the sandbox
     /// container): the same path relative to the place folder.
     static func relocate(_ path: String, placeDir: String) -> String {
