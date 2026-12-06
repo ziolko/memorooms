@@ -22,6 +22,8 @@ STORE_CAP_BYTES = "100000000000"             # all splats together: 100 GB; the 
                                              # it. Links last their 7 days up to ~450 shares a day of 30 MB; past R2's
                                              # free 10 GB (per account) storage costs $0.015 per GB-month - at most ~$1.50.
 UPLOADS_PER_HOUR = "5"                       # per account, rolling hour
+ACCOUNT_BYTES_PER_HOUR = "300000000"         # per account: 300 MB an hour (declared sizes, unfinished uploads too) - so that a few
+                                             # accounts can't use up what all accounts together may upload
 GLOBAL_UPLOADS_PER_HOUR = "100"              # all accounts together, rolling hour (unfinished uploads too)
 GLOBAL_BYTES_PER_HOUR = "2000000000"         # all accounts together: 2 GB an hour (declared sizes, unfinished uploads too)
 R2_ACCOUNT_ID = "c3fb8d3924b4315454e91e5b0e4ec6fa"   # R2's S3 API (presigned uploads, copies): <account>.r2.cloudflarestorage.com

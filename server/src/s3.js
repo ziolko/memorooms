@@ -55,13 +55,17 @@ export async function presignPut(env, key, size, seconds) {
   return (await sigV4({ ...r2(env), method: 'PUT', path: `/${env.R2_BUCKET}/${key}`, headers: { 'content-length': size }, presign: seconds })).url;
 }
 
-/** Copies `from` to `to` inside the bucket (on R2: no bytes through the Worker), with the copy's Content-Type and Cache-Control. */
-export async function copyObject(env, from, to, contentType, cacheControl) {
+/** Copies `from`, while its ETag is `etag` (quoted, as in HTTP), to `to` inside the bucket (on R2: no bytes through the Worker),
+ *  with the copy's Content-Type and Cache-Control. False when `from` has another ETag by now (nothing copied). */
+export async function copyObject(env, from, etag, to, contentType, cacheControl) {
   const { url, headers } = await sigV4({ ...r2(env), method: 'PUT', path: `/${env.R2_BUCKET}/${to}`, headers: {
-    'x-amz-copy-source': `/${env.R2_BUCKET}/${from}`.split('/').map(encode).join('/'), 'x-amz-metadata-directive': 'REPLACE',
-    'content-type': contentType, 'cache-control': cacheControl, 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD' } });
+    'x-amz-copy-source': `/${env.R2_BUCKET}/${from}`.split('/').map(encode).join('/'), 'x-amz-copy-source-if-match': etag,
+    'x-amz-metadata-directive': 'REPLACE', 'content-type': contentType, 'cache-control': cacheControl,
+    'x-amz-content-sha256': 'UNSIGNED-PAYLOAD' } });
   const response = await fetch(url, { method: 'PUT', headers });
   const text = await response.text();
+  if (response.status === 412) return false;
   // S3 may answer a failed copy with 200 and an error document
   if (!response.ok || text.includes('<Error>')) throw new Error(`copy ${from} -> ${to}: ${response.status} ${text.slice(0, 300)}`);
+  return true;
 }

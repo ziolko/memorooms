@@ -1,3 +1,7 @@
 # Response headers of the static files (Workers static assets).
 /view/vendor/*
   Cache-Control: public, max-age=31536000, immutable
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Strict-Transport-Security: max-age=31536000

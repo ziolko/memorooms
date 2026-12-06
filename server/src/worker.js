@@ -14,24 +14,29 @@
 //                       with Apple for the app or deletes the Apple Account, the account is deleted the same way -> 200 | 400
 //   POST   /upload      Bearer <token>; JSON {size, thumbSize?}: the SOG file's and the link preview's (JPEG) sizes in bytes
 //                       200 {id, file, thumb?}: URLs to PUT them to (exactly that many bytes, within UPLOAD_SECONDS) | 400 | 401
-//                       | 403 blocked | 413 too large | 429 the account's hourly limit | 503 the hourly limit of all accounts (both
-//                       with Retry-After) | 503 sharing not open (SHARING_OPEN is not "true"; local development headers are let through)
+//                       | 403 blocked | 413 too large | 429 the account's hourly limit (uploads or bytes) | 503 the hourly limit of all
+//                       accounts (both with Retry-After) | 503 sharing not open (SHARING_OPEN is not "true"; local development headers
+//                       are let through)
 //   POST   /upload/<id> Bearer <token>, after the PUTs: the files are checked (checkSog, the JPEG) and shared
 //                       201 {id, url, expires} | 400 not a SOG / not a JPEG / incomplete | 401 | 403 | 404 no such upload
 //   DELETE /s/<id>      Bearer <token> of the account that shared it (also after signing in again) -> 204 | 401 | 403 | 404
-//   POST   /report      JSON {id, reason, details?, contact?} from the viewer's Report form -> 204 | 400 | 404 | 429 (per reporter, an
+//   POST   /report      JSON (Content-Type: application/json) {id, reason, details?, contact?} from the viewer's Report form
+//                       -> 204 | 400 | 404 | 429 (per reporter, an
 //                       hour) | 503 (all reporters, an hour); kept in D1 (reports, a year) for the operator (README) and e-mailed to
 //                       REPORT_TO from REPORT_EMAIL (binding MAIL)
 //   GET    /<id>        the link: the viewer page (website/view) with the file's URL and, for link previews (Open Graph), the
 //                       memory's title and thumbnail | the same page with 404 when the splat is gone or expired (it shows that)
 //
 // Limits, all over a rolling hour and counting attempts (also unfinished ones, by their declared sizes - the presigned URLs take
-// exactly those): UPLOADS_PER_HOUR per account (an Apple ID: costly to make again), and for all accounts together
-// GLOBAL_UPLOADS_PER_HOUR and GLOBAL_BYTES_PER_HOUR (the bound when someone has many). MAX_FILE_BYTES per file; all shared files
+// exactly those): UPLOADS_PER_HOUR and ACCOUNT_BYTES_PER_HOUR per account (an Apple ID: costly to make again), and for all accounts
+// together GLOBAL_UPLOADS_PER_HOUR and GLOBAL_BYTES_PER_HOUR (the bound when someone has many). MAX_FILE_BYTES per file; all shared files
 // together STORE_CAP_BYTES - after an upload is shared, the oldest other ones are deleted until the total fits again (first in,
 // first out). Expired links: the link page says so at once; their files are deleted every 10 minutes (cron), as are uploads not
 // finished within an hour. A file the Worker never got to delete (killed in between) goes by the bucket's lifecycle rules (README).
 // Uploads are checked before they are shared: exactly the layout the app writes (checkSog) - the store holds splats, not other files.
+// An upload's URL can be written to again while it works, so the check and the copy into the public part name the one version they
+// mean (its ETag): a file put there in between is not shared.
+// A sign-in works for SESSION_SECONDS; after that the app signs in again.
 
 import { EmailMessage } from 'cloudflare:email';
 import { verifyIdentityToken, verifyNotification, keyConfigured, exchangeCode, revoke } from './apple.js';
@@ -53,6 +58,11 @@ const DROP_CHUNK = 100, EXPIRE_ROUNDS = 20;
 const UPLOAD_SECONDS = 1800, UNFINISHED_SECONDS = 3600;
 /** How long a report is kept (the privacy policy says a year). */
 const REPORT_SECONDS = 365 * 86400;
+/** How long a sign-in works. */
+const SESSION_SECONDS = 365 * 86400;
+// every response of the Worker (the static files' are in website/_headers)
+const SECURITY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Strict-Transport-Security': 'max-age=31536000' };
 const PUBLIC_CACHE = 'public, max-age=300';                         // shared files: a deleted one may be cached this long
 
 export default {
@@ -90,7 +100,7 @@ const now = () => Math.floor(Date.now() / 1000);
 const num = (env, name) => Number(env[name]);
 
 function json(status, body, headers = {}) {
-  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...SECURITY_HEADERS, ...headers } });
 }
 const error = (status, message, headers) => json(status, { error: message }, headers);
 
@@ -130,7 +140,8 @@ function same(a, b) {
 async function sessionUser(request, env) {
   const token = (request.headers.get('Authorization') ?? '').replace(/^Bearer\s+/i, '');
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
-  return (await env.DB.prepare('SELECT user FROM sessions WHERE hash = ?').bind(await sha256(token)).first())?.user ?? null;
+  return (await env.DB.prepare('SELECT user FROM sessions WHERE hash = ? AND created > ?').bind(await sha256(token), now() - SESSION_SECONDS)
+    .first())?.user ?? null;
 }
 
 /** Who uploads: 'user:<id>' for a signed-in user; in local development (only while DEV_SECRET is set) also X-Memorooms-Dev =
@@ -250,23 +261,32 @@ async function startUpload(request, env) {
 
   // the hourly limits: the attempt is recorded only while it keeps the uploader and everyone together within them (one statement -
   // D1 runs writes one at a time, so parallel uploads can't both slip under a limit). The sizes are what the presigned URLs take.
-  const t = now(), limit = num(env, 'UPLOADS_PER_HOUR'), bytes = size + thumbSize;
+  const t = now(), limit = num(env, 'UPLOADS_PER_HOUR'), ownBytes = num(env, 'ACCOUNT_BYTES_PER_HOUR'), bytes = size + thumbSize;
   const attempt = await env.DB.prepare(
     `INSERT INTO uploads (uploader, at, size) SELECT ?1, ?2, ?3
      WHERE (SELECT COUNT(*) FROM uploads WHERE uploader = ?1 AND at > ?2 - 3600) < ?4
+       AND (SELECT COALESCE(SUM(size), 0) FROM uploads WHERE uploader = ?1 AND at > ?2 - 3600) + ?3 <= ?7
        AND (SELECT COUNT(*) FROM uploads WHERE at > ?2 - 3600) < ?5
        AND (SELECT COALESCE(SUM(size), 0) FROM uploads WHERE at > ?2 - 3600) + ?3 <= ?6
      RETURNING rowid AS row`
-  ).bind(who, t, bytes, limit, num(env, 'GLOBAL_UPLOADS_PER_HOUR'), num(env, 'GLOBAL_BYTES_PER_HOUR')).first();
+  ).bind(who, t, bytes, limit, num(env, 'GLOBAL_UPLOADS_PER_HOUR'), num(env, 'GLOBAL_BYTES_PER_HOUR'), ownBytes).first();
   if (!attempt) {
-    // which limit: the uploader's own, else the shared one; wait until the oldest attempt in it leaves the hour (for the byte
-    // limit possibly longer, then the next attempt tells again)
-    const mine = await env.DB.prepare('SELECT COUNT(*) AS n, MIN(at) AS at FROM uploads WHERE uploader = ? AND at > ?').bind(who, t - 3600).first();
-    const own = mine.n >= limit;
-    const oldest = own ? mine : await env.DB.prepare('SELECT MIN(at) AS at FROM uploads WHERE at > ?').bind(t - 3600).first();
-    const wait = String(Math.max(1, (oldest?.at ?? t) + 3600 - t));
-    return own ? error(429, `at most ${limit} uploads an hour`, { 'Retry-After': wait })
-      : error(503, 'sharing is busy, try again later', { 'Retry-After': wait });
+    // which limit: the uploader's own (429), else the shared one (503). The uploader's own: wait until so many of its attempts,
+    // oldest first, have left the hour that this upload fits both the count and the bytes - then it goes through.
+    const { results: mine } = await env.DB.prepare('SELECT at, size FROM uploads WHERE uploader = ? AND at > ? ORDER BY at, rowid').bind(who, t - 3600).all();
+    let left = mine.length, sum = mine.reduce((total, r) => total + r.size, 0), free = 0;
+    for (const r of mine) {
+      if (left < limit && sum + bytes <= ownBytes) break;
+      left--; sum -= r.size; free = r.at + 3600;
+    }
+    if (free) {
+      return error(429, mine.length >= limit ? `at most ${limit} uploads an hour` : `at most ${ownBytes} bytes an hour`,
+        { 'Retry-After': String(Math.max(1, free - t)) });
+    }
+    // the shared one: until the oldest attempt in it leaves the hour (for the byte limit possibly longer, then the next attempt
+    // tells again)
+    const oldest = await env.DB.prepare('SELECT MIN(at) AS at FROM uploads WHERE at > ?').bind(t - 3600).first();
+    return error(503, 'sharing is busy, try again later', { 'Retry-After': String(Math.max(1, (oldest?.at ?? t) + 3600 - t)) });
   }
   const id = newLinkId();
   await env.DB.prepare('INSERT INTO pending (id, uploader, size, thumb_size, at) VALUES (?, ?, ?, ?, ?)').bind(id, who, size, thumbSize, t).run();
@@ -283,23 +303,28 @@ async function finishUpload(id, request, env) {
     .bind(id, who, now() - UNFINISHED_SECONDS).first();
   if (!upload) return error(404, 'no such upload');
   const started = Date.now(), file = `u/${id}.sog`, thumb = `u/${id}.jpg`;
+  let copied = false, recorded = false;
   try {
+    // the version checked is the version shared: every read and the copy name its ETag (the upload URL still takes other files)
     const stored = await env.SPLATS.head(file);
-    const checked = stored?.size !== upload.size ? { problem: 'upload incomplete' } : await checkSog(env.SPLATS, file, upload.size);
+    const checked = stored?.size !== upload.size ? { problem: 'upload incomplete' } : await checkSog(env.SPLATS, file, upload.size, stored.etag);
     if (checked.problem) return error(400, checked.problem);
-    let hasThumb = false;
+    let thumbVersion = null;
     if (upload.thumb_size) {
       const object = await env.SPLATS.get(thumb);
-      const bytes = object ? new Uint8Array(await object.arrayBuffer()) : null;
+      const bytes = object?.size === upload.thumb_size ? new Uint8Array(await object.arrayBuffer()) : null;
       const problem = thumbProblem(bytes, upload.thumb_size);
       if (problem) return error(400, problem);
-      hasThumb = true;
+      thumbVersion = object;
     }
-    await copy(env, file, `s/${id}.sog`, 'application/octet-stream');
-    if (hasThumb) await copy(env, thumb, `t/${id}.jpg`, 'image/jpeg');
+    const hasThumb = Boolean(thumbVersion);
+    copied = true;
+    if (!await copy(env, file, stored, `s/${id}.sog`, 'application/octet-stream') ||
+        (hasThumb && !await copy(env, thumb, thumbVersion, `t/${id}.jpg`, 'image/jpeg'))) return error(400, 'the upload changed while it was checked');
     const t = now();
     await env.DB.prepare('INSERT INTO splats (id, size, created, uploader, title, thumb) VALUES (?, ?, ?, ?, ?, ?)')
       .bind(id, upload.size, t, who, checked.title, hasThumb ? 1 : 0).run();
+    recorded = true;
     // the account may have been deleted meanwhile (deleteUser removes the record first, then the splats): its splat must not stay
     if (who.startsWith('user:') && !await env.DB.prepare('SELECT 1 AS u FROM users WHERE id = ?').bind(who.slice(5)).first()) {
       await drop(env, [id]);
@@ -309,7 +334,8 @@ async function finishUpload(id, request, env) {
     console.log(`upload ${(upload.size / 1e6).toFixed(1)} MB finished in ${Date.now() - started} ms`);
     return json(201, { id, url: `${env.VIEWER_URL}${id}`, expires: t + num(env, 'LIFETIME_SECONDS') });
   } finally {
-    await env.SPLATS.delete([file, thumb]);
+    // the uploads, and what was copied when the link didn't come to be (a copy without a record)
+    await env.SPLATS.delete([file, thumb, ...(copied && !recorded ? [`s/${id}.sog`, `t/${id}.jpg`] : [])]);
   }
 }
 
@@ -332,10 +358,13 @@ async function putUrl(env, key, size) {
   return `${env.FILES_URL}${key}?size=${size}&exp=${exp}&sig=${await sha256(`${env.DEV_SECRET}|${key}|${size}|${exp}`)}`;
 }
 
-async function copy(env, from, to, contentType) {
-  if (env.LOCAL_R2 !== 'true') return copyObject(env, from, to, contentType, PUBLIC_CACHE);
-  const object = await env.SPLATS.get(from);
+/** Copies the version `version` (an R2 object: its ETag) of `from` to `to`. False when `from` is no longer that version. */
+async function copy(env, from, version, to, contentType) {
+  if (env.LOCAL_R2 !== 'true') return copyObject(env, from, version.httpEtag, to, contentType, PUBLIC_CACHE);
+  const object = await env.SPLATS.get(from, { onlyIf: { etagMatches: version.etag } });
+  if (!object?.body) return false;
   await env.SPLATS.put(to, await object.arrayBuffer(), { httpMetadata: { contentType, cacheControl: PUBLIC_CACHE } });
+  return true;
 }
 
 /** Local development's R2: a presigned PUT of u/ (putUrl), and GET/HEAD of the public part (s/, t/) like the bucket's domain. */
@@ -396,6 +425,7 @@ async function expire(env) {
     await env.DB.prepare(`DELETE FROM pending WHERE id IN (${ids.map(() => '?').join(', ')})`).bind(...ids).run();
   }
   await env.DB.prepare('DELETE FROM uploads WHERE at <= ?').bind(t - 3600).run();
+  await env.DB.prepare('DELETE FROM sessions WHERE created <= ?').bind(t - SESSION_SECONDS).run();
   await env.DB.prepare('DELETE FROM reports WHERE at <= ?').bind(t - REPORT_SECONDS).run();
 }
 
@@ -410,16 +440,18 @@ async function remove(id, request, env) {
 }
 
 /** A report of a shared memory (the viewer's Report form): kept for the operator. Limited per reporter (IP address, hashed with the
- *  day - not kept as such) and for everyone together, so the table can't be flooded. The memory must exist (or have existed: a
+ *  day - not kept as such; network) and for everyone together, so the table can't be flooded. The memory must exist (or have existed: a
  *  record, even expired). */
 async function report(request, env, ctx) {
+  // JSON by its Content-Type: a form on another website can't send that, so reports come from the viewer, not from its visitors
+  if (!/^application\/json\b/i.test(request.headers.get('Content-Type') ?? '')) return error(400, 'JSON expected');
   const body = await smallJson(request);
   const text = (value, max) => typeof value === 'string' ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim().slice(0, max) : '';
   const id = typeof body?.id === 'string' ? linkId(body.id) : null;
   if (!id || !REPORT_REASONS.includes(body.reason)) return error(400, 'id and reason expected');
   if (!await env.DB.prepare('SELECT 1 AS s FROM splats WHERE id = ?').bind(id).first()) return error(404, 'not found');
   const t = now(), day = Math.floor(t / 86400);
-  const reporter = await sha256(`${request.headers.get('CF-Connecting-IP') ?? ''}|${day}`);
+  const reporter = await sha256(`${network(request.headers.get('CF-Connecting-IP') ?? '')}|${day}`);
   const stored = await env.DB.prepare(
     `INSERT INTO reports (splat, reason, details, contact, reporter, at) SELECT ?1, ?2, ?3, ?4, ?5, ?6
      WHERE (SELECT COUNT(*) FROM reports WHERE reporter = ?5 AND at > ?6 - 3600) < ?7
@@ -432,6 +464,14 @@ async function report(request, env, ctx) {
   console.log(`report: ${body.reason} for ${id}`);
   ctx.waitUntil(mailReport(env, id, body.reason, text(body.details, 2000), text(body.contact, 200)));
   return new Response(null, { status: 204 });
+}
+
+/** What a per-reporter limit counts an IP address as: itself, or for IPv6 its /64 (one connection has all of those addresses). */
+function network(ip) {
+  if (!ip.includes(':')) return ip;
+  const [head, tail] = ip.split('::'), first = head ? head.split(':') : [], last = tail ? tail.split(':') : [];
+  const groups = tail === undefined ? first : [...first, ...Array(Math.max(0, 8 - first.length - last.length)).fill('0'), ...last];
+  return groups.slice(0, 4).map((group) => parseInt(group, 16).toString(16)).join(':');
 }
 
 /** A report as a plain-text e-mail from REPORT_EMAIL to REPORT_TO, a verified mailbox (Email Routing sends nowhere else; the report is in D1 whether or not it is sent). The reporter's words go
@@ -518,7 +558,7 @@ async function linkPage(id, request, env) {
     .transform(page);
   return new Response(rewritten.body, {
     status: row ? 200 : 404,
-    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS }
   });
 }
 
@@ -536,9 +576,9 @@ const escapeHtml = (text) => text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<
 // What this leaves: the pixels and meta.json can hold anything (a file is only decoded by the viewer), but no more than a splat of
 // that many gaussians would; data can't be added beside the splat or inflate it.
 
-async function range(bucket, key, offset, length) {
-  const object = await bucket.get(key, { range: { offset, length } });
-  if (!object) throw new Error('missing');
+async function range(file, offset, length) {
+  const object = await file.bucket.get(file.key, { range: { offset, length }, onlyIf: { etagMatches: file.etag } });
+  if (!object?.body) throw new Error('missing, or another version');
   const bytes = new Uint8Array(await object.arrayBuffer());
   if (bytes.length !== length) throw new Error('short read');
   return bytes;
@@ -546,17 +586,18 @@ async function range(bucket, key, offset, length) {
 
 const MAX_DIR_BYTES = 4096, MAX_SH_PALETTE = 262144, SH_COEFFICIENTS = [0, 3, 8, 15];
 
-/** {title} when the stored file is a SOG written by the app (its memory's title, for link previews), else {problem}. */
-async function checkSog(bucket, key, size) {
-  const problem = await checkLayout(bucket, key, size);
+/** {title} when the stored file (its version `etag`) is a SOG written by the app (its memory's title, for link previews), else
+ *  {problem}. */
+async function checkSog(bucket, key, size, etag) {
+  const problem = await checkLayout({ bucket, key, etag }, size);
   return typeof problem === 'string' ? { problem } : problem;
 }
 
 /** The title when the file is a SOG written by the app, else what is wrong (a string). */
-async function checkLayout(bucket, key, size) {
+async function checkLayout(file, size) {
   try {
     const tailLength = Math.min(size, 22 + MAX_DIR_BYTES), tailStart = size - tailLength;
-    const tail = await range(bucket, key, tailStart, tailLength), tv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+    const tail = await range(file, tailStart, tailLength), tv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
     const end = tailLength - 22;
     if (tv.getUint32(end, true) !== 0x06054b50) return 'not a SOG file (not a ZIP, or a ZIP comment)';
     const count = tv.getUint16(end + 10, true), dirSize = tv.getUint32(end + 12, true), dirOffset = tv.getUint32(end + 16, true);
@@ -581,7 +622,7 @@ async function checkLayout(bucket, key, size) {
     // the local header of an entry (stored, sizes in it - no data descriptor -, the same name, no extra field) and the first
     // `length` bytes of its data
     const opened = async (e, length) => {
-      const b = await range(bucket, key, e.local, 30 + e.nameBytes.length + length), v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      const b = await range(file, e.local, 30 + e.nameBytes.length + length), v = new DataView(b.buffer, b.byteOffset, b.byteLength);
       if (v.getUint32(0, true) !== 0x04034b50 || (v.getUint16(6, true) & 8) || v.getUint16(8, true) !== 0 || v.getUint32(18, true) !== e.size ||
           v.getUint32(22, true) !== e.size || v.getUint16(26, true) !== e.nameBytes.length || v.getUint16(28, true) !== 0 ||
           e.nameBytes.some((c, k) => b[30 + k] !== c)) return null;

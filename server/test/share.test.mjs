@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import assert from 'node:assert/strict';
 
 const PORT = 8799, BASE = `http://127.0.0.1:${PORT}`, SECRET = 'test-secret';
-const LIMITS = { MAX_FILE_BYTES: 3_000_000, STORE_CAP_BYTES: 2_500_000, UPLOADS_PER_HOUR: 3, GLOBAL_UPLOADS_PER_HOUR: 1000, GLOBAL_BYTES_PER_HOUR: 9_000_000, LIFETIME_SECONDS: 30,
+const LIMITS = { MAX_FILE_BYTES: 3_000_000, STORE_CAP_BYTES: 2_500_000, UPLOADS_PER_HOUR: 3, ACCOUNT_BYTES_PER_HOUR: 5_000_000, GLOBAL_UPLOADS_PER_HOUR: 1000, GLOBAL_BYTES_PER_HOUR: 9_000_000, LIFETIME_SECONDS: 30,
   SHARING_OPEN: 'true', VIEWER_URL: 'https://memorooms.app/', LOCAL_R2: 'true', FILES_URL: `${BASE}/dev-r2/` };   // over .dev.vars
 const state = mkdtempSync(join(tmpdir(), 'memorooms-share-'));
 const wrangler = join(import.meta.dirname, '..', 'node_modules', '.bin', 'wrangler');
@@ -130,6 +130,12 @@ try {
       const r = await fetch(`${BASE}${path}`);
       assert.equal(r.status, 200, path);
       assert.match(r.headers.get('content-type'), /text\/html/, path);
+    }
+    for (const path of ['/', '/view/', '/aaaaaaaaaaaa', '/upload']) {       // static files, a link page, the service's JSON
+      const r = await fetch(`${BASE}${path}`);
+      assert.equal(r.headers.get('x-content-type-options'), 'nosniff', path);
+      assert.match(r.headers.get('strict-transport-security'), /max-age=\d+/, path);
+      await r.arrayBuffer();
     }
     assert.equal((await fetch(`${BASE}/.assetsignore`)).status, 404);
     const engine = await fetch(`${BASE}/view/vendor/playcanvas-2.24.2.min.mjs`);
@@ -316,6 +322,9 @@ try {
     const send = (body) => fetch(`${BASE}/report`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     assert.equal((await send({ id: own.id, reason: 'privacy', details: 'This is my flat', contact: 'me@example.com' })).status, 204);
     assert.equal((await send({ id: own.id, reason: 'nonsense' })).status, 400, 'unknown reason');
+    // as a form on another website would send it (no preflight): not taken
+    assert.equal((await fetch(`${BASE}/report`, { method: 'POST', headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ id: own.id, reason: 'other' }) })).status, 400, 'not JSON by its Content-Type');
     assert.equal((await send({ id: 'aaaaaaaaaaaa', reason: 'other' })).status, 404, 'no such memory');
     const rows = JSON.parse(execFileSync(wrangler, ['d1', 'execute', 'DB', '--local', '--persist-to', state, '--json', '--command',
       `SELECT reason, details, contact FROM reports WHERE splat = '${own.id}'`], { env: { ...process.env, CI: '1' } }))[0].results;
@@ -386,6 +395,27 @@ try {
     assert.equal((await get(old.id)).status, 404);
     const after = await up(sog(10), 'g');                                // the store is empty again: nothing to evict, upload works
     assert.equal(after.status, 201);
+  });
+
+  await test('sign-ins end after a year', async () => {
+    const { token } = await (await signIn(identityToken({ sub: 'old.session' }))).json();
+    const del = () => fetch(`${BASE}/s/aaaaaaaaaaaa`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+    assert.equal((await del()).status, 404, 'signed in: no such splat');
+    sql(`UPDATE sessions SET created = created - 366 * 86400 WHERE user = '${createHash('sha256').update('old.session').digest('hex')}'`);
+    assert.equal((await del()).status, 401);
+  });
+
+  await test('hourly limit per device in bytes (declared sizes): 429 until enough of them leave the hour, smaller uploads go on', async () => {
+    const start = (size) => fetch(`${BASE}/upload`, { method: 'POST', headers: dev('bytes'), body: JSON.stringify({ size }) });
+    assert.equal((await start(2_400_000)).status, 200);
+    sql("UPDATE uploads SET at = at - 1800 WHERE uploader = 'dev:bytes'");   // the first one leaves the hour in half an hour
+    assert.equal((await start(2_400_000)).status, 200);
+    const r = await start(2_400_000);                                    // 7.2 MB of 5 MB an hour; fits when the first one has left
+    assert.equal(r.status, 429);
+    const wait = Number(r.headers.get('retry-after'));
+    assert.ok(wait > 1700 && wait <= 1800, `Retry-After ${wait}`);
+    assert.equal((await start(100_000)).status, 200);
+    sql("DELETE FROM uploads WHERE uploader = 'dev:bytes'");               // the next test counts everyone's attempts by their time
   });
 
   await test('hourly limit of all devices together (bytes): busy for everyone, with Retry-After', async () => {

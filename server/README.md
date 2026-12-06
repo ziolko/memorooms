@@ -48,6 +48,10 @@ Unchecked uploads (u/) must not be public - the bucket's domain serves every key
 WAF → Custom rules), Block, expression:
 `(http.host eq "share.memorooms.app" and not starts_with(http.request.uri.path, "/s/") and not starts_with(http.request.uri.path, "/t/"))`
 
+Shared files are data, never pages: memorooms.app → Rules → Transform Rules → Modify Response Header, hostname equals
+`share.memorooms.app` → set `X-Content-Type-Options: nosniff` (R2's public domain doesn't send it; the website's own headers are in
+website/_headers and src/worker.js).
+
 Shared files from Cloudflare's cache (Cloudflare caches no .sog by default; every view would read R2): memorooms.app → Caching →
 Cache Rules, hostname equals `share.memorooms.app` → Eligible for cache, Edge TTL: use the Cache-Control header (the Worker gives
 shared files `max-age=300`: a stopped or deleted link's file may be served from the cache for 5 more minutes).
