@@ -1192,6 +1192,11 @@ function openSheet(id, on) {
 }
 const openReport = (on) => openSheet('report', on);
 $('aboutClose').addEventListener('click', () => openSheet('about', false));
+// On a Mac the App Store link opens the App Store app itself (macappstore:) instead of its web page; an iPad's Safari also calls
+// itself a Macintosh, but has a touch screen
+if (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints === 0) {
+  for (const a of document.querySelectorAll('a[href^="https://apps.apple.com/"]')) a.href = a.href.replace('https:', 'macappstore:');
+}
 // Embed: code for another website - a picture (a link's preview picture by its address; a saved page's own, inside the code: the
 // --poster property of its style, WebPage.swift; pages saved before it: meta memorooms:poster) with a button; the memory loads only
 // on a click (in a frame there), not with the page. A shared link embeds its page, with a note that it stops working with the link,

@@ -281,7 +281,7 @@ try {
     assert.ok(html.includes('content="Kitchen &lt;b&gt;&quot;2&quot;&lt;/b&gt; &amp; co"'), 'og:title escaped');
     assert.ok(html.includes('<title>Kitchen &lt;b&gt;"2"&lt;/b&gt; &amp; co – Memorooms</title>'), 'title escaped');
     assert.ok(!html.includes('<b>"2"</b>'), 'no raw HTML from the upload');
-    assert.ok(!html.includes('og:image'), 'no thumbnail');
+    assert.ok(!html.includes('<meta property="og:image"'), 'no thumbnail');   // the tag: the viewer's own script names og:image too
     // typed by hand: any case, hyphens, o for 0, i or l for 1 - the same link
     const typed = own.id.toUpperCase().replace(/0/g, 'O').replace(/1/g, 'l').replace(/^(.{4})(.{4})/, '$1-$2-');
     assert.ok((await (await fetch(`${BASE}/${typed}`)).text()).includes('og:title'), typed);

@@ -168,5 +168,12 @@
   </div>
 </footer>
 
+<script>
+// On a Mac the App Store button opens the App Store app itself (macappstore:) instead of its web page; an iPad's Safari also calls
+// itself a Macintosh, but has a touch screen
+if (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints === 0) {
+  for (const a of document.querySelectorAll('a[href^="https://apps.apple.com/"]')) a.href = a.href.replace('https:', 'macappstore:');
+}
+</script>
 </body>
 </html>
