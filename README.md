@@ -71,5 +71,9 @@ PURPOSE.
 The name "Memorooms" and its logo and app icon are not covered by the license: please use a different name and icon for
 forks and other versions.
 
-Parts of the camera tracking are ports of COLMAP (BSD 3-Clause) and VLFeat (BSD 2-Clause), and the depth model is Depth
-Anything 3 (Apache 2.0). Third-party credits: [NOTICE](NOTICE).
+Parts of the camera tracking are ports of COLMAP (BSD 3-Clause) and VLFeat (BSD 2-Clause). Third-party credits:
+[NOTICE](NOTICE).
+
+The depth model is not part of this repository and has its own license: the app downloads Depth Anything 3
+(DA3-LARGE-1.1), whose weights are under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). With this model
+Memorooms may be used for non-commercial purposes only.

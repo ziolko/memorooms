@@ -9,8 +9,10 @@ This product includes or is derived from the following third-party work:
 - COLMAP (https://github.com/colmap/colmap), BSD 3-Clause License: Memorooms' camera tracking is a port of COLMAP's global
   mapper to Swift and Metal.
 - VLFeat (https://www.vlfeat.org), BSD 2-Clause License: Memorooms' SIFT features are a port of VLFeat's vl_sift.
-- Depth Anything 3 (https://github.com/ByteDance-Seed/Depth-Anything-3), Apache License 2.0, Copyright 2025 The Depth Anything 3
-  Team: the depth model (DA3-LARGE-1.1), converted to Core ML and downloaded on first use.
+- Depth Anything 3 (https://github.com/ByteDance-Seed/Depth-Anything-3), Copyright 2025 The Depth Anything 3 Team: the depth
+  model DA3-LARGE-1.1 (https://huggingface.co/depth-anything/DA3-LARGE-1.1), converted to Core ML and downloaded on first use.
+  The model's weights are licensed under CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/): non-commercial use only.
+  Depth Anything 3's code is under the Apache License 2.0.
 - SOG format (https://github.com/playcanvas/splat-transform), MIT License, Copyright PlayCanvas Ltd.: Memorooms has its own
   implementation of reading and writing SOG files.
 - libwebp 1.6.0 (https://github.com/webmproject/libwebp), BSD 3-Clause License with patent grant, Copyright Google Inc.:
